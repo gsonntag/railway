@@ -7,6 +7,7 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { SshHost, HostError, validateAlias, checkRuntime, checkAuthInfo, checkLevels, checkListing } = require('./ssh-host.cjs');
+const { validNodePath, VERSION_PATTERN: NODE_VERSION_PATTERN } = require('./host-node.cjs');
 const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState, cleanErrorMessage } = require('../relay/protocol.cjs');
 const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-runner.cjs');
 const { agentDir, piModelsCheck } = require('../runner/pi-setup.cjs');
@@ -31,6 +32,14 @@ function validateLabel(label, alias) {
   if (label === undefined || label === null || label === '') return alias;
   if (typeof label !== 'string' || label.length > 60 || /[\u0000-\u001f\u007f]/u.test(label)) throw new Error('Use a label of up to 60 characters.');
   return label.trim() || alias;
+}
+
+// The Node.js a host's relay runs with, as recorded in hosts.json (H2): its absolute path,
+// version, where it came from and whether Railyard installed it. Anything else is dropped.
+const NODE_SOURCES = new Set(['path', 'nvm', 'fnm', 'volta', 'asdf', 'mise', 'homebrew', 'usr-local', 'railyard']);
+function nodeRecord(node) {
+  if (!node || !validNodePath(node.path) || typeof node.version !== 'string' || !NODE_VERSION_PATTERN.test(node.version) || !NODE_SOURCES.has(node.source)) return undefined;
+  return { path: node.path, version: node.version, source: node.source, railyard: node.source === 'railyard' };
 }
 
 function validateRemotePath(path) {
@@ -66,12 +75,14 @@ class LocalHost {
 
 // One saved SSH host and its relay connection.
 class RemoteHost extends EventEmitter {
-  constructor(record, { relay, env, makeSsh }) {
+  constructor(record, { relay, env, makeSsh, nodeCacheDir = null, onRecord = () => {} }) {
     super();
     this.record = record;
     this.relay = relay;
     this.env = env;
     this.makeSsh = makeSsh;
+    this.nodeCacheDir = nodeCacheDir;
+    this.onRecord = onRecord;
     this.ssh = null;
     this.status = 'disconnected';
     this.message = '';
@@ -87,6 +98,19 @@ class RemoteHost extends EventEmitter {
   }
 
   get id() { return this.record.id; }
+
+  // Records the Node.js the relay runs with in hosts.json, so the next connect prefers it.
+  recordNode(value) {
+    const node = nodeRecord(value);
+    if (!node || JSON.stringify(node) === JSON.stringify(this.record.node)) return;
+    this.record.node = node;
+    this.onRecord();
+  }
+
+  // What every SshHost for this host is made with.
+  sshOptions() {
+    return { id: this.id, alias: this.record.alias, relay: this.relay, env: this.env, recordedNode: this.record.node ?? null, nodeCacheDir: this.nodeCacheDir };
+  }
   get connected() { return this.status === 'connected' && Boolean(this.ssh?.connected); }
 
   info() {
@@ -116,7 +140,7 @@ class RemoteHost extends EventEmitter {
     // disconnect() bumps the generation, so an attempt that finishes after it is closed, not kept.
     const generation = ++this.generation;
     const cancelled = () => new HostError(`Connecting to ${this.record.label} was cancelled.`, 'cancelled');
-    const ssh = this.makeSsh({ id: this.id, alias: this.record.alias, relay: this.relay, env: this.env });
+    const ssh = this.makeSsh(this.sshOptions());
     this.pending = ssh;
     // Each step's progress updates the host row's checklist. A cancelled attempt's are dropped.
     ssh.on('setup', (steps) => {
@@ -132,6 +156,7 @@ class RemoteHost extends EventEmitter {
       this.ssh = ssh;
       this.runtime = result.runtime;
       this.facts = result.facts;
+      this.recordNode(ssh.node);
       this.retryDelay = 0;
       ssh.on('event', (event) => this.emit('relay-event', event));
       ssh.on('terminal', (message) => this.emit('terminal', message));
@@ -146,6 +171,8 @@ class RemoteHost extends EventEmitter {
     }, (error) => {
       ssh.close();
       if (generation !== this.generation) throw cancelled();
+      // A later step (e.g. Pi sign-in) failed; the Node.js chosen or installed stays recorded.
+      this.recordNode(ssh.node);
       const code = error?.code ?? 'closed';
       const message = error instanceof HostError ? error.message : `Railyard could not connect to ${this.record.label}. Retry to reconnect.`;
       this.setStatus(TRANSIENT.has(code) ? 'disconnected' : 'attention', message, code);
@@ -233,14 +260,15 @@ class HostRegistry {
       try {
         validateHostId(record.id);
         validateAlias(record.alias);
-        this.addRemote({ id: record.id, kind: 'ssh', label: validateLabel(record.label, record.alias), alias: record.alias, autoReconnect: record.autoReconnect === true });
+        const node = nodeRecord(record.node);
+        this.addRemote({ id: record.id, kind: 'ssh', label: validateLabel(record.label, record.alias), alias: record.alias, autoReconnect: record.autoReconnect === true, ...(node ? { node } : {}) });
       } catch {}
     }
     return this.list();
   }
 
   save() {
-    const hosts = [...this.hosts.values()].map(({ record: { id, kind, label, alias, autoReconnect } }) => ({ id, kind, label, alias, autoReconnect }));
+    const hosts = [...this.hosts.values()].map(({ record: { id, kind, label, alias, autoReconnect, node } }) => ({ id, kind, label, alias, autoReconnect, ...(node ? { node } : {}) }));
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const temp = `${this.path}.tmp-${process.pid}`;
     fs.writeFileSync(temp, `${JSON.stringify({ version: HOSTS_VERSION, hosts }, null, 2)}\n`, { mode: 0o600 });
@@ -248,7 +276,8 @@ class HostRegistry {
   }
 
   addRemote(record) {
-    const host = new RemoteHost(record, { relay: this.relay, env: this.env, makeSsh: this.makeSsh });
+    const host = new RemoteHost(record, { relay: this.relay, env: this.env, makeSsh: this.makeSsh, nodeCacheDir: join(this.dir, 'node-cache'),
+      onRecord: () => { try { if (this.hosts.get(record.id) === host) this.save(); } catch {} } });
     host.on('status', (info) => this.emit({ type: 'host', host: info }));
     host.on('relay-event', (event) => this.onRelayEvent(host, event));
     host.on('terminal', (message) => this.panel.emit('terminal', host, message));
@@ -381,7 +410,7 @@ class HostRegistry {
     const host = this.remote(hostId);
     if (!this.relay) throw new HostError('This copy of Railyard has no relay to install. Rebuild it with npm run build.', 'bundle');
     const { id, label, alias } = host.record;
-    const ssh = this.makeSsh({ id, alias, relay: this.relay, env: this.env });
+    const ssh = this.makeSsh(host.sshOptions());
     return this.copies.plan({ direction, host: { id, label, alias }, ends: { local: localEnd(this.localAgentDir, { checkModels: this.localModelsCheck() }), host: remoteEnd(ssh) } });
   }
 

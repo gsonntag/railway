@@ -450,6 +450,7 @@ select option { background: #24262b; color: var(--text); }
 .setup-step.is-running .setup-step-icon { color: #d5c896; }
 .setup-step.is-action .setup-step-icon { color: #e0b66f; }
 .setup-step.is-failed .setup-step-icon { color: #e3aaa1; }
+.setup-step-note { color: var(--quiet); }
 .setup-step-dot { width: 5px; height: 5px; border: 1px solid currentColor; border-radius: 50%; }
 .setup-step-icon svg.is-spinning { animation: diff-spin 0.9s linear infinite; }
 @media (prefers-reduced-motion: reduce) { .setup-step-icon svg.is-spinning { animation: none; } }

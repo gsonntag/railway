@@ -25,8 +25,7 @@ test('H1.1: every R4.5 case gives its own message, unchanged, on the right step'
     unreachable: ['unreachable', 'reach', 'failed'],
     'hostkey-new': ['host_key', 'host_key', 'action'],
     'refused-key': ['auth', 'sign_in', 'action'],
-    nonode: ['node_missing', 'node', 'failed'],
-    oldnode: ['node_old', 'node', 'failed'],
+    nospace: ['node_space', 'node', 'failed'],
     nopi: ['pi_missing', 'pi', 'failed'],
     oldpi: ['pi_old', 'pi', 'failed'],
     linger: ['linger', 'linger', 'action'],
@@ -34,7 +33,7 @@ test('H1.1: every R4.5 case gives its own message, unchanged, on the right step'
     nosignin: ['pi_signin', 'pi_signin', 'action'],
   };
   // As in R4.5: a Mac with Node in Homebrew's or /usr/local's bin cannot fake a host without Node.
-  if (['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((path) => fs.existsSync(path))) delete cases.nonode;
+  if (['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((path) => fs.existsSync(path))) delete cases.nospace;
   const messages = new Set();
   for (const [name, [code, stepId, status]] of Object.entries(cases)) {
     const alias = `me@${name}`;
@@ -131,11 +130,16 @@ function hashTree(dir) {
 test('H1.3: running only the checks leaves every fixture host\'s files byte-identical', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
-  const names = ['fresh', 'installed', 'nonode', 'oldnode', 'nopi', 'oldpi', 'linger', 'insecure', 'nosignin', 'hostkey-new', 'refused-key', 'unreachable'];
+  const names = ['fresh', 'installed', 'nonode', 'oldnode', 'nvmnode', 'nodl', 'nospace', 'nopi', 'oldpi', 'linger', 'insecure', 'nosignin', 'hostkey-new', 'refused-key', 'unreachable'];
   const expected = {
     fresh: { relay_files: 'ok', relay_install: 'unchecked', relay_start: 'unchecked', pi_signin: 'unchecked' },
     installed: { relay_install: 'ok', relay_start: 'unchecked', pi_signin: 'unchecked' },
-    nonode: { node: 'failed', pi: 'pending' },
+    // Railyard's own Node.js is installed only when it connects; nvm's is found by the check.
+    nonode: { node: 'unchecked', pi: 'ok' },
+    oldnode: { node: 'unchecked' },
+    nodl: { node: 'unchecked' },
+    nvmnode: { node: 'ok' },
+    nospace: { node: 'failed', pi: 'pending' },
     oldpi: { pi: 'failed' },
     linger: { linger: 'action' },
     insecure: { relay_files: 'failed', relay_install: 'pending' },
@@ -143,7 +147,7 @@ test('H1.3: running only the checks leaves every fixture host\'s files byte-iden
     'refused-key': { host_key: 'ok', sign_in: 'action' },
     unreachable: { reach: 'failed', host_key: 'pending' },
   };
-  if (['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((path) => fs.existsSync(path))) delete expected.nonode;
+  if (['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((path) => fs.existsSync(path))) for (const name of ['nonode', 'oldnode', 'nodl', 'nospace']) delete expected[name];
   for (const name of names) {
     const alias = `me@${name}`;
     // Give each reachable host a home with the files a real one has: shell startup files, a

@@ -8,7 +8,10 @@ const { test } = require('node:test');
 const { HostRegistry } = require('./hosts.cjs');
 const { LocalServer } = require('./local-server.cjs');
 const { SessionStore } = require('./session-store.cjs');
-const { SshHost, CONNECT_COMMAND, PI_SETUP_COMMAND } = require('./ssh-host.cjs');
+const { SshHost } = require('./ssh-host.cjs');
+// The relay's commands, run with the host's absolute Node.js (electron/host-node.cjs relayCommand).
+const isPiSetupCommand = (command) => command.startsWith("sh -c 'PATH=") && / railyard-relay '\/[^']+' pi-setup (?:summary|export|apply)$/u.test(command);
+const isConnectCommand = (command) => command.startsWith("sh -c 'PATH=") && / railyard-relay '(?:node|\/[^']+)' connect$/u.test(command);
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
 const { makeSshFixture } = require('../tests/ssh-helpers.cjs');
 
@@ -146,8 +149,8 @@ test('S3.1: a host stopping at pi_signin with the relay installed is summarized 
   assert.equal(fs.statSync(join(dest, 'auth.json')).mode & 0o777, 0o600);
 
   const calls = fixture.sshCalls().slice(callsBefore).map((args) => args.at(-1));
-  assert.ok(calls.every((command) => command === 'sh -s' || command.startsWith(`${PI_SETUP_COMMAND} `)), calls.join('\n'));
-  assert.ok(!calls.includes(CONNECT_COMMAND));
+  assert.ok(calls.every((command) => command === 'sh -s' || isPiSetupCommand(command)), calls.join('\n'));
+  assert.ok(!calls.some(isConnectCommand));
   assert.equal(fs.existsSync(join(relayDir, 'relay.pid')), false, 'no daemon was started');
   // The token is used up.
   await assert.rejects(copies.apply(plan.token, { providers: ['test'] }), (error) => error.code === 'expired');
@@ -262,7 +265,7 @@ test('S3.4 and S3.5: after an import, this computer shows the imported models wi
   assert.deepEqual(after.models.map((model) => model.id).sort(), ['hostprov/custom-model', MODEL]);
   assert.equal(readText(join(localAgentDir, 'auth.json')).includes(REFRESH), false);
   // Exports carried only choices on stdin.
-  for (const entry of stdinLog(fixture).filter((item) => item.command.startsWith(PI_SETUP_COMMAND))) assert.ok(!entry.stdin.includes('RAILYARD-MARKER'));
+  for (const entry of stdinLog(fixture).filter((item) => isPiSetupCommand(item.command))) assert.ok(!entry.stdin.includes('RAILYARD-MARKER'));
   assertNoLeaks(fixture, alias, { console: output, returned: [plan, result] });
 });
 

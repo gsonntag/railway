@@ -10,7 +10,8 @@
 // Everything a step runs on the host is one of SshHost's fixed scripts or commands, sent over
 // stdin with validated values only. The probe (the R4 host check) runs once per run and is
 // shared by every step that reads from it, so a full run makes the same ssh calls as before.
-const { HostError, checkPlatform, checkNode, checkPi, checkLinger, checkRelayFolder } = require('./ssh-host.cjs');
+const { HostError, checkPlatform, checkPi, checkLinger, checkRelayFolder } = require('./ssh-host.cjs');
+const { describeNode } = require('./host-node.cjs');
 
 const NEEDS_FIX = Symbol('needs fix');
 // What a check that needs a running relay reports in a checks-only run, which starts nothing.
@@ -62,9 +63,18 @@ const STEPS = [
     async check(ctx) { checkPlatform(ctx.alias, await ctx.probe()); },
   },
   {
-    // H2 adds the automatic fix: search for a usable Node.js, else install Railyard's own.
+    // H2: the SSH PATH's Node.js if new enough, else the newest found in the version managers
+    // and usual folders (electron/host-node.cjs); finding one needs no fix. Otherwise the fix
+    // installs Railyard's own, after the check has made sure it can (platform, tar, space).
     id: 'node', label: 'Node.js', resolution: 'automatic',
-    async check(ctx) { checkNode(ctx.alias, await ctx.probe()); },
+    async check(ctx) {
+      const values = await ctx.probe();
+      const node = ctx.ssh.findNode(values);
+      if (node) return { note: describeNode(node) };
+      ctx.ssh.nodeInstallPlan(values);
+      return NEEDS_FIX;
+    },
+    async fix(ctx) { await ctx.ssh.installNode(await ctx.probe()); },
   },
   {
     // H3 adds the automatic fix: update Pi in place, else install Railyard's own.
@@ -163,11 +173,12 @@ async function runSetup(ssh, { checksOnly = false, onProgress = () => {}, stopIf
       // Only a checks-only run gets here: the fix would run in a full run.
       views[index] = { ...stepView(step, 'unchecked'), note: outcome === NEEDS_FIX ? 'Railyard will do this when it connects.' : 'Checked when Railyard connects.' };
     } else {
-      views[index] = stepView(step, 'ok');
+      // A check may say what it found or did, e.g. which Node.js the relay uses.
+      views[index] = { ...stepView(step, 'ok'), ...(typeof outcome?.note === 'string' ? { note: outcome.note } : {}) };
     }
     report();
   }
-  return { ok: true, steps: views.map((view) => ({ ...view })), uploaded: ctx.uploaded, hello: ctx.hello, runtime: ctx.runtime };
+  return { ok: true, steps: views.map((view) => ({ ...view })), uploaded: ctx.uploaded, hello: ctx.hello, runtime: ctx.runtime, node: ssh.node };
 }
 
 module.exports = { runSetup, STEPS, STEP_IDS };

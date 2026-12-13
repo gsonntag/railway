@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { access, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { _electron as electron, expect } from '@playwright/test';
 
@@ -34,6 +35,9 @@ let app;
 // H0: fake Pi's provider error for 'simulate provider error', which must never reach the console.
 const azureError = 'Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.';
 let consoleOutput = '';
+// H2: a stand-in for nodejs.org/dist, so a host without Node.js gets a tiny fixture "Node.js".
+const { makeNodeDist } = createRequire(import.meta.url)('../tests/ssh-helpers.cjs');
+const nodeDist = makeNodeDist(join(root, 'node-dist'));
 
 const baseEnv = {
   ...process.env,
@@ -48,6 +52,7 @@ const baseEnv = {
   RAILYARD_RECONNECT_MAX_MS: '1000',
   RAILYARD_HOST_IDLE_MS: '1500',
   PI_CODING_AGENT_DIR: localAgent,
+  RAILYARD_TEST_NODE_DIST: nodeDist,
 };
 
 async function launch(extraEnv = {}) {
@@ -571,9 +576,32 @@ try {
   // No secret crossed into ssh arguments or the host's relay log.
   assert.ok(!(await readFile(sshLog, 'utf8')).includes('RAILYARD-MARKER'), 'no secret in ssh arguments');
   assert.ok(!(await readFile(join(freshHome, '.railyard', 'relay', 'relay.log'), 'utf8')).includes('RAILYARD-MARKER'), 'no secret in relay.log');
+
+  // H2: a host with no Node.js and no curl or wget: this computer downloads Railyard's Node.js,
+  // checks it and uploads it; the relay starts with it and hosts.json records it. Its Pi has
+  // no setup yet, so the run stops at the Pi sign-in step, after the relay started.
+  const noNodeRow = hostsRegion.getByRole('button', { name: /No Node box/u });
+  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByLabel('SSH host').fill('dev@nodl-app');
+  await page.getByLabel('Host label').fill('No Node box');
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(noNodeRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 30_000 });
+  await expect(hostsRegion.getByText('Pi on dev@nodl-app is not signed in.', { exact: false })).toBeVisible();
+  const noNodeHome = join(root, 'hosts', 'nodl-app', 'home');
+  const installedNode = join(noNodeHome, '.railyard', 'node', 'v22.99.0', 'bin', 'node');
+  await access(installedNode);
+  await access(join(noNodeHome, '.railyard', 'relay', 'relay.pid'));
+  const noNodeRecord = JSON.parse(await readFile(join(profile, 'hosts.json'), 'utf8')).hosts.find((entry) => entry.alias === 'dev@nodl-app');
+  assert.deepEqual(noNodeRecord.node, { path: installedNode, version: 'v22.99.0', source: 'railyard', railyard: true });
+  const sshText = await readFile(sshLog, 'utf8');
+  assert.ok(sshText.includes('railyard-node-upload'), 'uploaded from this computer');
+  assert.ok(sshText.includes(`railyard-relay '${installedNode}' connect`), 'the relay runs with it');
+  await access(join(profile, 'node-cache'));
+  await hostsRegion.getByText('10 checks passed').click();
+  await expect(hostsRegion.getByText('Installed Node.js v22.99.0 in ~/.railyard/node.', { exact: false })).toBeVisible();
   await quit();
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console).`);
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2).`);
 } finally {
   const child = app?.process();
   try {
@@ -581,7 +609,7 @@ try {
   } catch {}
   try { child?.kill('SIGKILL'); } catch {}
   {
-    for (const pidFile of [join(relayDir, 'relay.pid'), join(root, 'hosts', 'nosignin-pi', 'home', '.railyard', 'relay', 'relay.pid')]) {
+    for (const pidFile of [join(relayDir, 'relay.pid'), ...['nosignin-pi', 'nodl-app'].map((name) => join(root, 'hosts', name, 'home', '.railyard', 'relay', 'relay.pid'))]) {
       try { process.kill(Number(await readFile(pidFile, 'utf8')), 'SIGKILL'); } catch {}
     }
     if (process.env.RAILYARD_SMOKE_KEEP) console.log(`Kept ${root}`);

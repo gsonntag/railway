@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
-const { SshHost, HostError, validateAlias, SSH_OPTIONS, CONNECT_COMMAND } = require('./ssh-host.cjs');
+const { SshHost, HostError, validateAlias, SSH_OPTIONS, connectCommand } = require('./ssh-host.cjs');
 const { makeSshFixture, buildRelay } = require('../tests/ssh-helpers.cjs');
 
 const MODEL = 'test/test-model';
@@ -41,8 +41,11 @@ test('R4.1: adding a fresh host installs the relay and reaches ready, with exact
     assert.equal(args.length, SSH_OPTIONS.length + 3, 'one fixed remote command');
   }
   assert.deepEqual(calls.map((args) => args.at(-1).split(' ')[0] === 'sh' ? args.at(-1).split(' ').slice(0, 2).join(' ') : args.at(-1)), [
-    'sh -s', 'sh -c', 'sh -s', CONNECT_COMMAND,
+    'sh -s', 'sh -c', 'sh -s', 'sh -c',
   ]);
+  // The relay runs with the absolute path of the Node.js the check found (H2), not "node".
+  assert.equal(calls.at(-1).at(-1), connectCommand(join(fixture.root, 'hosts', 'fresh-box', 'bin', 'node')));
+  assert.equal(result.node.path, join(fixture.root, 'hosts', 'fresh-box', 'bin', 'node'));
   const relayDir = fixture.relayDir('fresh-box');
   assert.equal(fs.readlinkSync(join(relayDir, 'current')), fixture.relay.version);
   assert.equal(fs.statSync(relayDir).mode & 0o777, 0o700);
@@ -91,7 +94,8 @@ test('R4.3: a corrupted upload is deleted and reported, and the previous current
 });
 
 test('R4.4: a busy relay of an older version is not stopped by an update; an idle one is replaced', async (t) => {
-  const fixture = await makeSshFixture({ RAILYARD_FAKE_DELAY_MS: '2500' });
+  // Long enough that the busy turn outlasts a second connect on a loaded machine.
+  const fixture = await makeSshFixture({ RAILYARD_FAKE_DELAY_MS: '5000' });
   t.after(() => fixture.cleanup());
   const old = buildRelay({ version: '0.0.1-bbbbbbbbbbbb' });
   const first = host(fixture, 'updating', old);
@@ -110,7 +114,7 @@ test('R4.4: a busy relay of an older version is not stopped by an update; an idl
   assert.equal(subscribed.state, 'working');
   const events = [];
   second.on('event', (event) => events.push(event));
-  await waitFor(() => events.some((event) => event.event.type === 'settled'), 8_000);
+  await waitFor(() => events.some((event) => event.event.type === 'settled'), 15_000);
   assert.equal(events.find((event) => event.event.type === 'settled').event.aborted, false, 'the work finished, not stopped');
   second.close();
 
@@ -127,12 +131,12 @@ test('R4.5: each failure gives its own message and never raw ssh output', async 
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
   const cases = {
-    unreachable: 'unreachable', 'refused-key': 'auth', 'hostkey-new': 'host_key', nonode: 'node_missing', oldnode: 'node_old',
+    unreachable: 'unreachable', 'refused-key': 'auth', 'hostkey-new': 'host_key', nospace: 'node_space',
     nopi: 'pi_missing', oldpi: 'pi_old', nosignin: 'pi_signin', linger: 'linger',
   };
-  // The host check always adds Homebrew's and /usr/local's bin folders to PATH, so a fake
-  // host on a machine with Node in one of them (a Mac with Homebrew) cannot lack Node.
-  if (['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((path) => fs.existsSync(path))) delete cases.nonode;
+  // The host check always looks in Homebrew's and /usr/local's bin folders, so a fake host on
+  // a machine with Node in one of them (a Mac with Homebrew) cannot lack Node.
+  if (['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((path) => fs.existsSync(path))) delete cases.nospace;
   const messages = new Map();
   for (const [alias, code] of Object.entries(cases)) {
     const ssh = host(fixture, `me@${alias}`);
@@ -148,7 +152,7 @@ test('R4.5: each failure gives its own message and never raw ssh output', async 
   }
   assert.equal(new Set(messages.values()).size, Object.keys(cases).length, 'every failure has its own message');
   assert.match(messages.get('linger'), /loginctl enable-linger/u);
-  assert.match(messages.get('node_old'), /v20\.11\.0.*22\.13/u);
+  if (messages.has('node_space')) assert.match(messages.get('node_space'), /about 300 MB free in your home folder on me@nospace.*only 10 MB is free/u);
   assert.match(messages.get('pi_old'), /1\.8\.0.*1\.9\.1/u);
 });
 

@@ -7,6 +7,7 @@ const { EventEmitter } = require('node:events');
 const { RelayClient, RelayError } = require('../relay/client.cjs');
 const { VERSION_PATTERN } = require('../relay/protocol.cjs');
 const { isSupportedVersion } = require('../runner/pi-runner.cjs');
+const { NODE_CHECK_SCRIPT, NODE_INSTALL_SCRIPT, NODE_UPLOAD_COMMAND, NODE_INSTALL_TIMEOUT_MS, nodeRelease, selectNode, nodeInstallPlan, localArchive, relayCommand, validNodePath } = require('./host-node.cjs');
 
 const ALIAS_PATTERN = /^[A-Za-z0-9._@:-]{1,253}$/u;
 // No agent, X11 or port forwarding, whatever ~/.ssh/config says: the host gets nothing of this computer's.
@@ -22,7 +23,6 @@ const SSH_ENV_NAMES = new Set(['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_AL
 function sshEnv(env) {
   return Object.fromEntries(Object.entries(env ?? {}).filter(([name]) => SSH_ENV_NAMES.has(name) || name.startsWith('RAILYARD_')));
 }
-const MIN_NODE = [22, 13, 0];
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const CHECK_TIMEOUT_MS = 45_000;
 const UPLOAD_TIMEOUT_MS = 120_000;
@@ -68,20 +68,21 @@ if [ "$os" = Linux ]; then
   echo "killUserProcesses=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)"
   echo "linger=$(loginctl show-user "$(id -u)" --property=Linger --value 2>/dev/null)"
 fi
-`;
+${NODE_CHECK_SCRIPT}`;
 
 // Run as `sh -c '<this>' railyard-upload <version>`: writes the uploaded relay to a .partial file.
 const UPLOAD_COMMAND = `sh -c 'umask 077 && d="$HOME/.railyard/relay/$1" && mkdir -p "$d" && cat > "$d/railyard-relay.cjs.partial"' railyard-upload`;
 
-// Sent on stdin to `sh -s -- <version> <sha256>`. Checks the upload's SHA-256 on the host,
-// deletes it on a mismatch, otherwise moves it into place and points "current" at it with
-// one rename, so a failed update never touches the previous version.
+// Sent on stdin to `sh -s -- <version> <sha256> <node>`. Checks the upload's SHA-256 on the
+// host with the Node.js the setup chose, deletes it on a mismatch, otherwise moves it into
+// place and points "current" at it with one rename, so a failed update never touches the
+// previous version.
 const FINALIZE_SCRIPT = `
 umask 077
 PATH="$PATH:${EXTRA_PATH}"; export PATH
-version=$1; expected=$2
+version=$1; expected=$2; node=$3
 base="$HOME/.railyard/relay"; dir="$base/$version"; partial="$dir/railyard-relay.cjs.partial"
-actual=$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex"))' "$partial" 2>/dev/null) || actual=
+actual=$("$node" -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex"))' "$partial" 2>/dev/null) || actual=
 if [ "$actual" != "$expected" ]; then rm -f "$partial"; echo "result=checksum"; exit 0; fi
 mv -f "$partial" "$dir/railyard-relay.cjs" || { echo "result=failed"; exit 0; }
 cat > "$dir/railyard-relay" <<'WRAPPER'
@@ -91,13 +92,15 @@ exec node "$(dirname "$0")/railyard-relay.cjs" "$@"
 WRAPPER
 chmod 700 "$dir/railyard-relay"
 echo "$version" > "$dir/VERSION"
-ln -s "$version" "$base/current.new.$$" && node -e 'require("fs").renameSync(process.argv[1], process.argv[2])' "$base/current.new.$$" "$base/current" || { rm -f "$base/current.new.$$"; echo "result=failed"; exit 0; }
+ln -s "$version" "$base/current.new.$$" && "$node" -e 'require("fs").renameSync(process.argv[1], process.argv[2])' "$base/current.new.$$" "$base/current" || { rm -f "$base/current.new.$$"; echo "result=failed"; exit 0; }
 echo "result=ok"
 `;
 
-const CONNECT_COMMAND = '~/.railyard/relay/current/railyard-relay connect';
-// Followed by one of PI_SETUP_OPS. The request travels on stdin only.
-const PI_SETUP_COMMAND = '~/.railyard/relay/current/railyard-relay pi-setup';
+// The relay runs with the absolute Node.js path the setup chose (electron/host-node.cjs), so
+// the SSH PATH no longer matters. `pi-setup` is followed by one of PI_SETUP_OPS; its request
+// travels on stdin only.
+const connectCommand = (nodePath) => relayCommand(nodePath, EXTRA_PATH, ['connect']);
+const piSetupCommand = (nodePath, op) => relayCommand(nodePath, EXTRA_PATH, ['pi-setup', op]);
 const PI_SETUP_OPS = new Set(['summary', 'export', 'apply']);
 const PI_SETUP_TIMEOUT_MS = 60_000;
 const PI_SETUP_MAX_OUTPUT = 4 * 1024 * 1024;
@@ -127,30 +130,12 @@ function parseKeyValues(text) {
   return result;
 }
 
-function nodeVersion(value) {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)/u.exec(value ?? '');
-  return match ? match.slice(1).map(Number) : null;
-}
-
-function atLeast(version, minimum) {
-  for (let index = 0; index < 3; index++) {
-    if (version[index] !== minimum[index]) return version[index] > minimum[index];
-  }
-  return true;
-}
-
 // The host check, read step by step (electron/host-setup.cjs). Each throws a HostError naming
 // the fix; the messages are R4.5's.
 function checkPlatform(alias, values) {
   if (values.os !== 'Linux' && values.os !== 'Darwin') {
     throw new HostError(`${alias} is not a Linux or macOS machine. Railyard's relay supports only those.`, 'unsupported_os');
   }
-}
-
-function checkNode(alias, values) {
-  const node = nodeVersion(values.node);
-  if (!node) throw new HostError(`Node.js was not found on ${alias} in a non-interactive SSH session. Install Node.js 22.13 or newer there, and check that "ssh ${alias} node --version" prints it.`, 'node_missing');
-  if (!atLeast(node, MIN_NODE)) throw new HostError(`${alias} has Node.js ${values.node}, and Railyard's relay needs 22.13 or newer. Update Node.js there, and check that "ssh ${alias} node --version" prints the new version.`, 'node_old');
 }
 
 function checkPi(alias, values) {
@@ -179,20 +164,13 @@ function checkRelayFolder(alias, values) {
   if (reason) throw new HostError(`The relay folder on ${alias} can be read by other users, so the relay will not start. ${reason}`, 'insecure_folder');
 }
 
-// Interprets the host check. Returns the facts to show, or throws a HostError naming the fix.
-function checkFacts(alias, values) {
-  checkPlatform(alias, values);
-  checkNode(alias, values);
-  checkPi(alias, values);
-  checkLinger(alias, values);
-  return factsOf(values);
-}
-
 const factsOf = (values) => ({ os: values.os, osVersion: values.osVersion, arch: values.arch, node: values.node, pi: values.pi, relay: values.relay });
 
 class SshHost extends EventEmitter {
   // relay: { source, version, sha256 } of the bundled relay.
-  constructor({ id, alias, relay, sshPath = 'ssh', configFile = process.env.RAILYARD_SSH_CONFIG || undefined, env = process.env }) {
+  // recordedNode: the Node.js hosts.json recorded for this host, preferred while it is still
+  // there. nodeCacheDir: where this computer keeps the pinned Node.js archive it uploads.
+  constructor({ id, alias, relay, sshPath = 'ssh', configFile = process.env.RAILYARD_SSH_CONFIG || undefined, env = process.env, recordedNode = null, nodeCacheDir = null }) {
     super();
     this.id = id;
     this.alias = validateAlias(alias);
@@ -204,6 +182,10 @@ class SshHost extends EventEmitter {
     this.child = null;
     this.facts = null;
     this.hello = null;
+    this.recordedNode = recordedNode;
+    this.nodeCacheDir = nodeCacheDir;
+    // The Node.js the relay runs with: { path, version, source, installed }.
+    this.node = null;
   }
 
   // Runs one remote command with `input` on stdin. stdout is kept up to `maxStdout` bytes;
@@ -238,14 +220,68 @@ class SshHost extends EventEmitter {
   async probe() {
     const { stdout } = await this.run('sh -s', CHECK_SCRIPT);
     const values = parseKeyValues(stdout);
+    // Every Node.js candidate found, as "<version> <path>" (electron/host-node.cjs).
+    values.nodeFound = String(stdout).split('\n').map((line) => /^nodeFound=(.{1,1100})$/u.exec(line.trim())?.[1]).filter(Boolean).slice(0, 40);
     this.facts = factsOf(values);
     return values;
   }
 
   // The short check, judged: throws the first failure, as before the setup steps existed.
+  // Finds a usable Node.js, or installs Railyard's own.
   async check() {
-    this.facts = checkFacts(this.alias, await this.probe());
+    const values = await this.probe();
+    checkPlatform(this.alias, values);
+    if (!this.findNode(values)) await this.installNode(values);
+    checkPi(this.alias, values);
+    checkLinger(this.alias, values);
     return this.facts;
+  }
+
+  // Read-only: the Node.js to use from what the host check found, or null when none is new
+  // enough. Remembers the choice.
+  findNode(values) {
+    this.node ??= selectNode(values, this.recordedNode);
+    if (this.node) this.facts = { ...this.facts, node: this.node.version, nodePath: this.node.path };
+    return this.node;
+  }
+
+  // Read-only: how Railyard's own Node.js would be installed. Throws when it can't be.
+  nodeInstallPlan(values) {
+    let release;
+    try { release = nodeRelease(this.env); } catch { throw new HostError('Railyard’s pinned Node.js release could not be read.', 'bundle'); }
+    return nodeInstallPlan(this.alias, values, release, HostError);
+  }
+
+  // Installs Railyard's pinned Node.js in ~/.railyard/node/<version>/. The host downloads it
+  // when it can; otherwise (no curl or wget, no hash tool, or the download fails) this
+  // computer downloads it, or uses its checked copy, and uploads it over ssh. The host checks
+  // the SHA-256 either way before unpacking.
+  async installNode(values) {
+    const plan = this.nodeInstallPlan(values);
+    const install = async (mode) => {
+      const { stdout } = await this.run(`sh -s -- ${mode} ${plan.version} ${plan.file} ${plan.sha256} ${plan.url}${plan.remove.map((name) => ` ${name}`).join('')}`, NODE_INSTALL_SCRIPT, NODE_INSTALL_TIMEOUT_MS);
+      return parseKeyValues(stdout);
+    };
+    let result = plan.hostDownload ? await install('download') : { result: 'nodl' };
+    let uploaded = false;
+    if (result.result === 'nodl' || result.result === 'download') {
+      const archive = await localArchive(plan, this.nodeCacheDir, this.alias, HostError);
+      const upload = await this.run(`${NODE_UPLOAD_COMMAND} ${plan.file}`, archive, NODE_INSTALL_TIMEOUT_MS);
+      if (upload.code !== 0) throw new HostError(`Railyard could not copy Node.js to ${this.alias}. Check that your home folder there is writable, then retry.`, 'node_install');
+      uploaded = true;
+      result = await install('uploaded');
+    }
+    if (result.result === 'checksum') {
+      throw new HostError(uploaded
+        ? `The Node.js archive copied to ${this.alias} was damaged in transfer and was deleted. Retry to copy it again.`
+        : `The Node.js archive downloaded on ${this.alias} did not match Railyard's pinned checksum, so it was deleted. Retry; if it happens again, something on that network may be changing downloads.`, 'node_checksum');
+    }
+    if (result.result !== 'ok' || !validNodePath(result.path)) {
+      throw new HostError(`Railyard could not install Node.js ${plan.version} in ~/.railyard/node on ${this.alias}. Check that your home folder there is writable, then retry.`, 'node_install');
+    }
+    this.node = { path: result.path, version: plan.version, source: 'railyard', installed: true, uploaded };
+    this.facts = { ...this.facts, node: plan.version, nodePath: result.path };
+    return this.node;
   }
 
   // Uploads the bundled relay when the host has none or a different version.
@@ -255,7 +291,7 @@ class SshHost extends EventEmitter {
     if (!VERSION_PATTERN.test(version) || !SHA256_PATTERN.test(sha256)) throw new HostError('Railyard’s bundled relay is invalid. Reinstall Railyard.', 'bundle');
     const upload = await this.run(`${UPLOAD_COMMAND} ${version}`, source, UPLOAD_TIMEOUT_MS);
     if (upload.code !== 0) throw new HostError(`Railyard could not copy its relay to ${this.alias}. Check that your home folder there is writable, then retry.`, 'upload');
-    const { stdout } = await this.run(`sh -s -- ${version} ${sha256}`, FINALIZE_SCRIPT);
+    const { stdout } = await this.run(`sh -s -- ${version} ${sha256} '${this.nodePath()}'`, FINALIZE_SCRIPT);
     const result = parseKeyValues(stdout).result;
     if (result === 'checksum') throw new HostError(`The relay copied to ${this.alias} was damaged in transfer and was deleted. The previous relay was kept. Retry to copy it again.`, 'checksum');
     if (result !== 'ok') throw new HostError(`Railyard could not install its relay on ${this.alias}. Check that your home folder there is writable, then retry.`, 'install');
@@ -283,7 +319,7 @@ class SshHost extends EventEmitter {
   async piSetup(op, request, timeout = PI_SETUP_TIMEOUT_MS) {
     if (!PI_SETUP_OPS.has(op)) throw new HostError('Unknown Pi setup operation.', 'invalid_request');
     await this.prepareRelay();
-    const { code, stdout, truncated } = await this.run(`${PI_SETUP_COMMAND} ${op}`, `${JSON.stringify(request)}\n`, timeout, PI_SETUP_MAX_OUTPUT);
+    const { code, stdout, truncated } = await this.run(piSetupCommand(this.nodePath(), op), `${JSON.stringify(request)}\n`, timeout, PI_SETUP_MAX_OUTPUT);
     if (truncated) throw invalidResponse('Pi setup reply');
     let reply;
     try { reply = JSON.parse(stdout.trim().split('\n').at(-1)); } catch {
@@ -310,7 +346,7 @@ class SshHost extends EventEmitter {
     const stopIfCancelled = () => { if (this.cancelled) throw new HostError(`Connecting to ${this.alias} was cancelled.`, 'cancelled'); };
     const { runSetup } = require('./host-setup.cjs');
     const result = await runSetup(this, { stopIfCancelled, onProgress: (steps) => this.emit('setup', steps) });
-    return { uploaded: result.uploaded, hello: result.hello, facts: this.facts, runtime: result.runtime, steps: result.steps };
+    return { uploaded: result.uploaded, hello: result.hello, facts: this.facts, runtime: result.runtime, steps: result.steps, node: this.node };
   }
 
   // Runs only the setup steps' checks, which change nothing on the host. Never throws a step's
@@ -356,7 +392,7 @@ class SshHost extends EventEmitter {
 
   open() {
     this.close();
-    const child = spawn(this.sshPath, sshArgs(this.alias, CONNECT_COMMAND, this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(this.env), windowsHide: true });
+    const child = spawn(this.sshPath, sshArgs(this.alias, connectCommand(this.nodePath()), this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(this.env), windowsHide: true });
     let stderr = '';
     child.stderr.on('data', (chunk) => { if (stderr.length < 65_536) stderr += chunk; });
     child.stdin.on('error', () => {});
@@ -408,6 +444,11 @@ class SshHost extends EventEmitter {
   request(type, params, timeout) {
     if (!this.client) return Promise.reject(new HostError(`Railyard is not connected to ${this.alias}.`, 'disconnected'));
     return this.client.request(type, params, timeout);
+  }
+
+  // The Node.js the relay runs with: the setup's choice, or "node" on PATH before it has run.
+  nodePath() {
+    return this.node?.path ?? 'node';
   }
 
   get connected() {
@@ -487,4 +528,4 @@ function checkListing(value) {
   return { path: value.path, parent: value.parent, home: value.home, entries: [...value.entries] };
 }
 
-module.exports = { checkPlatform, checkNode, checkPi, checkLinger, checkRelayFolder, checkRuntime, checkAuthInfo, checkLevels, checkListing, SshHost, HostError, validateAlias, sshArgs, sshFailure, checkFacts, parseKeyValues, SSH_OPTIONS, CONNECT_COMMAND, PI_SETUP_COMMAND };
+module.exports = { checkPlatform, checkPi, checkLinger, checkRelayFolder, checkRuntime, checkAuthInfo, checkLevels, checkListing, SshHost, HostError, validateAlias, sshArgs, sshFailure, parseKeyValues, SSH_OPTIONS, connectCommand, piSetupCommand };

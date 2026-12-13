@@ -6,10 +6,15 @@
 // The alias prefix picks a host's behaviour:
 //   unreachable*  could not resolve the host      refused*   key not accepted
 //   hostkey*      unknown host key                nonode*    no Node.js on PATH
-//   oldnode*      Node.js 20                      nopi*      no Pi on PATH
+//   oldnode*      Node.js 20 on PATH, nothing else nopi*      no Pi on PATH
 //   oldpi*        Pi 1.8.0                        nosignin*  Pi not signed in
 //   linger*       logind KillUserProcesses=yes and no linger
 //   insecure*     ~/.railyard/relay exists and others can read it (mode 0755)
+//   nvmnode*      the `dev` case: a Node.js v18 first on PATH, nvm's v20.11.0 and v22.22.2 and
+//                 fnm's v22.14.0 in the home folder
+// Hosts without any Node.js (Pi there is a standalone stand-in that doesn't need one on PATH):
+//   nonode*       downloads with curl            nodl*      no curl or wget
+//   noinet*       curl fails (no internet)       nospace*   10 MB free in the home folder
 // RAILYARD_FAKE_SSH_DOWN=<name,...> makes those hosts unreachable, as does a file $RAILYARD_FAKE_SSH_ROOT/down-<name> while it exists. RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads; RAILYARD_FAKE_SSH_STDIN_LOG=1 records stdin. RAILYARD_FAKE_SSH_PI is the Pi to install.
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -49,19 +54,32 @@ if (name.startsWith('insecure') && !fs.existsSync(join(home, '.railyard'))) {
   fs.chmodSync(join(home, '.railyard', 'relay'), 0o755);
 }
 const link = (target, file) => { try { fs.symlinkSync(target, join(bin, file)); } catch {} };
+const script = (path, text) => { if (!fs.existsSync(path)) { fs.mkdirSync(join(path, '..'), { recursive: true }); fs.writeFileSync(path, text, { mode: 0o755 }); } };
+// A Node.js that reports `version` and runs as this machine's Node.js.
+const fakeNode = (path, version) => script(path, `#!/bin/sh\nif [ "$1" = --version ]; then echo ${version}; exit 0; fi\nexec '${process.execPath}' "$@"\n`);
+const noNode = /^(?:nonode|nodl|noinet|nospace)/u.test(name);
 // Basic tools only, so a host without Node really has none (this machine has /usr/bin/node).
 // A linger host is Linux (logind is checked only there), even when the tests run on macOS.
 if (name.startsWith('linger') && !fs.existsSync(join(bin, 'uname'))) {
   fs.writeFileSync(join(bin, 'uname'), '#!/bin/sh\nif [ "$1" = -s ]; then echo Linux; else exec /usr/bin/uname "$@"; fi\n', { mode: 0o755 });
 }
 // Terminals (T6) also need script, stty and ps, and the Diff tab needs git.
+// Installing Node.js (H2) needs tar, xz or gzip, a SHA-256 tool, df and curl.
 for (const tool of ['sh', 'bash', 'cat', 'mkdir', 'mv', 'rm', 'ln', 'chmod', 'uname', 'head', 'id', 'dirname', 'env', 'sleep', 'kill', 'printf', 'echo', 'test', 'ls',
-  'script', 'stty', 'ps', 'tput', 'seq', 'git', 'yes', 'wc', 'pwd', 'touch']) {
+  'script', 'stty', 'ps', 'tput', 'seq', 'git', 'yes', 'wc', 'pwd', 'touch', 'tar', 'xz', 'gzip', 'sha256sum', 'shasum', ...(name.startsWith('nospace') ? [] : ['df']),
+  ...(name.startsWith('nodl') || name.startsWith('noinet') ? [] : ['curl'])]) {
   for (const dir of ['/usr/bin', '/bin']) if (fs.existsSync(join(dir, tool))) { link(join(dir, tool), tool); break; }
 }
+if (name.startsWith('noinet')) script(join(bin, 'curl'), '#!/bin/sh\necho "curl: (6) Could not resolve host: nodejs.org" >&2\nexit 6\n');
+if (name.startsWith('nospace')) script(join(bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/sda1 1000000 989760 10240 99% /"\n');
 if (name.startsWith('oldnode')) {
-  if (!fs.existsSync(join(bin, 'node'))) fs.writeFileSync(join(bin, 'node'), '#!/bin/sh\necho v20.11.0\n', { mode: 0o755 });
-} else if (!name.startsWith('nonode')) link(process.execPath, 'node');
+  fakeNode(join(bin, 'node'), 'v20.11.0');
+} else if (name.startsWith('nvmnode')) {
+  fakeNode(join(bin, 'node'), 'v18.19.1');
+  for (const version of ['v20.11.0', 'v22.22.2']) fakeNode(join(home, '.nvm', 'versions', 'node', version, 'bin', 'node'), version);
+  fakeNode(join(home, '.local', 'share', 'fnm', 'node-versions', 'v22.14.0', 'installation', 'bin', 'node'), 'v22.14.0');
+} else if (!name.startsWith('nonode') && !noNode) link(process.execPath, 'node');
+if (noNode && !name.startsWith('nopi')) script(join(bin, 'pi'), `#!/bin/sh\nexec '${process.execPath}' '${process.env.RAILYARD_FAKE_SSH_PI || join(__dirname, 'fake-pi.cjs')}' "$@"\n`);
 if (!name.startsWith('nopi') && !fs.existsSync(join(bin, 'pi'))) {
   fs.copyFileSync(process.env.RAILYARD_FAKE_SSH_PI || join(__dirname, 'fake-pi.cjs'), join(bin, 'pi'));
   fs.chmodSync(join(bin, 'pi'), 0o755);

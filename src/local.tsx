@@ -920,7 +920,7 @@ function HostChecklist({ host, steps, onCopyPiSetup, onRetry }: { host: Railyard
   const done = steps.filter((step) => step.status === 'ok').length;
   const list = (shown: HostSetupStep[], name = 'Setup checks') => <ol className="setup-steps" aria-label={name}>
     {shown.map((step) => <li key={step.id} className={`setup-step is-${step.status}`}>
-      <div className="setup-step-row"><StepIcon status={step.status} /><span>{step.label}</span></div>
+      <div className="setup-step-row"><StepIcon status={step.status} /><span title={step.status === 'ok' ? step.note : undefined}>{step.label}{step.status === 'ok' && step.note && <span className="setup-step-note"> · {step.note}</span>}</span></div>
       {step === blocking && <div className="setup-step-detail">
         {step.message && <p className={step.status === 'failed' ? 'host-error' : 'host-message'}>{step.message}</p>}
         <div className="host-actions">
