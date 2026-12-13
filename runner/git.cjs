@@ -4,7 +4,7 @@
 // shell), with a 30 s timeout, without prompts and without the user's pager, colors, external
 // diff programs or textconv filters. Diffs and commit messages are never logged.
 const { spawn } = require('node:child_process');
-const { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } = require('node:fs');
+const { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { isAbsolute, join, resolve } = require('node:path');
 
@@ -549,7 +549,13 @@ async function worktreeFiles(repo, from, untracked) {
     const indexPath = await repo.git(['rev-parse', '--git-path', 'index']);
     if (indexPath.code !== 0) throw failure(indexPath);
     const realIndex = resolve(repo.root, firstLine(indexPath.stdout));
-    if (existsSync(realIndex)) copyFileSync(realIndex, indexFile);
+    if (existsSync(realIndex)) {
+      copyFileSync(realIndex, indexFile);
+      // Keep the index's own mtime: git compares it with each entry's to spot "racily clean"
+      // files (changed within the same second, size unchanged). A fresh mtime hides those edits.
+      const { atime, mtime } = statSync(realIndex);
+      utimesSync(indexFile, atime, mtime);
+    }
     const env = { ...repo.env, GIT_INDEX_FILE: indexFile };
     const added = await repo.git(['add', '--intent-to-add', '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input: Buffer.from(`${untracked.join('\0')}\0`) });
     if (added.code !== 0) throw failure(added, 'git_failed', 'Untracked files could not be read.');
