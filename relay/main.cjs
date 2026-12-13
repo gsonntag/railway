@@ -1,0 +1,37 @@
+// railyard-relay: `connect` bridges an SSH session to the relay daemon, `daemon` runs the
+// daemon itself, `version` prints the bundle's version and protocol.
+const { PROTOCOL_VERSION } = require('./protocol.cjs');
+const { RELAY_VERSION } = require('./version.cjs');
+
+async function main(argv, script) {
+  const command = argv[0];
+  if (command === 'version') {
+    process.stdout.write(`${JSON.stringify({ version: RELAY_VERSION, protocol: PROTOCOL_VERSION })}\n`);
+    return;
+  }
+  if (command === 'connect') {
+    await require('./connect.cjs').connect({ script });
+    return;
+  }
+  if (command === 'daemon') {
+    const { RelayDaemon } = require('./daemon.cjs');
+    const daemon = new RelayDaemon();
+    process.on('SIGTERM', () => daemon.shutdown('SIGTERM'));
+    process.on('SIGINT', () => daemon.shutdown('SIGINT'));
+    process.on('SIGHUP', () => {});
+    process.on('uncaughtException', (error) => {
+      daemon.log(`relay crashed: ${error?.code ?? error?.name ?? 'error'}`);
+      process.exit(1);
+    });
+    if (!(await daemon.start())) process.exit(0); // Another daemon already runs for this user.
+    return;
+  }
+  process.stderr.write('Usage: railyard-relay connect | daemon | version\n');
+  process.exitCode = 2;
+}
+
+module.exports = { main };
+if (require.main === module) main(process.argv.slice(2), __filename).catch((error) => {
+  process.stderr.write(`railyard-relay: ${error?.message ?? 'failed'}\n`);
+  process.exit(1);
+});

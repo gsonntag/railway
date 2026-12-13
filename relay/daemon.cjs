@@ -1,0 +1,429 @@
+// The relay daemon: one per user per machine. It listens only on a Unix socket in the
+// user's 0700 relay folder, runs Pi sessions with the shared runner, logs every session
+// event with a sequence number, and keeps working while no client is connected.
+const fs = require('node:fs');
+const net = require('node:net');
+const { dirname, isAbsolute, join } = require('node:path');
+const { PiRunner, canonicalDirectory, sessionTitle } = require('../runner/pi-runner.cjs');
+const { PROTOCOL_VERSION, LineReader, RequestError, parseRequest, settledState } = require('./protocol.cjs');
+const { SessionLog } = require('./session-log.cjs');
+const { relayPaths, secureFolder, createLogger } = require('./files.cjs');
+const { RELAY_VERSION } = require('./version.cjs');
+
+const MINUTE = 60_000;
+const envMs = (name, fallback) => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+};
+
+// Runs Pi in the folder the relay recorded for each session.
+class RelayRunner extends PiRunner {
+  constructor(options, log) {
+    super(options);
+    this.log = log;
+  }
+
+  // A session is "saved" for naming purposes once its first turn was logged.
+  savedSession(sessionId) {
+    const meta = this.log.meta(sessionId);
+    return meta && meta.lastSeq > 0 ? meta : undefined;
+  }
+
+  async resolveDirectory({ sessionId }) {
+    const meta = this.log.meta(sessionId);
+    if (!meta) throw new RequestError('This session is not on this host.', 'unknown_session');
+    const directory = await canonicalDirectory(meta.cwd);
+    if (directory !== meta.cwd) throw new Error('That project folder is unavailable on this host.');
+    return directory;
+  }
+
+  isAlive(sessionId) {
+    const session = this.sessions.get(sessionId);
+    return Boolean(session && !session.processFailed);
+  }
+}
+
+class RelayDaemon {
+  constructor({ home, env = process.env, idleExitMs, piIdleMs, onExit = (code) => process.exit(code) } = {}) {
+    this.paths = relayPaths(home);
+    this.idleExitMs = idleExitMs ?? envMs('RAILYARD_RELAY_IDLE_EXIT_MS', 30 * MINUTE);
+    this.piIdleMs = piIdleMs ?? envMs('RAILYARD_RELAY_PI_IDLE_MS', 15 * MINUTE);
+    this.onExit = onExit;
+    this.log = createLogger(this.paths.log);
+    this.sessionLog = new SessionLog(this.paths.sessions);
+    this.runner = new RelayRunner({ env, emit: (event) => this.onRunnerEvent(event) }, this.sessionLog);
+    this.clients = new Set();
+    this.state = new Map(); // sessionId → { busy, pending, piTimer }
+    this.idleTimer = null;
+    this.stopping = false;
+  }
+
+  async start() {
+    secureFolder(this.paths.dir);
+    if (!this.acquireLock()) return false;
+    process.umask(0o077);
+    try {
+      this.recover();
+      try { fs.unlinkSync(this.paths.socket); } catch {}
+      this.server = net.createServer((socket) => this.accept(socket));
+      await new Promise((resolve, reject) => {
+        this.server.once('error', reject);
+        this.server.listen(this.paths.socket, () => { this.server.off('error', reject); resolve(); });
+      });
+      fs.chmodSync(this.paths.socket, 0o600);
+    } catch (error) {
+      this.releaseLock();
+      throw error;
+    }
+    this.log(`relay ${RELAY_VERSION} started (protocol ${PROTOCOL_VERSION})`);
+    this.scheduleIdleExit();
+    return true;
+  }
+
+  // One daemon per user: relay.pid is created exclusively. A lock left by a dead process is replaced.
+  acquireLock() {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = fs.openSync(this.paths.lock, 'wx', 0o600);
+        fs.writeSync(fd, `${process.pid}\n`);
+        fs.closeSync(fd);
+        this.lockHeld = true;
+        return true;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        const pid = Number(fs.readFileSync(this.paths.lock, 'utf8').trim());
+        if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid)) return false;
+        fs.rmSync(this.paths.lock, { force: true });
+      }
+    }
+    return false;
+  }
+
+  releaseLock() {
+    if (!this.lockHeld) return;
+    this.lockHeld = false;
+    try {
+      if (Number(fs.readFileSync(this.paths.lock, 'utf8').trim()) === process.pid) fs.rmSync(this.paths.lock, { force: true });
+    } catch {}
+  }
+
+  // Sessions left working by a crashed daemon or a reboot become interrupted.
+  recover() {
+    for (const id of this.sessionLog.load()) {
+      const meta = this.sessionLog.meta(id);
+      if (meta.state !== 'working') continue;
+      const turnId = this.sessionLog.activeTurnId(id);
+      if (turnId) this.record(id, { type: 'settled', turnId, aborted: true, failed: false, interrupted: true, at: new Date().toISOString() });
+      else this.setState(id, 'interrupted');
+      this.log(`session ${id} was working when the relay stopped; marked interrupted`);
+    }
+  }
+
+  accept(socket) {
+    const client = { socket, ready: false, subscriptions: new Set() };
+    this.clients.add(client);
+    this.scheduleIdleExit();
+    this.log(`client connected (${this.clients.size} connected)`);
+    const reader = new LineReader((line) => this.receive(client, line), () => {
+      this.send(client, { type: 'response', id: null, ok: false, error: 'A request was too large.', code: 'too_large' });
+      socket.end();
+    });
+    socket.on('data', (chunk) => reader.push(chunk));
+    socket.on('error', () => {});
+    socket.on('close', () => {
+      this.clients.delete(client);
+      this.log(`client disconnected (${this.clients.size} connected)`);
+      this.scheduleIdleExit();
+    });
+  }
+
+  receive(client, line) {
+    let request;
+    try { request = parseRequest(line); } catch (error) {
+      this.send(client, { type: 'response', id: error.requestId ?? null, ok: false, error: error.message, code: error.code });
+      return;
+    }
+    if (!client.ready && request.type !== 'hello') {
+      this.send(client, { type: 'response', id: request.id, ok: false, error: 'Send hello first.', code: 'hello_required' });
+      return;
+    }
+    Promise.resolve().then(() => this.handle(client, request)).then(
+      (data) => { if (data !== undefined) this.send(client, { type: 'response', id: request.id, ok: true, data }); },
+      (error) => {
+        const known = error instanceof RequestError || (error instanceof Error && !error.code);
+        if (!known) this.log(`request ${request.type} failed: ${error?.code ?? 'error'}`);
+        this.send(client, { type: 'response', id: request.id, ok: false, error: known ? error.message : 'The relay could not complete that request.', code: error.code ?? 'failed' });
+      },
+    );
+  }
+
+  async handle(client, { id: requestId, type, params }) {
+    switch (type) {
+      case 'hello': return this.hello(client, requestId, params);
+      case 'ping': return { pong: true };
+      case 'inspect': return this.inspect();
+      case 'check_auth': await this.ensureCatalog(); return this.runner.checkAuth(params.modelId);
+      case 'thinking_levels': await this.ensureCatalog(); return { levels: await this.runner.thinkingLevels(params.modelId) };
+      case 'list_directories': return listDirectories(params.path, this.paths.home);
+      case 'list_sessions': return { sessions: this.sessionLog.list() };
+      case 'start_session': return this.startSession(params);
+      case 'prompt': return this.prompt(params);
+      case 'stop': return this.runner.stopSession(params.sessionId);
+      case 'subscribe': return this.subscribe(client, requestId, params);
+      case 'unsubscribe': client.subscriptions.delete(params.sessionId); return { unsubscribed: true };
+      default: throw new RequestError('Unknown request type.', 'unknown_request');
+    }
+  }
+
+  hello(client, requestId, { protocol, relayVersion }) {
+    const idle = !this.anyWorking() && [...this.clients].every((other) => other === client || !other.ready);
+    if (protocol !== PROTOCOL_VERSION) {
+      // An idle relay on another protocol exits, so the next connection starts the installed version.
+      const restarting = idle;
+      this.send(client, { type: 'response', id: requestId, ok: false, code: 'incompatible_protocol', restarting, relayVersion: RELAY_VERSION, protocol: PROTOCOL_VERSION,
+        error: `Railyard uses relay protocol ${protocol}, but this host's relay ${RELAY_VERSION} uses protocol ${PROTOCOL_VERSION}.` });
+      if (restarting) this.shutdown('replaced by a newer protocol');
+      return undefined;
+    }
+    if (relayVersion && relayVersion !== RELAY_VERSION && idle) {
+      this.send(client, { type: 'response', id: requestId, ok: false, code: 'restarting', restarting: true, relayVersion: RELAY_VERSION, protocol: PROTOCOL_VERSION,
+        error: `This host's relay ${RELAY_VERSION} is restarting as ${relayVersion}.` });
+      this.shutdown(`replaced by ${relayVersion}`);
+      return undefined;
+    }
+    client.ready = true;
+    return { protocol: PROTOCOL_VERSION, relayVersion: RELAY_VERSION, platform: process.platform, arch: process.arch, node: process.version, pid: process.pid };
+  }
+
+  async ensureCatalog() {
+    const result = await this.runner.inspect();
+    if (result.status !== 'ready') {
+      this.runner.inspectPromise = null; // Look again next time; Pi may have been fixed.
+      throw new RequestError(result.message || 'Pi is not ready on this host.', 'pi_not_ready');
+    }
+    return result;
+  }
+
+  async inspect() {
+    const result = await this.runner.inspect();
+    if (result.status !== 'ready') this.runner.inspectPromise = null;
+    return result;
+  }
+
+  async startSession({ sessionId, cwd, modelId, thinkingLevel }) {
+    await this.ensureCatalog();
+    if (!this.sessionLog.has(sessionId)) {
+      if (cwd === undefined) throw new RequestError('Choose a project folder before starting a session.');
+      const directory = await canonicalDirectory(resolvePath(cwd, this.paths.home));
+      this.sessionLog.create({ id: sessionId, cwd: directory, modelId, effort: thinkingLevel });
+      this.log(`session ${sessionId} created`);
+    } else if (cwd !== undefined) {
+      const directory = await canonicalDirectory(resolvePath(cwd, this.paths.home)).catch(() => null);
+      if (directory !== this.sessionLog.meta(sessionId).cwd) throw new RequestError('A session cannot change its project folder.');
+    }
+    if (!this.runner.isAlive(sessionId)) {
+      await this.runner.releaseSession(sessionId).catch(() => {});
+      await this.runner.startSession({ sessionId, modelId, thinkingLevel });
+    }
+    return { sessionId, cwd: this.sessionLog.meta(sessionId).cwd };
+  }
+
+  // Only one prompt runs per session. Events that arrive before Pi accepts the prompt are
+  // held, so the log always has turn_started before the turn's text.
+  async prompt({ sessionId, turnId, message, modelId, thinkingLevel, delivery }) {
+    const meta = this.sessionLog.meta(sessionId);
+    if (!meta) throw new RequestError('This session is not on this host.', 'unknown_session');
+    const state = this.sessionState(sessionId);
+    if (state.busy || this.runner.isWorking(sessionId)) throw new RequestError('Pi is already working on this session.', 'busy');
+    state.busy = true;
+    clearTimeout(state.piTimer);
+    this.scheduleIdleExit();
+    try {
+      await this.ensureCatalog();
+      if (!this.runner.isAlive(sessionId)) {
+        await this.runner.releaseSession(sessionId).catch(() => {});
+        await this.runner.startSession({ sessionId, modelId, thinkingLevel });
+      }
+      state.pending = { turnId, held: [] };
+      const startedAt = new Date().toISOString();
+      const result = await this.runner.prompt({ sessionId, turnId, message, modelId, thinkingLevel, ...(delivery ? { delivery } : {}) });
+      const held = state.pending.held;
+      state.pending = null;
+      if (!result.accepted) {
+        state.busy = false;
+        this.afterTurn(sessionId);
+        return result;
+      }
+      if (meta.lastSeq === 0 || meta.title === 'New session') this.sessionLog.update(sessionId, { title: sessionTitle(message) });
+      this.sessionLog.update(sessionId, { modelId, effort: thinkingLevel });
+      const modelName = this.runner.models.find(({ id }) => id === modelId)?.name ?? modelId;
+      this.record(sessionId, { type: 'turn_started', turnId, prompt: message, modelId, modelName, effort: thinkingLevel, ...(delivery ? { delivery } : {}), at: startedAt });
+      this.log(`session ${sessionId} turn started`);
+      for (const event of held) this.onRunnerEvent(event);
+      return result;
+    } catch (error) {
+      state.pending = null;
+      state.busy = false;
+      this.afterTurn(sessionId);
+      throw error;
+    }
+  }
+
+  onRunnerEvent(event) {
+    const { sessionId, type } = event;
+    if (!this.sessionLog.has(sessionId)) return;
+    const state = this.sessionState(sessionId);
+    if (state.pending) {
+      state.pending.held.push(event);
+      return;
+    }
+    const at = new Date().toISOString();
+    if (type === 'text') this.record(sessionId, { type, turnId: event.turnId, text: event.text });
+    else if (type === 'activity') this.record(sessionId, { type, turnId: event.turnId, label: event.label });
+    else if (type === 'settled') {
+      // A stop requested before Pi accepted the prompt settles a turn that was never logged.
+      if (this.sessionLog.activeTurnId(sessionId) !== event.turnId) return;
+      this.record(sessionId, { type, turnId: event.turnId, aborted: event.aborted, failed: event.failed, at });
+      this.log(`session ${sessionId} turn settled (${event.aborted ? 'stopped' : event.failed ? 'failed' : 'done'})`);
+    } else if (type === 'exit') {
+      // Pi exiting while idle is not a failure: the next prompt resumes the session.
+      if (state.busy || this.sessionLog.meta(sessionId).state === 'working') this.record(sessionId, { type: 'exit', at });
+      this.log(`session ${sessionId} Pi process exited`);
+    }
+  }
+
+  // Appends an event, updates the session's state and sends it to subscribed clients.
+  record(sessionId, event) {
+    const record = this.sessionLog.append(sessionId, event);
+    this.broadcast(sessionId, record);
+    if (event.type === 'turn_started') this.setState(sessionId, 'working');
+    if (event.type === 'settled') {
+      this.setState(sessionId, settledState(event));
+      this.sessionState(sessionId).busy = false;
+      this.afterTurn(sessionId);
+    }
+    if (event.type === 'exit' && this.sessionLog.meta(sessionId).state === 'working') {
+      this.setState(sessionId, 'failed');
+      this.sessionState(sessionId).busy = false;
+      this.afterTurn(sessionId);
+    }
+  }
+
+  setState(sessionId, state) {
+    if (this.sessionLog.meta(sessionId).state === state) return;
+    this.sessionLog.update(sessionId, { state });
+    this.broadcast(sessionId, this.sessionLog.append(sessionId, { type: 'state', state }));
+  }
+
+  broadcast(sessionId, { seq, event }) {
+    for (const client of this.clients) {
+      if (client.subscriptions.has(sessionId)) this.send(client, { type: 'event', sessionId, seq, event });
+    }
+  }
+
+  // Replays logged events after afterSeq, then streams live ones. Reading the log, writing
+  // the replay and joining the subscribers happen in one tick, so nothing is missed or repeated.
+  subscribe(client, requestId, { sessionId, afterSeq }) {
+    const meta = this.sessionLog.meta(sessionId);
+    if (!meta) throw new RequestError('This session is not on this host.', 'unknown_session');
+    const records = this.sessionLog.readAfter(sessionId, afterSeq);
+    for (const { seq, event } of records) this.send(client, { type: 'event', sessionId, seq, event });
+    client.subscriptions.add(sessionId);
+    this.send(client, { type: 'response', id: requestId, ok: true, data: {
+      lastSeq: meta.lastSeq, state: meta.state, title: meta.title, cwd: meta.cwd, replayed: records.length,
+      activeTurnId: this.sessionLog.activeTurnId(sessionId),
+    } });
+    return undefined;
+  }
+
+  sessionState(sessionId) {
+    let state = this.state.get(sessionId);
+    if (!state) this.state.set(sessionId, state = { busy: false, pending: null, piTimer: null });
+    return state;
+  }
+
+  // Stops an idle session's Pi after a while; the next prompt resumes it with --session-id.
+  afterTurn(sessionId) {
+    const state = this.sessionState(sessionId);
+    clearTimeout(state.piTimer);
+    state.piTimer = setTimeout(() => {
+      if (state.busy) return;
+      this.runner.releaseSession(sessionId).then((released) => {
+        if (released) this.log(`session ${sessionId} Pi stopped after being idle`);
+      }, () => {});
+    }, this.piIdleMs);
+    state.piTimer.unref?.();
+    this.scheduleIdleExit();
+  }
+
+  anyWorking() {
+    for (const [id, state] of this.state) if (state.busy || this.runner.isWorking(id)) return true;
+    return false;
+  }
+
+  // Exits after the idle timeout with no clients and no working session.
+  scheduleIdleExit() {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    if (this.stopping || this.clients.size || this.anyWorking()) return;
+    this.idleTimer = setTimeout(() => {
+      if (!this.clients.size && !this.anyWorking()) this.shutdown('idle');
+    }, this.idleExitMs);
+  }
+
+  send(client, message) {
+    if (!client.socket.destroyed && client.socket.writable) client.socket.write(`${JSON.stringify(message)}\n`);
+  }
+
+  async shutdown(reason) {
+    if (this.stopping) return;
+    this.stopping = true;
+    clearTimeout(this.idleTimer);
+    this.log(`relay stopping: ${reason}`);
+    for (const state of this.state.values()) clearTimeout(state.piTimer);
+    // Work stopped by a shutdown signal is recorded as interrupted.
+    for (const [id, state] of this.state) {
+      if (!state.busy && !this.runner.isWorking(id)) continue;
+      const turnId = this.sessionLog.activeTurnId(id);
+      if (turnId) this.record(id, { type: 'settled', turnId, aborted: true, failed: false, interrupted: true, at: new Date().toISOString() });
+    }
+    this.server?.close();
+    for (const client of this.clients) client.socket.end();
+    try { fs.unlinkSync(this.paths.socket); } catch {}
+    this.releaseLock();
+    await this.runner.close().catch(() => {});
+    this.onExit(0);
+  }
+}
+
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+}
+
+function resolvePath(input, home) {
+  if (!input || input === '~') return home;
+  if (input.startsWith('~/')) return join(home, input.slice(2));
+  return isAbsolute(input) ? input : join(home, input);
+}
+
+// Folder names only. Never file names, contents or other metadata.
+async function listDirectories(input, home) {
+  const path = await canonicalDirectory(resolvePath(input, home)).catch(() => {
+    throw new RequestError('That folder is unavailable on this host.', 'unavailable');
+  });
+  let entries;
+  try { entries = await fs.promises.readdir(path, { withFileTypes: true }); } catch {
+    throw new RequestError('That folder cannot be read on this host.', 'unavailable');
+  }
+  const names = [];
+  for (const entry of entries) {
+    if (entry.isDirectory()) names.push(entry.name);
+    else if (entry.isSymbolicLink()) {
+      try { if ((await fs.promises.stat(join(path, entry.name))).isDirectory()) names.push(entry.name); } catch {}
+    }
+  }
+  names.sort((a, b) => a.localeCompare(b));
+  return { path, parent: path === '/' ? null : dirname(path), home, entries: names.slice(0, 5_000) };
+}
+
+module.exports = { RelayDaemon, listDirectories, resolvePath };

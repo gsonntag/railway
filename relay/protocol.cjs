@@ -1,0 +1,144 @@
+// The relay protocol: JSON lines in both directions, independent of the transport that
+// carries them (SSH today). Shared by the relay and Railyard's main process.
+//
+//   client → relay   { id, type, ...params }                       a request
+//   relay  → client  { type: 'response', id, ok: true, data }      or { ok: false, error, code? }
+//   relay  → client  { type: 'event', sessionId, seq, event }      a logged session event
+//
+// The first request on a connection must be `hello`.
+const PROTOCOL_VERSION = 1;
+const MAX_LINE_BYTES = 1024 * 1024;
+const ID_PATTERN = /^[\w-]{1,80}$/u;
+const REQUEST_ID_PATTERN = /^[\w-]{1,64}$/u;
+const VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9a-f]{12})?$/u;
+const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+class RequestError extends Error {
+  constructor(message, code = 'invalid_request') {
+    super(message);
+    this.code = code;
+  }
+}
+
+const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const id = (value) => typeof value === 'string' && ID_PATTERN.test(value);
+const modelId = (value) => typeof value === 'string' && value.length > 2 && value.length <= 200 && /^[^/\s]+\/\S+$/u.test(value);
+const effort = (value) => typeof value === 'string' && EFFORTS.has(value);
+const path = (value) => typeof value === 'string' && value.length <= 4096 && !value.includes('\0');
+const optional = (check) => (value) => value === undefined || check(value);
+
+// Every request type, with a check per allowed parameter. Unknown parameters are rejected.
+const REQUESTS = {
+  hello: { protocol: (value) => Number.isInteger(value) && value > 0 && value < 1000, relayVersion: optional((value) => typeof value === 'string' && VERSION_PATTERN.test(value)) },
+  inspect: {},
+  check_auth: { modelId },
+  thinking_levels: { modelId },
+  list_directories: { path: optional(path) },
+  list_sessions: {},
+  start_session: { sessionId: id, cwd: optional((value) => path(value) && value.length > 0), modelId, thinkingLevel: effort },
+  prompt: {
+    sessionId: id, turnId: id,
+    message: (value) => typeof value === 'string' && value.trim().length > 0 && value.length <= 100_000,
+    modelId, thinkingLevel: effort, delivery: optional((value) => value === 'next' || value === 'queued'),
+  },
+  stop: { sessionId: id },
+  subscribe: { sessionId: id, afterSeq: (value) => Number.isSafeInteger(value) && value >= 0 },
+  unsubscribe: { sessionId: id },
+  ping: {},
+};
+const REQUIRED = { hello: ['protocol'], check_auth: ['modelId'], thinking_levels: ['modelId'], start_session: ['sessionId', 'modelId', 'thinkingLevel'], prompt: ['sessionId', 'turnId', 'message', 'modelId', 'thinkingLevel'], stop: ['sessionId'], subscribe: ['sessionId', 'afterSeq'], unsubscribe: ['sessionId'] };
+
+// Returns { id, type, params } or throws a RequestError. The request ID is returned when it
+// is valid even if the rest is not, so the error can be answered.
+function parseRequest(line) {
+  let message;
+  try { message = JSON.parse(line); } catch { throw new RequestError('The request is not valid JSON.'); }
+  if (!isObject(message)) throw new RequestError('The request must be an object.');
+  const { id: requestId, type, ...params } = message;
+  if (typeof requestId !== 'string' || !REQUEST_ID_PATTERN.test(requestId)) throw new RequestError('The request has an invalid ID.');
+  const fail = (text, code) => { const error = new RequestError(text, code); error.requestId = requestId; throw error; };
+  if (typeof type !== 'string' || !Object.hasOwn(REQUESTS, type)) fail('Unknown request type.', 'unknown_request');
+  const checks = REQUESTS[type];
+  for (const [key, value] of Object.entries(params)) {
+    if (!Object.hasOwn(checks, key) || !checks[key](value)) fail(`Invalid ${type} parameter: ${key.slice(0, 40)}.`);
+  }
+  for (const key of REQUIRED[type] ?? []) if (params[key] === undefined) fail(`Missing ${type} parameter: ${key}.`);
+  return { id: requestId, type, params };
+}
+
+// Splits a byte stream into lines, refusing a line longer than the limit.
+class LineReader {
+  constructor(onLine, onOverflow, limit = MAX_LINE_BYTES) {
+    const { StringDecoder } = require('node:string_decoder');
+    this.decoder = new StringDecoder('utf8');
+    this.buffer = '';
+    this.onLine = onLine;
+    this.onOverflow = onOverflow;
+    this.limit = limit;
+    this.stopped = false;
+  }
+
+  push(chunk) {
+    if (this.stopped) return;
+    this.buffer += this.decoder.write(chunk);
+    let end;
+    while (!this.stopped && (end = this.buffer.indexOf('\n')) !== -1) {
+      const line = this.buffer.slice(0, end).replace(/\r$/u, '');
+      this.buffer = this.buffer.slice(end + 1);
+      if (Buffer.byteLength(line) > this.limit) return this.overflow();
+      if (line) this.onLine(line);
+    }
+    if (Buffer.byteLength(this.buffer) > this.limit) this.overflow();
+  }
+
+  overflow() {
+    this.stopped = true;
+    this.buffer = '';
+    this.onOverflow();
+  }
+}
+
+// Rebuilds a session's turns from its event log. Railyard applies events to its cache with
+// the same rules, so a cached transcript and the log can be compared exactly.
+function turnFromStarted(event) {
+  return {
+    id: event.turnId, prompt: event.prompt, modelId: event.modelId, modelName: event.modelName, effort: event.effort,
+    ...(event.delivery ? { delivery: event.delivery } : {}),
+    text: '', activity: 'Working…', status: 'active', startedAt: event.at,
+  };
+}
+
+function settledStatus(event) {
+  return event.aborted ? 'stopped' : event.failed ? 'error' : 'done';
+}
+
+function settledState(event) {
+  if (event.interrupted) return 'interrupted';
+  return event.aborted ? 'stopped' : event.failed ? 'failed' : 'idle';
+}
+
+function applyEvent(turns, event) {
+  const turn = event.turnId ? turns.find((entry) => entry.id === event.turnId) : undefined;
+  if (event.type === 'turn_started') {
+    if (!turn) turns.push(turnFromStarted(event));
+  } else if (event.type === 'text' && turn) {
+    turn.text += event.text;
+  } else if (event.type === 'activity' && turn) {
+    turn.activity = event.label;
+  } else if (event.type === 'settled' && turn) {
+    turn.status = settledStatus(event);
+    turn.settledAt = event.at;
+  }
+  return turns;
+}
+
+function turnsFromEvents(events) {
+  const turns = [];
+  for (const event of events) applyEvent(turns, event);
+  return turns;
+}
+
+module.exports = {
+  PROTOCOL_VERSION, MAX_LINE_BYTES, ID_PATTERN, VERSION_PATTERN, RequestError, LineReader,
+  parseRequest, turnFromStarted, settledStatus, settledState, applyEvent, turnsFromEvents,
+};

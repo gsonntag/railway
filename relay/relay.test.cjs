@@ -1,0 +1,263 @@
+const assert = require('node:assert/strict');
+const { execFileSync, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const { makeHome, connectLocal, waitFor, daemonPid, alive, readLog } = require('../tests/relay-helpers.cjs');
+const { parseRequest, turnsFromEvents } = require('./protocol.cjs');
+
+const MODEL = 'test/test-model';
+const seqs = (events, sessionId) => events.filter((event) => event.sessionId === sessionId).map((event) => event.seq);
+const types = (events) => events.map((event) => event.event.type);
+const settledCount = (events, sessionId) => events.filter((event) => event.sessionId === sessionId && event.event.type === 'settled').length;
+
+async function startSession(client, fixture, sessionId, extra = {}) {
+  await client.request('inspect');
+  return client.request('start_session', { sessionId, cwd: fixture.project, modelId: MODEL, thinkingLevel: 'low', ...extra });
+}
+
+function assertGapFree(list) {
+  list.forEach((seq, index) => assert.equal(seq, list[0] + index, `sequence numbers have no gaps: ${list.join(',')}`));
+}
+
+test('validates every request and rejects unknown types without crashing', () => {
+  assert.throws(() => parseRequest('not json'), /not valid JSON/u);
+  assert.throws(() => parseRequest(JSON.stringify({ id: '../x', type: 'ping' })), /invalid ID/u);
+  assert.throws(() => parseRequest(JSON.stringify({ id: 'a', type: 'shell', command: 'ls' })), (error) => error.code === 'unknown_request' && error.requestId === 'a');
+  assert.throws(() => parseRequest(JSON.stringify({ id: 'a', type: 'subscribe', sessionId: '../etc', afterSeq: 0 })), /sessionId/u);
+  assert.throws(() => parseRequest(JSON.stringify({ id: 'a', type: 'subscribe', sessionId: 's1', afterSeq: -1 })), /afterSeq/u);
+  assert.throws(() => parseRequest(JSON.stringify({ id: 'a', type: 'prompt', sessionId: 's1', turnId: 't', message: 'x'.repeat(100_001), modelId: MODEL, thinkingLevel: 'low' })), /message/u);
+  assert.throws(() => parseRequest(JSON.stringify({ id: 'a', type: 'ping', extra: true })), /extra/u);
+  assert.throws(() => parseRequest(JSON.stringify({ id: 'a', type: 'list_directories', path: 'a\0b' })), /path/u);
+  assert.throws(() => parseRequest(JSON.stringify({ id: 'a', type: 'stop' })), /Missing/u);
+  assert.deepEqual(parseRequest(JSON.stringify({ id: 'a', type: 'subscribe', sessionId: 's1', afterSeq: 3 })), { id: 'a', type: 'subscribe', params: { sessionId: 's1', afterSeq: 3 } });
+});
+
+test('R2.1: a client starts a session and receives text, activity and settled events with gap-free sequence numbers', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const { client, events, close } = await connectLocal(fixture, { env: { RAILYARD_FAKE_CHUNKS: '4', RAILYARD_FAKE_DELAY_MS: '200' } });
+  t.after(close);
+
+  // Unknown requests and requests before hello get error responses, not a crash.
+  await assert.rejects(client.request('format_disk'), (error) => error.code === 'unknown_request');
+  const started = await startSession(client, fixture, 'session-one');
+  assert.equal(started.cwd, fs.realpathSync(fixture.project));
+  await client.request('subscribe', { sessionId: 'session-one', afterSeq: 0 });
+  assert.deepEqual(await client.request('prompt', { sessionId: 'session-one', turnId: 'turn-1', message: 'Hello relay', modelId: MODEL, thinkingLevel: 'low' }), { accepted: true });
+  await waitFor(() => settledCount(events, 'session-one') === 1);
+  await waitFor(() => events.at(-1)?.event.type === 'state');
+
+  assert.deepEqual(types(events), ['turn_started', 'state', 'activity', 'text', 'text', 'text', 'text', 'settled', 'state']);
+  assertGapFree(seqs(events, 'session-one'));
+  assert.equal(events[0].seq, 1);
+  assert.equal(events.filter((event) => event.event.type === 'text').map((event) => event.event.text).join(''), 'Fake Pi completed: Hello relay (turn 1)');
+  assert.deepEqual(events.at(-1).event, { type: 'state', state: 'idle' });
+  // The log on disk holds exactly the events the client saw.
+  assert.deepEqual(readLog(fixture.home, 'session-one'), events.map(({ seq, event }) => ({ seq, event })));
+  const meta = JSON.parse(fs.readFileSync(join(fixture.home, '.railyard', 'relay', 'sessions', 'session-one', 'meta.json'), 'utf8'));
+  assert.equal(meta.title, 'Hello relay');
+  assert.equal(meta.state, 'idle');
+  assert.equal(meta.lastSeq, events.at(-1).seq);
+  // The relay log records lifecycle only, never the prompt or reply.
+  const relayLog = fs.readFileSync(join(fixture.home, '.railyard', 'relay', 'relay.log'), 'utf8');
+  assert.doesNotMatch(relayLog, /Hello relay|Fake Pi completed/u);
+});
+
+test('R2.2: a client that disconnects mid-turn catches up exactly from afterSeq, then receives live events', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const env = { RAILYARD_FAKE_CHUNKS: '10', RAILYARD_FAKE_DELAY_MS: '1000' };
+  const first = await connectLocal(fixture, { env });
+  await startSession(first.client, fixture, 'away');
+  await first.client.request('subscribe', { sessionId: 'away', afterSeq: 0 });
+  await first.client.request('prompt', { sessionId: 'away', turnId: 'turn-1', message: 'Long turn', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => first.events.filter((event) => event.event.type === 'text').length >= 2);
+  await first.close();
+  const lastSeen = first.events.at(-1).seq;
+
+  // The turn finishes while no client is connected.
+  await waitFor(() => readLog(fixture.home, 'away').some((record) => record.event.type === 'settled'));
+  const second = await connectLocal(fixture, { env });
+  t.after(second.close);
+  const subscribed = await second.client.request('subscribe', { sessionId: 'away', afterSeq: lastSeen });
+  const full = readLog(fixture.home, 'away');
+  assert.equal(subscribed.replayed, full.length - lastSeen);
+  assert.deepEqual(second.events.map(({ seq, event }) => ({ seq, event })), full.slice(lastSeen), 'exactly the events after N, in order');
+
+  // Then live events, with no duplicates or gaps.
+  await second.client.request('prompt', { sessionId: 'away', turnId: 'turn-2', message: 'Live turn', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => settledCount(second.events, 'away') === 2);
+  await waitFor(() => second.events.at(-1).event.type === 'state');
+  const all = [...first.events, ...second.events].map((event) => event.seq);
+  assert.deepEqual(all, [...new Set(all)], 'no duplicates');
+  assertGapFree(all);
+  assert.deepEqual(turnsFromEvents(readLog(fixture.home, 'away').map((record) => record.event)).map((turn) => [turn.id, turn.status, turn.text]), [
+    ['turn-1', 'done', 'Fake Pi completed: Long turn (turn 1)'],
+    ['turn-2', 'done', 'Fake Pi completed: Live turn (turn 2)'],
+  ]);
+});
+
+test('R2.3: two clients receive the same live events, and a second prompt to a working session is rejected', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const env = { RAILYARD_FAKE_CHUNKS: '3', RAILYARD_FAKE_DELAY_MS: '600' };
+  const one = await connectLocal(fixture, { env });
+  const two = await connectLocal(fixture, { env });
+  t.after(one.close);
+  t.after(two.close);
+  assert.equal(one.hello.pid, two.hello.pid, 'one daemon serves both clients');
+  await startSession(one.client, fixture, 'shared');
+  await one.client.request('subscribe', { sessionId: 'shared', afterSeq: 0 });
+  await two.client.request('subscribe', { sessionId: 'shared', afterSeq: 0 });
+  await one.client.request('prompt', { sessionId: 'shared', turnId: 'turn-a', message: 'From one', modelId: MODEL, thinkingLevel: 'low' });
+  await assert.rejects(
+    two.client.request('prompt', { sessionId: 'shared', turnId: 'turn-b', message: 'From two', modelId: MODEL, thinkingLevel: 'low' }),
+    (error) => error.code === 'busy' && /already working/u.test(error.message),
+  );
+  await waitFor(() => settledCount(one.events, 'shared') === 1 && settledCount(two.events, 'shared') === 1);
+  await waitFor(() => one.events.at(-1).event.type === 'state' && two.events.at(-1).event.type === 'state');
+  assert.deepEqual(one.events, two.events);
+  assert.equal(readLog(fixture.home, 'shared').filter((record) => record.event.type === 'turn_started').length, 1);
+});
+
+test('R2.4: killing the daemon mid-turn and starting it again marks the session interrupted', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const env = { RAILYARD_FAKE_DELAY_MS: '5000' };
+  const first = await connectLocal(fixture, { env });
+  await startSession(first.client, fixture, 'crashy');
+  await first.client.request('prompt', { sessionId: 'crashy', turnId: 'turn-1', message: 'Interrupted work', modelId: MODEL, thinkingLevel: 'low' });
+  const pid = daemonPid(fixture.home);
+  process.kill(pid, 'SIGKILL');
+  await waitFor(() => !alive(pid));
+  await first.close();
+
+  const second = await connectLocal(fixture, { env });
+  t.after(second.close);
+  assert.notEqual(second.hello.pid, pid);
+  const { sessions } = await second.client.request('list_sessions');
+  assert.equal(sessions.find((session) => session.id === 'crashy').state, 'interrupted');
+  const log = readLog(fixture.home, 'crashy');
+  assert.deepEqual(log.slice(-2).map((record) => record.event.type), ['settled', 'state']);
+  assert.equal(log.at(-2).event.interrupted, true);
+  assert.deepEqual(log.at(-1).event, { type: 'state', state: 'interrupted' });
+  assert.equal(turnsFromEvents(log.map((record) => record.event))[0].status, 'stopped');
+});
+
+test('R2.5: the daemon exits after its idle timeout, but not while a session is working', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const env = { RAILYARD_RELAY_IDLE_EXIT_MS: '300', RAILYARD_FAKE_DELAY_MS: '1500' };
+  const idle = await connectLocal(fixture, { env });
+  const idlePid = idle.hello.pid;
+  await idle.close();
+  await waitFor(() => !alive(idlePid), { timeout: 3_000, message: 'the idle daemon exits' });
+  assert.equal(fs.existsSync(join(fixture.home, '.railyard', 'relay', 'relay.sock')), false);
+
+  const busy = await connectLocal(fixture, { env });
+  const busyPid = busy.hello.pid;
+  await startSession(busy.client, fixture, 'busy');
+  await busy.client.request('prompt', { sessionId: 'busy', turnId: 'turn-1', message: 'Keep working', modelId: MODEL, thinkingLevel: 'low' });
+  await busy.close();
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.equal(alive(busyPid), true, 'still running while the session works with no clients');
+  await waitFor(() => readLog(fixture.home, 'busy').some((record) => record.event.type === 'settled'), { timeout: 4_000 });
+  await waitFor(() => !alive(busyPid), { timeout: 3_000, message: 'exits once the work is done and the timeout passes' });
+});
+
+test('R2.6: the daemon refuses an insecure folder, keeps its socket owner-only and opens no TCP port', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const relayDir = join(fixture.home, '.railyard', 'relay');
+  const connection = await connectLocal(fixture);
+  assert.equal(fs.statSync(relayDir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(join(relayDir, 'relay.sock')).mode & 0o777, 0o600);
+  const pid = connection.hello.pid;
+
+  // No listening TCP socket belongs to the daemon (ss on Linux, lsof on macOS).
+  if (process.platform === 'linux') {
+    const tcp = execFileSync('ss', ['-H', '-ltnp'], { encoding: 'utf8' });
+    assert.doesNotMatch(tcp, new RegExp(`pid=${pid},`, 'u'));
+    const unix = execFileSync('ss', ['-H', '-lxp'], { encoding: 'utf8' });
+    assert.match(unix, new RegExp(`relay\\.sock.*pid=${pid},`, 'u'), 'the check can see the daemon’s own sockets');
+  } else {
+    const result = spawnSync('lsof', ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN'], { encoding: 'utf8' });
+    assert.equal(result.stdout.trim(), '');
+  }
+  await connection.close();
+  process.kill(pid, 'SIGTERM');
+  await waitFor(() => !alive(pid));
+
+  fs.chmodSync(relayDir, 0o755);
+  const refused = await new Promise((resolve) => {
+    const child = require('node:child_process').spawn(process.execPath, [fixture.script, 'connect'], { env: fixture.env(), stdio: ['pipe', 'pipe', 'ignore'] });
+    let output = '';
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.on('exit', (code) => resolve({ code, output }));
+    child.stdin.end();
+  });
+  assert.equal(refused.code, 1);
+  assert.equal(JSON.parse(refused.output).code, 'insecure_folder');
+  const daemon = spawnSync(process.execPath, [fixture.script, 'daemon'], { env: fixture.env(), encoding: 'utf8', timeout: 5_000 });
+  assert.notEqual(daemon.status, 0, 'the daemon itself refuses to start');
+  assert.match(daemon.stderr, /can be accessed by other users/u);
+  assert.equal(fs.existsSync(join(relayDir, 'relay.sock')), false);
+});
+
+test('hello with an incompatible protocol is rejected with both versions named', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const env = { RAILYARD_FAKE_DELAY_MS: '2000' };
+  const busy = await connectLocal(fixture, { env });
+  t.after(busy.close);
+  await startSession(busy.client, fixture, 'keep-busy');
+  await busy.client.request('prompt', { sessionId: 'keep-busy', turnId: 'turn-1', message: 'Stay busy', modelId: MODEL, thinkingLevel: 'low' });
+  const other = await connectLocal(fixture, { env, hello: false });
+  t.after(other.close);
+  await assert.rejects(other.client.request('inspect'), (error) => error.code === 'hello_required');
+  await assert.rejects(other.client.request('hello', { protocol: 99 }), (error) => {
+    assert.equal(error.code, 'incompatible_protocol');
+    assert.equal(error.restarting, false, 'a busy relay is not stopped');
+    assert.match(error.message, /protocol 99/u);
+    assert.match(error.message, new RegExp(`relay ${fixture.bundle.version.replace(/\./gu, '\\.')} uses protocol 1`, 'u'));
+    return true;
+  });
+  assert.equal(alive(busy.hello.pid), true);
+});
+
+test('lists folder names only, starting at the home folder', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  fs.mkdirSync(join(fixture.home, 'code', 'alpha'), { recursive: true });
+  fs.writeFileSync(join(fixture.home, 'notes.txt'), 'secret');
+  const { client, close } = await connectLocal(fixture);
+  t.after(close);
+  const home = await client.request('list_directories', {});
+  assert.equal(home.path, fs.realpathSync(fixture.home));
+  assert.deepEqual(home.entries.filter((name) => !name.startsWith('.')), ['code', 'project']);
+  const code = await client.request('list_directories', { path: '~/code' });
+  assert.deepEqual(code.entries, ['alpha']);
+  await assert.rejects(client.request('list_directories', { path: join(fixture.home, 'notes.txt') }), /unavailable/u);
+  await assert.rejects(client.request('start_session', { sessionId: 'nofolder', cwd: '/definitely/missing', modelId: MODEL, thinkingLevel: 'low' }), /unavailable/u);
+});
+
+test('an idle session’s Pi is stopped and resumed with the same --session-id on the next prompt', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const argsLog = join(fixture.root, 'pi-args.log');
+  const { client, events, close } = await connectLocal(fixture, { env: { RAILYARD_RELAY_PI_IDLE_MS: '200', RAILYARD_FAKE_ARGS_LOG: argsLog } });
+  t.after(close);
+  await startSession(client, fixture, 'sleepy');
+  await client.request('subscribe', { sessionId: 'sleepy', afterSeq: 0 });
+  await client.request('prompt', { sessionId: 'sleepy', turnId: 'turn-1', message: 'First', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => settledCount(events, 'sleepy') === 1);
+  const starts = () => fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.args?.includes('--session-id'));
+  const firstWorker = starts()[0].pid;
+  await waitFor(() => !alive(firstWorker), { message: 'the idle Pi process is stopped' });
+  assert.equal(events.some((event) => event.event.type === 'exit'), false, 'an idle stop is not logged as a failure');
+  await client.request('prompt', { sessionId: 'sleepy', turnId: 'turn-2', message: 'Second', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => settledCount(events, 'sleepy') === 2);
+  assert.deepEqual(starts().map((entry) => entry.args[entry.args.indexOf('--session-id') + 1]), ['sleepy', 'sleepy']);
+  assert.equal(starts()[1].cwd, fs.realpathSync(fixture.project));
+});

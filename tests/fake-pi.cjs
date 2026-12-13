@@ -82,8 +82,16 @@ async function handle(request) {
         await appendFile(join(process.cwd(), 'fake-pi.txt'), `${request.message}\n`);
         send({ type: 'tool_execution_start', toolName: 'write' });
         const text = `Fake Pi completed: ${request.message} (turn ${messages})`;
-        send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: text } });
-        await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_DELAY_MS || 100)));
+        // RAILYARD_FAKE_CHUNKS streams the reply in pieces spread over the delay.
+        const chunks = Math.max(1, Number(process.env.RAILYARD_FAKE_CHUNKS || 1));
+        const delay = Number(process.env.RAILYARD_FAKE_DELAY_MS || 100);
+        const size = Math.ceil(text.length / chunks);
+        for (let index = 0; index < chunks; index++) {
+          if (aborting) return;
+          const delta = text.slice(index * size, (index + 1) * size);
+          if (delta) send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } });
+          await new Promise((resolve) => setTimeout(resolve, delay / chunks));
+        }
         if (aborting) return;
         send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } });
         send({ type: 'agent_settled', aborted: false });

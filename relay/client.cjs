@@ -1,0 +1,81 @@
+// A relay protocol client over any pair of streams: a child process running
+// `railyard-relay connect` locally in tests, or over SSH in Railyard.
+const { EventEmitter } = require('node:events');
+const { LineReader, PROTOCOL_VERSION } = require('./protocol.cjs');
+
+const MAX_INCOMING_LINE = 8 * 1024 * 1024;
+
+class RelayError extends Error {
+  constructor(message, code, details = {}) {
+    super(message);
+    this.code = code;
+    Object.assign(this, details);
+  }
+}
+
+class RelayClient extends EventEmitter {
+  constructor(input, output) {
+    super();
+    this.output = output;
+    this.pending = new Map();
+    this.sequence = 0;
+    this.closed = false;
+    this.reader = new LineReader((line) => this.receive(line), () => this.close(new RelayError('The relay sent an invalid response.', 'invalid_response')), MAX_INCOMING_LINE);
+    input.on('data', (chunk) => this.reader.push(chunk));
+    input.on('end', () => this.close());
+    input.on('error', () => this.close());
+    output.on('error', () => this.close());
+  }
+
+  receive(line) {
+    let message;
+    try { message = JSON.parse(line); } catch {
+      this.close(new RelayError('The relay sent an invalid response.', 'invalid_response'));
+      return;
+    }
+    if (message?.type === 'response' && typeof message.id === 'string') {
+      const pending = this.pending.get(message.id);
+      if (!pending) return;
+      this.pending.delete(message.id);
+      clearTimeout(pending.timer);
+      if (message.ok) pending.resolve(message.data);
+      else pending.reject(new RelayError(typeof message.error === 'string' ? message.error : 'The relay could not complete that request.', message.code, { restarting: message.restarting === true, relayVersion: message.relayVersion, protocol: message.protocol }));
+    } else if (message?.type === 'event' && typeof message.sessionId === 'string' && Number.isSafeInteger(message.seq) && message.event && typeof message.event.type === 'string') {
+      this.emit('event', message);
+    } else if (message?.type === 'fatal') {
+      this.close(new RelayError(typeof message.error === 'string' ? message.error : 'The relay could not start.', typeof message.code === 'string' ? message.code : 'fatal'));
+    }
+  }
+
+  request(type, params = {}, timeout = 30_000) {
+    if (this.closed) return Promise.reject(this.closeError ?? new RelayError('The relay connection is closed.', 'closed'));
+    const id = `r${++this.sequence}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new RelayError('The relay did not respond in time.', 'timeout'));
+      }, timeout);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer });
+      this.output.write(`${JSON.stringify({ id, type, ...params })}\n`);
+    });
+  }
+
+  hello(relayVersion, timeout) {
+    return this.request('hello', { protocol: PROTOCOL_VERSION, ...(relayVersion ? { relayVersion } : {}) }, timeout);
+  }
+
+  close(error) {
+    if (this.closed) return;
+    this.closed = true;
+    this.closeError = error ?? new RelayError('The relay connection closed.', 'closed');
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(this.closeError);
+    }
+    this.pending.clear();
+    this.emit('close', this.closeError);
+  }
+}
+
+module.exports = { RelayClient, RelayError };
