@@ -1,6 +1,6 @@
 # Plan: archive sessions
 
-**Status:** Proposed, not started. Builds on [`host-setup-plan.md`](host-setup-plan.md) and the plans before it, and is queued after them.
+**Status:** Implemented (A1). Decisions beyond the plan are listed in the commit message. Builds on [`host-setup-plan.md`](host-setup-plan.md) and the plans before it, and is queued after them.
 
 ## Objective
 

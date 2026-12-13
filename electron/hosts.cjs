@@ -942,15 +942,55 @@ class HostRegistry {
   }
 
   // R7: at launch, connect only hosts with auto-reconnect on and a session last seen working.
+  // An archived session (A1) does not count, even if it was last seen working.
   start() {
     const started = [];
     for (const host of this.hosts.values()) {
       if (!host.record.autoReconnect || host.record.removed) continue;
-      if (!this.knownSessions(host.id).some((sessionId) => this.store?.get(sessionId)?.state === 'working')) continue;
+      if (!this.knownSessions(host.id).some((sessionId) => this.reconnectsFor(sessionId))) continue;
       started.push(host.id);
       host.connect().catch(() => {});
     }
     return started;
+  }
+
+  reconnectsFor(sessionId) {
+    const entry = this.store?.get(sessionId);
+    return entry?.state === 'working' && !entry.archivedAt;
+  }
+
+  // A1: a session was unarchived. If it was last seen working and its host has auto-reconnect
+  // on, the host connects as it would have at launch. Returns whether a connection was started.
+  sessionUnarchived(sessionId) {
+    validateId(sessionId, 'session');
+    if (this.closed || !this.reconnectsFor(sessionId)) return false;
+    let host;
+    try { host = this.sessionHost(sessionId); } catch { return false; }
+    if (host === this.local || !host.record.autoReconnect || host.record.removed || host.connected || host.connecting) return false;
+    host.connect().catch(() => {});
+    return true;
+  }
+
+  // A1: archiving a remote session closes its terminals on the host, so they no longer keep the
+  // relay running. Only over a connection already open or being made: no host is contacted for
+  // it. Returns how many were closed; failures are not errors (archiving goes on).
+  async closeSessionTerminals(sessionId) {
+    validateId(sessionId, 'session');
+    let host;
+    try { host = this.sessionHost(sessionId); } catch { return { closed: 0 }; }
+    if (host === this.local || (!host.connected && !host.connecting)) return { closed: 0 };
+    let closed = 0;
+    try {
+      const running = checkTerminalList(await this.hostRequest(host, 'terminal_list', { sessionId })).filter((entry) => entry.sessionId === sessionId);
+      for (const { terminalId } of running) {
+        try {
+          await this.hostRequest(host, 'terminal_close', { sessionId, terminalId });
+          closed += 1;
+        } catch {}
+      }
+    } catch {}
+    this.scheduleIdle(host);
+    return { closed };
   }
 
   // Quitting never stops remote work: connections close and the relay keeps going.

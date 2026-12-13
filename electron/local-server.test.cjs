@@ -279,8 +279,8 @@ test('the bridge exposes no path-taking method and resumes only sessions in the 
   const fixture = await recorded(t, { RAILYARD_FAKE_ARGS_LOG: log });
   const { handlers } = fixture;
   assert.deepEqual(Object.keys(handlers).sort(), [
-    'local:check-auth', 'local:choose-project', 'local:inspect', 'local:list-sessions', 'local:load-session',
-    'local:prompt', 'local:start-session', 'local:stop-session', 'local:thinking-levels',
+    'local:archive-session', 'local:check-auth', 'local:choose-project', 'local:inspect', 'local:list-sessions', 'local:load-session',
+    'local:prompt', 'local:start-session', 'local:stop-session', 'local:thinking-levels', 'local:unarchive-session',
   ]);
   const workers = async () => (await readLog(log)).filter((entry) => entry.args?.includes('--session-id')).length;
   // A folder named by the renderer is ignored: without a projectId only a cached ID can start.
@@ -463,4 +463,67 @@ test('closing windows while Pi is accepting a prompt still records the session a
   }
   const reopened = new SessionStore({ dir: fixture.dir });
   for (const saved of reopened.load()) assert.notEqual(saved.state, 'working');
+});
+
+test('A1: archive and unarchive by session ID only; the transcript and Pi\'s session file are unchanged', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'railyard-archive-home-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  // Fake Pi keeps a stand-in for Pi's session file under this temporary HOME.
+  const fixture = await recorded(t, { HOME: home, RAILYARD_FAKE_SESSION_FILES: '1' });
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'keep-1', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'keep-1', turnId: 'turn-1', message: 'Hello', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled');
+  await fixture.server.closeSessions();
+  const { createHash } = require('node:crypto');
+  const sha = async (path) => createHash('sha256').update(await readFile(path)).digest('hex');
+  const piFile = join(home, '.pi', 'agent', 'sessions', 'railyard-fake', 'keep-1.jsonl');
+  const transcript = join(fixture.dir, 'keep-1.json');
+  const before = [await sha(piFile), await sha(transcript)];
+  const { updatedAt } = fixture.store.get('keep-1');
+
+  // Input is checked before anything changes.
+  for (const bad of ['../x', '', 7, null, undefined, { id: 'keep-1' }, 'a/b']) {
+    await assert.rejects(() => handlers['local:archive-session'](bad), /identifier/u);
+    await assert.rejects(() => handlers['local:unarchive-session'](bad), /identifier/u);
+  }
+  await assert.rejects(() => handlers['local:archive-session']('not-saved'), /not saved/u);
+
+  const { archivedAt } = await handlers['local:archive-session']('keep-1');
+  assert.ok(!Number.isNaN(Date.parse(archivedAt)));
+  const listed = (await handlers['local:list-sessions']()).find((entry) => entry.id === 'keep-1');
+  assert.equal(listed.archivedAt, archivedAt);
+  assert.equal(listed.updatedAt, updatedAt);
+  assert.deepEqual([await sha(piFile), await sha(transcript)], before, 'archiving deletes and rewrites nothing');
+  assert.equal((await readJsonFile(join(fixture.dir, 'index.json'))).sessions.find((entry) => entry.id === 'keep-1').archivedAt, archivedAt);
+  // The transcript still loads, read-only in the window.
+  assert.equal((await handlers['local:load-session']('keep-1')).turns.length, 1);
+
+  assert.deepEqual(await handlers['local:unarchive-session']('keep-1'), { archivedAt: null, reconnecting: false });
+  assert.equal('archivedAt' in (await handlers['local:list-sessions']()).find((entry) => entry.id === 'keep-1'), false);
+  assert.deepEqual([await sha(piFile), await sha(transcript)], before);
+  // An unarchived session resumes the same Pi session.
+  await handlers['local:start-session']({ sessionId: 'keep-1', modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'keep-1', turnId: 'turn-2', message: 'Again', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-2');
+  assert.equal(fixture.store.readTranscript('keep-1').turns.length, 2);
+});
+
+test('A1: the archive channels answer only the workspace top frame', async () => {
+  const { registerLocalHandlers } = require('./ipc-handlers.cjs');
+  const calls = [];
+  const store = { get: () => ({ id: 'keep-1' }), setArchived: (id, archived) => { calls.push([id, archived]); return archived ? '2026-12-13T00:00:00.000Z' : null; } };
+  const registered = new Map();
+  const ipcMain = { handle: (channel, listener) => registered.set(channel, listener) };
+  const topFrame = { url: 'railyard://workspace/' };
+  const webContents = { mainFrame: topFrame };
+  registerLocalHandlers(ipcMain, createLocalHandlers({ server: {}, store, chooseFolder: async () => null }), () => ({ webContents }));
+  for (const channel of ['local:archive-session', 'local:unarchive-session']) {
+    assert.ok(registered.has(channel));
+    await assert.rejects(() => registered.get(channel)({ sender: webContents, senderFrame: { url: 'https://evil.example/' } }, 'keep-1'), /not available/u);
+    await assert.rejects(() => registered.get(channel)({ sender: {}, senderFrame: topFrame }, 'keep-1'), /not available/u);
+  }
+  assert.deepEqual(calls, [], 'nothing changed for an untrusted frame');
+  assert.deepEqual(await registered.get('local:archive-session')({ sender: webContents, senderFrame: topFrame }, 'keep-1'), { archivedAt: '2026-12-13T00:00:00.000Z' });
+  assert.deepEqual(calls, [['keep-1', true]]);
 });

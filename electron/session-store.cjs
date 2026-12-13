@@ -28,6 +28,9 @@ function validEntry(entry) {
     && STATES.has(entry.state);
 }
 
+// archivedAt (A1) is additive: an entry without it, or with a value that is not a time, is not archived.
+const validArchivedAt = (value) => typeof value === 'string' && value.length <= 40 && !Number.isNaN(Date.parse(value));
+
 // errorMessage: Pi's own error for a failed turn (at most 500 characters, see relay/protocol.cjs).
 const OPTIONAL_TEXT_FIELDS = ['modelId', 'modelName', 'effort', 'delivery', 'activity', 'startedAt', 'settledAt', 'errorMessage'];
 function validTurn(turn) {
@@ -90,7 +93,10 @@ class SessionStore {
     const { sessions, ...rest } = parsed;
     this.index = { ...rest, version: VERSION, sessions: [] };
     for (const entry of sessions) {
-      if (validEntry(entry) && !this.entries.has(entry.id)) this.entries.set(entry.id, entry);
+      if (validEntry(entry) && !this.entries.has(entry.id)) {
+        if (entry.archivedAt !== undefined && !validArchivedAt(entry.archivedAt)) delete entry.archivedAt;
+        this.entries.set(entry.id, entry);
+      }
       else this.retained.push(entry); // Kept as-is so a rewrite does not drop it.
     }
     this.removeTempFiles();
@@ -134,6 +140,36 @@ class SessionStore {
     if (patch.state !== undefined && !STATES.has(patch.state)) throw new Error('Invalid session state.');
     Object.assign(entry, patch, { updatedAt: this.now().toISOString() });
     this.writeIndex();
+  }
+
+  // Archives (A1) or unarchives one session. Only the index entry changes: the transcript, Pi's
+  // session file and a remote session's relay log are left as they are. updatedAt is kept, so an
+  // unarchived session goes back to its place by last activity. Returns archivedAt, or null.
+  setArchived(id, archived) {
+    validateSessionId(id);
+    if (typeof archived !== 'boolean') throw new Error('Invalid archive setting.');
+    const entry = this.entries.get(id);
+    if (!entry) throw new Error('This session is not saved.');
+    if (this.closed) throw new Error('The session cache cannot be saved.');
+    const previous = entry.archivedAt;
+    if (archived) {
+      if (!entry.archivedAt) entry.archivedAt = this.now().toISOString();
+    } else delete entry.archivedAt;
+    try {
+      this.writeIndex({ strict: true });
+    } catch (error) {
+      // Not saved: the window keeps showing the session where it was.
+      if (previous === undefined) delete entry.archivedAt;
+      else entry.archivedAt = previous;
+      this.onError(error);
+      throw new Error('Railyard could not save this change to its session list.');
+    }
+    return entry.archivedAt ?? null;
+  }
+
+  isArchived(id) {
+    validateSessionId(id);
+    return Boolean(this.entries.get(id)?.archivedAt);
   }
 
   addTurn(id, turn) {
@@ -310,9 +346,9 @@ class SessionStore {
     } catch {}
   }
 
-  writeIndex() {
+  writeIndex({ strict = false } = {}) {
     const sessions = [...this.entries.values(), ...this.retained];
-    this.write(join(this.dir, INDEX), { ...this.index, version: VERSION, sessions });
+    this.write(join(this.dir, INDEX), { ...this.index, version: VERSION, sessions }, { strict });
   }
 
   writeTranscript(id) {
@@ -324,11 +360,14 @@ class SessionStore {
     this.lastWrite.set(id, this.now().getTime());
   }
 
-  write(path, data) {
+  write(path, data, { strict = false } = {}) {
     try {
       fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       this.writeFile(path, `${JSON.stringify(data, null, 2)}\n`);
-    } catch (error) { this.onError(error); }
+    } catch (error) {
+      if (strict) throw error;
+      this.onError(error);
+    }
   }
 }
 

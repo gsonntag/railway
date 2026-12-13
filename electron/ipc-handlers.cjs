@@ -5,7 +5,7 @@ const { validateSessionId } = require('./session-store.cjs');
 const { validateHostId } = require('./hosts.cjs');
 const { TERMINAL_ID_PATTERN } = require('../relay/protocol.cjs');
 
-const ENTRY_FIELDS = ['id', 'title', 'cwd', 'modelId', 'effort', 'createdAt', 'updatedAt', 'state'];
+const ENTRY_FIELDS = ['id', 'title', 'cwd', 'modelId', 'effort', 'createdAt', 'updatedAt', 'state', 'archivedAt'];
 const TURN_FIELDS = ['id', 'prompt', 'modelId', 'modelName', 'effort', 'delivery', 'text', 'activity', 'status', 'startedAt', 'settledAt', 'errorMessage'];
 const pick = (record, fields) => Object.fromEntries(fields.filter((field) => record[field] !== undefined).map((field) => [field, record[field]]));
 
@@ -45,6 +45,33 @@ function validateCopyChoices(choices) {
   return { providers, ...(choices.selection !== undefined ? { selection: choices.selection } : {}), confirmedBaseUrls };
 }
 
+// A1: archiving only sets archivedAt in Railyard's session cache; nothing is deleted. The
+// renderer sends a session ID and nothing else. Stopping Pi and closing the window's own
+// terminal tabs happen first, in the renderer, through the existing stop and close methods.
+function archiveHandlers(store, hosts) {
+  const saved = (sessionId) => {
+    validateSessionId(sessionId);
+    if (!store || !store.get(sessionId)) throw new Error('This session is not saved.');
+    return sessionId;
+  };
+  return {
+    'local:archive-session': async (sessionId) => {
+      saved(sessionId);
+      const archivedAt = store.setArchived(sessionId, true);
+      // A remote session's terminals on its host would keep the relay there running.
+      if (hosts) await hosts.closeSessionTerminals(sessionId).catch(() => {});
+      return { archivedAt };
+    },
+    'local:unarchive-session': async (sessionId) => {
+      saved(sessionId);
+      store.setArchived(sessionId, false);
+      // Auto-reconnect (R7) ignored the session while it was archived.
+      const reconnecting = hosts ? hosts.sessionUnarchived(sessionId) : false;
+      return { archivedAt: null, reconnecting };
+    },
+  };
+}
+
 // With a host registry, session methods are routed to each session's host (from the cache,
 // or the hostId given for a new session) and the hosts:* methods are added.
 function createHostHandlers({ hosts, store, chooseFolder }) {
@@ -69,6 +96,7 @@ function createHostHandlers({ hosts, store, chooseFolder }) {
       if (!store) throw new Error('This session is not saved.');
       return { turns: store.readTranscript(sessionId).turns.map((turn) => pick(turn, TURN_FIELDS)) };
     },
+    ...archiveHandlers(store, hosts),
     'hosts:list': async () => hosts.list(),
     'hosts:add': (alias, label) => hosts.add(alias, label),
     'hosts:remove': async (hostId, confirm) => {
@@ -131,6 +159,7 @@ function createLocalHandlers({ server, store, chooseFolder, hosts }) {
       if (!store) throw new Error('This session is not saved.');
       return { turns: store.readTranscript(sessionId).turns.map((turn) => pick(turn, TURN_FIELDS)) };
     },
+    ...archiveHandlers(store, null),
   };
 }
 

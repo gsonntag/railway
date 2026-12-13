@@ -151,6 +151,8 @@ declare global {
     createdAt: string;
     updatedAt: string;
     state: SavedSessionState;
+    /** A1: when the session was archived. Absent for a session in the list. */
+    archivedAt?: string;
   }
 
   interface SavedTurn {
@@ -323,6 +325,11 @@ declare global {
       loadSession(sessionId: string): Promise<{ turns: SavedTurn[] }>;
       /** The session shown in the window. Opening a remote session connects its host. */
       openSession(sessionId: string | null, hostId?: string): Promise<{ hostId: string; status?: HostStatus }>;
+      /** A1: hides a saved session in the Archived section. Nothing is deleted. A remote
+       *  session's terminals on its host are closed. Absent outside the desktop app. */
+      archiveSession?(sessionId: string): Promise<{ archivedAt: string }>;
+      /** A1: puts an archived session back in the list. */
+      unarchiveSession?(sessionId: string): Promise<{ archivedAt: null; reconnecting?: boolean }>;
       hosts: {
         list(): Promise<RailyardHost[]>;
         add(alias: string, label?: string): Promise<RailyardHost>;

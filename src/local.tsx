@@ -1,9 +1,9 @@
-import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, CircleCheck, Clock3, FileDiff, Folder, FolderUp, Laptop, LoaderCircle, MessageSquare, Pencil, Play, Plus, Radio, RotateCw, Server, Square, SquareTerminal, TriangleAlert, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, CircleCheck, Clock3, FileDiff, Folder, FolderUp, Laptop, LoaderCircle, MessageSquare, Pencil, Play, Plus, Radio, RotateCw, Server, Square, SquareTerminal, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { SidePanel, emptyPanel, panel, usePanelLayout } from './side-panel';
 import type { PanelState } from './side-panel';
-import { terminalShown } from './terminal-view';
+import { closeTerminal, terminalBusy, terminalShown } from './terminal-view';
 
 type TurnStatus = 'active' | 'done' | 'error' | 'stopped';
 type LocalTurn = {
@@ -42,6 +42,8 @@ type LocalSession = {
   transcript: 'loaded' | 'unloaded' | 'loading' | 'unreadable';
   lastState: SavedSessionState | null;
   updatedAt: string;
+  /** A1: when the session was archived (from Railyard's session cache), or null. */
+  archivedAt: string | null;
 };
 
 const LOCAL = 'local';
@@ -50,7 +52,7 @@ const newId = () => crypto.randomUUID();
 const newSession = (modelId = '', hostId: string | null = null): LocalSession => ({
   id: newId(), title: 'New session', hostId, projectId: null, cwd: null, runnerStarted: false, draft: '', modelId, effort: 'medium', levels: [],
   turns: [], queue: [], queuePaused: false, activeTurnId: null, phase: 'idle', notice: '',
-  saved: false, transcript: 'loaded', lastState: null, updatedAt: '',
+  saved: false, transcript: 'loaded', lastState: null, updatedAt: '', archivedAt: null,
 });
 const interruptedNotice = 'Pi was working on this when Railyard closed. That work was stopped.';
 const remoteInterruptedNotice = 'The relay on this host stopped while Pi was working. That work was stopped.';
@@ -58,7 +60,7 @@ const stoppedSession = 'This Pi session has stopped. Send your message again to 
 const unreadableNotice = 'This session’s saved transcript could not be read.';
 const restoredSession = (entry: SavedSession): LocalSession => ({
   ...newSession(entry.modelId ?? '', entry.hostId ?? null), id: entry.id, title: entry.title, cwd: entry.cwd, effort: entry.effort ?? 'medium',
-  saved: true, transcript: 'unloaded', lastState: entry.state, updatedAt: entry.updatedAt,
+  saved: true, transcript: 'unloaded', lastState: entry.state, updatedAt: entry.updatedAt, archivedAt: entry.archivedAt ?? null,
   notice: entry.state === 'interrupted' ? entry.hostId ? remoteInterruptedNotice : interruptedNotice : '',
 });
 // A local turn left active was stopped when Railyard quit. A remote one may still be running.
@@ -80,6 +82,12 @@ const stateMarks: Partial<Record<SavedSessionState, string>> = { interrupted: 'I
 const displayPath = (path: string) => path.replace(/\/$/u, '').split('/').at(-1) || path;
 const hostMarks: Record<HostStatus, string> = { connected: 'Connected', connecting: 'Connecting', disconnected: 'Disconnected', attention: 'Needs attention' };
 const runtimeKey = (session: LocalSession | undefined) => session?.hostId ?? LOCAL;
+// A1: how long the Undo toast stays after archiving.
+const UNDO_MS = 8_000;
+// Only a session in Railyard's session cache can be archived: one that has had a message.
+const archivable = (session: LocalSession) => Boolean(window.railyard?.archiveSession) && (session.saved || session.turns.length > 0);
+type ArchiveConfirm = { sessionId: string; title: string; working: boolean; terminals: boolean; returnFocus: HTMLElement | null };
+type ArchiveToast = { sessionId: string; title: string; wasSelected: boolean };
 
 export function LocalApp() {
   const sessionsRef = useRef<LocalSession[]>([]);
@@ -107,6 +115,13 @@ export function LocalApp() {
   const [panelFocus, setPanelFocus] = useState(0);
   // Settled Pi turns per session ID: a change refreshes that session's Diff tab.
   const [settledTurns, setSettledTurns] = useState<Record<string, number>>({});
+  // A1: the Archived section (collapsed by default), the confirmation before archiving a working
+  // session or one with a running terminal, and the Undo toast.
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [archiveConfirm, setArchiveConfirm] = useState<ArchiveConfirm | null>(null);
+  const [toast, setToast] = useState<ArchiveToast | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const undoButton = useRef<HTMLButtonElement>(null);
   const chatArea = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const panelLayout = usePanelLayout(chatArea);
@@ -272,12 +287,14 @@ export function LocalApp() {
     return unsubscribe;
   }, []);
 
-  // Tells main which session is shown. Opening a remote session connects only its host.
+  // Tells main which session is shown. Opening a remote session connects only its host. An
+  // archived session shows its cached transcript and connects nothing: main is told no session is open.
+  const selectedArchived = Boolean(selected?.archivedAt);
   useEffect(() => {
     const api = window.railyard;
     if (!api?.openSession || !selected) return;
-    api.openSession(selected.id, selected.hostId ?? undefined).catch(() => {});
-  }, [selected?.id, selected?.hostId]);
+    (selectedArchived ? api.openSession(null) : api.openSession(selected.id, selected.hostId ?? undefined)).catch(() => {});
+  }, [selected?.id, selected?.hostId, selectedArchived]);
 
   // A remote session's terminals keep running on its host while Railyard is closed. Once its
   // host is connected, the ones no tab shows yet get their tabs back.
@@ -285,22 +302,22 @@ export function LocalApp() {
   const selectedStarted = Boolean(selected?.saved || selected?.runnerStarted);
   useEffect(() => {
     const terminals = window.railyard?.terminals;
-    if (!terminals?.list || !selected?.hostId || !selectedStarted || selectedHostStatus !== 'connected') return;
+    if (!terminals?.list || !selected?.hostId || !selectedStarted || selectedArchived || selectedHostStatus !== 'connected') return;
     const sessionId = selected.id;
     terminals.list(sessionId).then(({ terminals: running }) => {
       const fresh = running.filter(({ terminalId }) => !terminalShown(terminalId));
       if (fresh.length) updatePanel(sessionId, (state) => panel.restoreTerminals(state, fresh));
     }).catch(() => {});
-  }, [selected?.id, selectedHostStatus, selectedStarted]);
+  }, [selected?.id, selectedHostStatus, selectedStarted, selectedArchived]);
 
   // A restored remote session that was working when Railyard last saw it.
   useEffect(() => {
-    if (!selected?.hostId || !selected.saved || selected.lastState !== 'working' || busyPhases.has(selected.phase)) return;
+    if (!selected?.hostId || !selected.saved || selected.archivedAt || selected.lastState !== 'working' || busyPhases.has(selected.phase)) return;
     const host = hostOf(selected);
     if (host?.status === 'connected') return;
     const label = host?.label ?? 'the host';
     updateSession(selected.id, (current) => ({ ...current, notice: `Pi was working on this when you left. Connecting to ${label}…` }));
-  }, [selected?.id]);
+  }, [selected?.id, selectedArchived]);
 
   const selectedRuntimeStatus = runtime.status;
   useEffect(() => {
@@ -369,6 +386,12 @@ export function LocalApp() {
         }
         return;
       }
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && (event.key.toLowerCase() === 'a' || event.code === 'KeyA')) {
+        // A1: archive the selected session, or unarchive it when it is archived.
+        event.preventDefault();
+        if (!event.repeat) archiveShortcut.current();
+        return;
+      }
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
       const key = event.key.toLowerCase();
       if (key === 'n') {
@@ -388,6 +411,128 @@ export function LocalApp() {
     return () => window.removeEventListener('keydown', shortcut);
   }, []);
 
+  const archiveShortcut = useRef<() => void>(() => {});
+  archiveShortcut.current = () => {
+    const session = selectedRef.current;
+    if (!session || archiveConfirm || document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+    if (session.archivedAt) void unarchive(session.id);
+    else if (archivable(session)) void requestArchive(session.id);
+  };
+
+  // ---- A1: archive and unarchive -------------------------------------------------
+
+  /** Archive, asking first when Pi is working on the session or one of its terminals runs a program. */
+  async function requestArchive(sessionId: string) {
+    const session = sessionsRef.current.find(({ id }) => id === sessionId);
+    if (!session || session.archivedAt || !archivable(session)) return;
+    const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const working = busyPhases.has(session.phase);
+    const tabs = (panelsRef.current[sessionId]?.tabs ?? []).filter((tab) => tab.kind === 'terminal');
+    const terminals = (await Promise.all(tabs.map((tab) => terminalBusy(tab.id)))).some(Boolean);
+    if (working || terminals) {
+      setArchiveConfirm({ sessionId, title: session.title, working, terminals, returnFocus });
+      return;
+    }
+    await archive(sessionId);
+  }
+
+  function cancelArchive() {
+    const focus = archiveConfirm?.returnFocus;
+    setArchiveConfirm(null);
+    if (focus?.isConnected) requestAnimationFrame(() => focus.focus());
+  }
+
+  /** Stops Pi with the existing stop when it is working; false if it could not be stopped. */
+  async function stopForArchive(sessionId: string) {
+    const session = sessionsRef.current.find(({ id }) => id === sessionId);
+    if (!session || !busyPhases.has(session.phase)) return true;
+    return stopSession(sessionId);
+  }
+
+  async function archive(sessionId: string) {
+    const api = window.railyard;
+    if (!api?.archiveSession) return;
+    if (!await stopForArchive(sessionId)) return;
+    let archivedAt: string;
+    try {
+      ({ archivedAt } = await api.archiveSession(sessionId));
+    } catch (error) {
+      updateSession(sessionId, (current) => ({ ...current, notice: errorMessage(error) }));
+      return;
+    }
+    // Its terminal tabs close, ending their shells (a remote session's: main closed them on the host).
+    for (const tab of panelsRef.current[sessionId]?.tabs ?? []) if (tab.kind === 'terminal') closeTerminal(tab.id);
+    if (panelsRef.current[sessionId]) {
+      const { [sessionId]: _closed, ...rest } = panelsRef.current;
+      panelsRef.current = rest;
+      setPanels(rest);
+    }
+    const active = sessionsRef.current.filter((session) => !session.archivedAt);
+    const index = active.findIndex(({ id }) => id === sessionId);
+    const wasSelected = selectedRef.current?.id === sessionId;
+    const title = active[index]?.title ?? 'Session';
+    updateSession(sessionId, (current) => ({ ...current, archivedAt }));
+    if (wasSelected) {
+      // Selection moves to the next session in the list, or the one before it at the end.
+      const next = active[index + 1] ?? active[index - 1];
+      if (next) setSelectedId(next.id);
+      else createSession();
+    }
+    showToast({ sessionId, title, wasSelected });
+  }
+
+  function showToast(next: ArchiveToast) {
+    clearTimeout(toastTimer.current);
+    setToast(next);
+    // Focus goes to Undo, unless the shortcut was pressed while typing.
+    const typing = document.activeElement instanceof HTMLTextAreaElement || document.activeElement instanceof HTMLInputElement;
+    if (!typing) requestAnimationFrame(() => undoButton.current?.focus());
+    toastTimer.current = setTimeout(() => dismissToast(), UNDO_MS);
+  }
+
+  function dismissToast() {
+    clearTimeout(toastTimer.current);
+    const hadFocus = Boolean(document.activeElement?.closest('.archive-toast'));
+    setToast(null);
+    if (hadFocus) requestAnimationFrame(() => document.querySelector<HTMLElement>('.local-session-list .session-row[aria-current="page"]')?.focus());
+  }
+
+  async function undoArchive() {
+    if (!toast) return;
+    const { sessionId, wasSelected } = toast;
+    clearTimeout(toastTimer.current);
+    setToast(null);
+    if (await unarchive(sessionId, wasSelected) && wasSelected) {
+      requestAnimationFrame(() => document.querySelector<HTMLElement>('.local-session-list .session-row[aria-current="page"]')?.focus());
+    }
+  }
+
+  /** Puts an archived session back in the list (at its place by last activity). */
+  async function unarchive(sessionId: string, select = false) {
+    const api = window.railyard;
+    const session = sessionsRef.current.find(({ id }) => id === sessionId);
+    if (!api?.unarchiveSession || !session?.archivedAt) return Boolean(session);
+    const { archivedAt } = session;
+    updateSession(sessionId, (current) => ({ ...current, archivedAt: null }));
+    if (select) setSelectedId(sessionId);
+    if (toast?.sessionId === sessionId) { clearTimeout(toastTimer.current); setToast(null); }
+    try {
+      await api.unarchiveSession(sessionId);
+      return true;
+    } catch (error) {
+      updateSession(sessionId, (current) => ({ ...current, archivedAt, notice: errorMessage(error) }));
+      return false;
+    }
+  }
+
+  async function unarchiveAll() {
+    const ids = sessionsRef.current.filter((session) => session.archivedAt).map(({ id }) => id);
+    for (const id of ids) await unarchive(id);
+    setArchivedOpen(false);
+  }
+
+  useEffect(() => () => clearTimeout(toastTimer.current), []);
+
   function updatePanel(sessionId: string, update: (state: PanelState) => PanelState) {
     panelsRef.current = { ...panelsRef.current, [sessionId]: update(panelsRef.current[sessionId] ?? emptyPanel) };
     setPanels(panelsRef.current);
@@ -396,7 +541,7 @@ export function LocalApp() {
   /** Changes the shown session's panel from a button or shortcut, and moves focus to its active tab. */
   function changePanel(update: (state: PanelState) => PanelState) {
     const sessionId = selectedRef.current?.id;
-    if (!sessionId) return;
+    if (!sessionId || selectedRef.current?.archivedAt) return;
     updatePanel(sessionId, update);
     setPanelFocus((count) => count + 1);
   }
@@ -544,6 +689,9 @@ export function LocalApp() {
   function submit(mode: 'send' | 'queue' = 'send') {
     if (!selected || !selected.draft.trim()) return;
     const session = selected;
+    // A1: sending a message to an archived session unarchives it first. The unarchive request
+    // reaches main before the message does.
+    if (session.archivedAt) void unarchive(session.id);
     const prompt = session.draft.trim();
     const turn: LocalTurn = {
       id: newId(), prompt, modelId: session.modelId,
@@ -621,17 +769,25 @@ export function LocalApp() {
 
   async function stop() {
     if (!selected) return;
-    const sessionId = selected.id;
-    const starting = selected.phase === 'starting' && !selected.activeTurnId;
-    const previous = selected.phase;
+    await stopSession(selected.id);
+  }
+
+  /** Stops Pi for a session. False when the stop failed (a remote host that can't be reached). */
+  async function stopSession(sessionId: string) {
+    const session = sessionsRef.current.find(({ id }) => id === sessionId);
+    if (!session) return false;
+    const starting = session.phase === 'starting' && !session.activeTurnId;
+    const previous = session.phase;
     updateSession(sessionId, (current) => ({ ...current, phase: 'stopping', notice: 'Stopping Pi…' }));
     try {
       const result = await window.railyard?.stopSession(sessionId);
       if (!result?.stopped) updateSession(sessionId, (current) => ({ ...current, phase: current.activeTurnId ? 'running' : 'idle', notice: '' }));
       else if (starting) updateSession(sessionId, (current) => ({ ...current, phase: 'paused', queuePaused: true, notice: 'Pi startup stopped.' }));
+      return true;
     } catch (error) {
       // A remote stop that could not reach the host leaves the turn running there.
       updateSession(sessionId, (current) => ({ ...current, phase: current.hostId ? previous : 'failed', notice: errorMessage(error) }));
+      return false;
     }
   }
 
@@ -685,6 +841,19 @@ export function LocalApp() {
   }
 
   if (!selected) return null;
+  const activeSessions = sessions.filter((session) => !session.archivedAt);
+  // Most recently archived first.
+  const archivedSessions = sessions.filter((session) => session.archivedAt).sort((a, b) => (b.archivedAt ?? '').localeCompare(a.archivedAt ?? ''));
+  const sessionRow = (entry: LocalSession) => {
+    const mark = entry.lastState && (entry.lastState !== 'working' || (entry.hostId && !busyPhases.has(entry.phase))) ? stateMarks[entry.lastState] : undefined;
+    const label = entry.hostId ? hosts.find(({ id }) => id === entry.hostId)?.label ?? 'Remote host' : null;
+    return <button className="session-row tree-row" aria-current={entry.id === selected.id ? 'page' : undefined}
+      onClick={() => setSelectedId(entry.id)} title={label ? `${entry.title} · ${label}` : entry.title}><MessageSquare /><span>{entry.title}</span>
+      {label && <small className="session-host">{label}</small>}
+      {mark && <span className={`session-state-mark is-${entry.lastState}`} role="img" aria-label={mark} title={mark} />}
+    </button>;
+  };
+  const archived = Boolean(selected.archivedAt);
   const isBusy = busyPhases.has(selected.phase);
   const currentAuth = auth.key === `${runtimeKey(selected)}:${selected.modelId}` ? auth : null;
   const selectedHost = hostOf(selected);
@@ -696,7 +865,7 @@ export function LocalApp() {
   const editable = !selected.turns.length && !selected.saved;
   const machineName = selectedHost?.label ?? 'This computer';
   const panelState = panels[selected.id] ?? emptyPanel;
-  const panelOpen = panelState.open && panelState.tabs.length > 0;
+  const panelOpen = !archived && panelState.open && panelState.tabs.length > 0;
   const activeTab = panelOpen ? panelState.tabs.find(({ id }) => id === panelState.activeId) : undefined;
 
   return <div className="workspace local-workspace" style={{ gridTemplateColumns: '240px minmax(0, 1fr)' }}>
@@ -755,16 +924,29 @@ export function LocalApp() {
       </section>}
       <div className="nav-label">Sessions</div>
       <nav className="session-nav" aria-label="Local sessions"><ul className="session-list local-session-list">
-        {sessions.map((entry) => {
-          const mark = entry.lastState && (entry.lastState !== 'working' || (entry.hostId && !busyPhases.has(entry.phase))) ? stateMarks[entry.lastState] : undefined;
-          const label = entry.hostId ? hosts.find(({ id }) => id === entry.hostId)?.label ?? 'Remote host' : null;
-          return <li key={entry.id}><button className="session-row tree-row" aria-current={entry.id === selected.id ? 'page' : undefined}
-            onClick={() => setSelectedId(entry.id)} title={label ? `${entry.title} · ${label}` : entry.title}><MessageSquare /><span>{entry.title}</span>
-            {label && <small className="session-host">{label}</small>}
-            {mark && <span className={`session-state-mark is-${entry.lastState}`} role="img" aria-label={mark} title={mark} />}
-          </button></li>;
+        {activeSessions.map((entry) => {
+          const working = busyPhases.has(entry.phase);
+          const action = working ? 'Stop and archive' : 'Archive';
+          return <li key={entry.id} className="session-item">{sessionRow(entry)}
+            {archivable(entry) && <button type="button" className="session-row-action" aria-label={`${action} ${entry.title}`} title={`${action} (⌘/Ctrl+Shift+A for the selected session)`}
+              onClick={() => void requestArchive(entry.id)}><Archive /></button>}
+          </li>;
         })}
-      </ul></nav>
+      </ul>
+      {archivedSessions.length > 0 && <div className="archived-section">
+        <div className="archived-header">
+          <button type="button" className="archived-toggle" aria-expanded={archivedOpen} aria-controls="archived-sessions" onClick={() => setArchivedOpen(!archivedOpen)}>
+            {archivedOpen ? <ChevronDown /> : <ChevronRight />}<span>Archived ({archivedSessions.length})</span></button>
+          {archivedOpen && window.railyard?.unarchiveSession && <button type="button" className="archived-all" onClick={() => void unarchiveAll()}>Unarchive all</button>}
+        </div>
+        {archivedOpen && <ul id="archived-sessions" className="session-list local-archived-list" aria-label="Archived sessions">
+          {archivedSessions.map((entry) => <li key={entry.id} className="session-item">{sessionRow(entry)}
+            {window.railyard?.unarchiveSession && <button type="button" className="session-row-action" aria-label={`Unarchive ${entry.title}`} title="Unarchive"
+              onClick={() => void unarchive(entry.id)}><ArchiveRestore /></button>}
+          </li>)}
+        </ul>}
+      </div>}
+      </nav>
       <div className="sidebar-status"><Radio /><span>{localRuntime?.status === 'ready' ? `Pi ${localRuntime.version}` : 'Pi not ready'}</span><span className={`status-dot${localRuntime?.status === 'ready' ? '' : ' is-offline'}`} /></div>
     </aside>
     <div className="chat-area" ref={chatArea}>
@@ -783,11 +965,15 @@ export function LocalApp() {
             onClick={() => void chooseProject(selected.id)}><Folder /><span>{selected.cwd ? displayPath(selected.cwd) : 'Choose project'}</span><ChevronDown /></button>
           <span className="context-divider" />
           <div className="panel-buttons" role="group" aria-label="Side panel">
-            <button type="button" className="panel-button" aria-pressed={activeTab?.kind === 'terminal'} title="Show a terminal (⌘/Ctrl+J opens a new one)"
+            <button type="button" className="panel-button" aria-pressed={activeTab?.kind === 'terminal'} disabled={archived} title={archived ? 'Unarchive this session to open a terminal' : 'Show a terminal (⌘/Ctrl+J opens a new one)'}
               onClick={() => changePanel(panel.showTerminal)}><SquareTerminal /><span>Terminal</span></button>
-            <button type="button" className="panel-button" aria-pressed={activeTab?.kind === 'diff'} title="Show the diff (⌘/Ctrl+\\ shows or hides the panel)"
+            <button type="button" className="panel-button" aria-pressed={activeTab?.kind === 'diff'} disabled={archived} title={archived ? 'Unarchive this session to see its diff' : 'Show the diff (⌘/Ctrl+\\ shows or hides the panel)'}
               onClick={() => changePanel(panel.showDiff)}><FileDiff /><span>Diff</span></button>
           </div>
+          {archived && window.railyard?.unarchiveSession ? <button type="button" className="header-action" aria-keyshortcuts="Control+Shift+A Meta+Shift+A"
+            title="Unarchive (⌘/Ctrl+Shift+A)" onClick={() => void unarchive(selected.id)}><ArchiveRestore /><span>Unarchive</span></button>
+            : !archived && archivable(selected) && <button type="button" className="header-action" aria-keyshortcuts="Control+Shift+A Meta+Shift+A"
+              title={`${isBusy ? 'Stop Pi and archive' : 'Archive'} (⌘/Ctrl+Shift+A)`} onClick={() => void requestArchive(selected.id)}><Archive /><span>{isBusy ? 'Stop and archive' : 'Archive'}</span></button>}
         </div>
       </header>
       {(hostNotice || hostConnecting && selected.notice) ? <div className={`local-banner${hostNotice && selectedHost?.status === 'attention' ? ' is-error' : ''}`} role="status">
@@ -796,6 +982,7 @@ export function LocalApp() {
           onClick={() => setCopySetup({ hostId: selectedHost.id, direction: 'to_host' })}>Copy Pi setup from this computer…</button>}
         {hostNotice && <button type="button" className="banner-action" onClick={() => retryHost(selected.hostId as string)}><RotateCw /> Retry</button>}
       </div> : selected.notice && <div className={`local-banner${selected.phase === 'failed' ? ' is-error' : ''}`} role="status">{selected.notice}</div>}
+      {archived && <div className="archived-banner"><Archive /><span>This session is archived. Its conversation is read-only; sending a message unarchives it.</span></div>}
       {runtime.status !== 'ready' && !remote && <div className="runtime-banner" role="status"><strong>{runtime.status === 'missing' ? 'Install Pi to start a local session.' : runtime.status === 'no-models' ? 'No Pi models are scoped.' : runtime.status === 'unsupported' ? 'Pi needs attention.' : 'Looking for Pi…'}</strong><span>{runtime.message}</span></div>}
       <div className={`transcript${selected.turns.length === 0 ? ' is-empty' : ''}`} role="region" aria-label="Conversation" tabIndex={selected.turns.length ? 0 : undefined}>
         {!selected.turns.length && selected.saved ? <div className="empty-state">
@@ -884,10 +1071,10 @@ export function LocalApp() {
         {isBusy && <><span><kbd>Tab</kbd> queue</span><span aria-hidden="true">·</span></>}
         <span><kbd>⌘↵</kbd> new line</span></div>
     </main>
-    <SidePanel key={selected.id} state={panelState} sessionId={selected.id} sessionTitle={selected.title} remote={Boolean(selected.hostId)}
+    {!archived && <SidePanel key={selected.id} state={panelState} sessionId={selected.id} sessionTitle={selected.title} remote={Boolean(selected.hostId)}
       ready={selected.saved || selected.runnerStarted} settled={settledTurns[selected.id] ?? 0} layout={panelLayout} focusRequest={panelFocus}
       onChange={(update) => updatePanel(selected.id, update)} onHide={hidePanel}
-      onInstallGit={selected.hostId && window.railyard?.hosts.openFixTerminal ? () => openFix(selected.hostId as string, 'install_git') : undefined} />
+      onInstallGit={selected.hostId && window.railyard?.hosts.openFixTerminal ? () => openFix(selected.hostId as string, 'install_git') : undefined} />}
     </div>
       {folderChooser && <div className="folder-chooser-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setFolderChooser(null); }}>
         <div className="folder-chooser" role="dialog" aria-modal="true" aria-label={`Choose a folder on ${hostLabel(folderChooser.hostId)}`}>
@@ -912,6 +1099,31 @@ export function LocalApp() {
             <button type="button" onClick={() => setFolderChooser(null)}>Cancel</button>
           </div>
         </div>
+      </div>}
+      {archiveConfirm && <div className="folder-chooser-backdrop" onClick={(event) => { if (event.target === event.currentTarget) cancelArchive(); }}>
+        <div className="archive-confirm" role="alertdialog" aria-modal="true" aria-labelledby="archive-confirm-title" aria-describedby="archive-confirm-text"
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape') return;
+            event.preventDefault();
+            event.stopPropagation();
+            cancelArchive();
+          }}>
+          <h2 id="archive-confirm-title">{archiveConfirm.working ? `Stop Pi and archive “${archiveConfirm.title}”?` : `Archive “${archiveConfirm.title}”?`}</h2>
+          <p id="archive-confirm-text">{[
+            archiveConfirm.working ? 'Pi is still working on this session. Archiving stops it first; the conversation so far is kept.' : '',
+            archiveConfirm.terminals ? 'A program is still running in one of its terminals. Archiving closes its terminals and stops it.' : '',
+          ].filter(Boolean).join(' ')}</p>
+          <div className="archive-confirm-actions">
+            <button type="button" autoFocus onClick={cancelArchive}>Cancel</button>
+            <button type="button" className="is-danger" onClick={() => { const { sessionId } = archiveConfirm; setArchiveConfirm(null); void archive(sessionId); }}>
+              {archiveConfirm.working ? 'Stop and archive' : 'Close terminals and archive'}</button>
+          </div>
+        </div>
+      </div>}
+      {toast && <div className="archive-toast" role="status" onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); dismissToast(); } }}>
+        <span>Archived “{toast.title}”</span>
+        <button type="button" ref={undoButton} onClick={() => void undoArchive()}>Undo</button>
+        <button type="button" className="archive-toast-close" aria-label="Dismiss" onClick={dismissToast}><X /></button>
       </div>}
       {copySetup && (() => {
         const host = hosts.find(({ id }) => id === copySetup.hostId);

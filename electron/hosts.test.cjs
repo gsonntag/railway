@@ -419,3 +419,33 @@ test('turn fields from a host must be plain values before they reach the cache o
     assert.equal(typeof event.replayed, 'number');
   }
 });
+
+test('A1: an archived session last seen working does not reconnect its host at launch; unarchiving does when the setting is on', async (t) => {
+  const hosts = [
+    { id: HOST_A, kind: 'ssh', label: 'Echo', alias: 'echo', autoReconnect: true },
+    { id: HOST_B, kind: 'ssh', label: 'Foxtrot', alias: 'foxtrot', autoReconnect: false },
+  ];
+  const archivedAt = '2026-12-13T00:00:00.000Z';
+  const ctx = await setup(t, { hosts, idleMs: 300, sessions: [
+    { ...remoteEntry('archived-echo', HOST_A, 'working'), archivedAt },
+    { ...remoteEntry('archived-foxtrot', HOST_B, 'working'), archivedAt },
+  ] });
+  const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
+  assert.deepEqual(ctx.registry.start(), [], 'archived sessions do not count');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(ctx.fixture.sshCalls(), []);
+  assert.equal((await handlers['local:list-sessions']()).find((entry) => entry.id === 'archived-echo').archivedAt, archivedAt);
+
+  // Unarchiving on a host with the setting off connects nothing.
+  assert.deepEqual(await handlers['local:unarchive-session']('archived-foxtrot'), { archivedAt: null, reconnecting: false });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(ctx.fixture.sshCalls(), []);
+  // With the setting on, the host connects as it would have at launch.
+  assert.deepEqual(await handlers['local:unarchive-session']('archived-echo'), { archivedAt: null, reconnecting: true });
+  await waitFor(() => ctx.fixture.sshCalls().length > 0);
+  assert.deepEqual([...new Set(ctx.fixture.sshCalls().map((args) => args[args.indexOf('--') + 1]))], ['echo']);
+  // And it counts again at the next launch.
+  await ctx.registry.close();
+  ctx.reopen();
+  assert.deepEqual(ctx.registry.start(), [HOST_A]);
+});

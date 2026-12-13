@@ -11,6 +11,9 @@ const api = Object.freeze({
   listSessions: () => ipcRenderer.invoke('local:list-sessions'),
   loadSession: (sessionId) => ipcRenderer.invoke('local:load-session', sessionId),
   openSession: (sessionId, hostId) => ipcRenderer.invoke('local:open-session', sessionId, hostId),
+  // A1: by session ID only. Archiving keeps every file; it only hides the session.
+  archiveSession: (sessionId) => ipcRenderer.invoke('local:archive-session', sessionId),
+  unarchiveSession: (sessionId) => ipcRenderer.invoke('local:unarchive-session', sessionId),
   hosts: Object.freeze({
     list: () => ipcRenderer.invoke('hosts:list'),
     add: (alias, label) => ipcRenderer.invoke('hosts:add', alias, label),

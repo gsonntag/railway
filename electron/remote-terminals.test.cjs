@@ -230,3 +230,34 @@ test('a large paste is split into pieces without cutting an emoji in two', async
     }
   }
 });
+
+test('A1: archiving a remote session closes its terminals on the host, so nothing keeps the relay running', async (t) => {
+  const { store, registry, remote, handlers, window } = await setup(t);
+  store.createSession({ id: 'remote-term', host: { kind: 'ssh', id: HOST }, title: 'Remote terminals', cwd: '/remote/work', modelId: MODEL, effort: 'low' });
+  const one = window();
+  const shown = await handlers['terminals:open'](one.owner, 'remote-term', 80, 24);
+  const other = window();
+  const detached = await handlers['terminals:open'](other.owner, 'remote-term', 80, 24);
+  await waitFor(() => one.text(shown.terminalId).includes('$ ') && other.text(detached.terminalId).includes('$ '));
+  await handlers['terminals:input'](one.owner, shown.terminalId, 'sleep 1000\r');
+  await waitFor(() => handlers['terminals:busy'](one.owner, shown.terminalId));
+  // The second window goes away: its terminal keeps running on the host, detached.
+  remote.closeOwner(other.owner);
+  assert.equal((await handlers['terminals:list'](one.owner, 'remote-term')).terminals.length, 2);
+
+  const local = createLocalHandlers({ hosts: registry, store, chooseFolder: async () => null });
+  await local['local:archive-session']('remote-term');
+  assert.ok(store.get('remote-term').archivedAt);
+  assert.deepEqual(await handlers['terminals:list'](one.owner, 'remote-term'), { terminals: [] }, 'both terminals were closed, the busy one too');
+  // The window showing one gets its exit, and the host is no longer wanted for it.
+  await waitFor(() => one.seen(shown.terminalId).some((event) => event.type === 'exit'));
+  registry.held.delete(HOST);
+  registry.openSession(null);
+  assert.equal(registry.wanted(registry.hosts.get(HOST)), false);
+  // A disconnected host is not contacted for it.
+  registry.disconnect(HOST);
+  assert.deepEqual(await registry.closeSessionTerminals('remote-term'), { closed: 0 });
+  assert.equal(registry.hosts.get(HOST).status, 'disconnected');
+  await local['local:unarchive-session']('remote-term');
+  assert.equal(store.get('remote-term').archivedAt, undefined);
+});

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { access, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,11 +36,11 @@ let app;
 const azureError = 'Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.';
 let consoleOutput = '';
 
-async function launch(delay) {
+async function launch(delay, extraEnv = {}) {
   app = await electron.launch({
     executablePath,
     args: [`--user-data-dir=${profile}`],
-    env: { ...process.env, ...gitEnv, SHELL: '/bin/bash', RAILYARD_PI_PATH: fakePi, RAILYARD_FAKE_DELAY_MS: String(delay), RAILYARD_FAKE_ARGS_LOG: argsLog },
+    env: { ...process.env, ...gitEnv, SHELL: '/bin/bash', RAILYARD_PI_PATH: fakePi, RAILYARD_FAKE_DELAY_MS: String(delay), RAILYARD_FAKE_ARGS_LOG: argsLog, ...extraEnv },
   });
   app.process().stdout?.on('data', (chunk) => { consoleOutput += chunk; });
   app.process().stderr?.on('data', (chunk) => { consoleOutput += chunk; });
@@ -243,7 +244,8 @@ async function checkDiff(page, setFolder) {
   await assert.rejects(stat(join(home, '.pi', 'agent', 'sessions')), 'no Pi session file was written');
 }
 
-const sessionRows = (page) => page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button');
+// The session list's rows (not the Archive buttons beside them, nor the Archived section).
+const sessionRows = (page) => page.getByRole('navigation', { name: 'Local sessions' }).locator('.local-session-list .session-row');
 const readIndex = async () => JSON.parse(await readFile(join(cache, 'index.json'), 'utf8')).sessions;
 const workerStarts = async () => (await readFile(argsLog, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
   .filter((entry) => entry.args?.includes('--session-id'))
@@ -260,7 +262,7 @@ try {
   await expect(page.getByText('test · API key')).toBeVisible();
 
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
-  assert.deepEqual(bridgeKeys, ['checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'startSession', 'stopSession', 'terminals', 'thinkingLevels']);
+  assert.deepEqual(bridgeKeys, ['archiveSession', 'checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'startSession', 'stopSession', 'terminals', 'thinkingLevels', 'unarchiveSession']);
   assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.terminals).sort()), ['ack', 'attach', 'busy', 'close', 'input', 'list', 'onEvent', 'open', 'resize']);
   assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.git).sort()), ['branches', 'cancelCommitMessage', 'commit', 'commitMessage', 'diff', 'push', 'status']);
   const resources = await page.evaluate(() => ({
@@ -478,7 +480,108 @@ try {
   }
   // H0: Pi's error was never written to the console.
   assert.ok(!consoleOutput.includes('Azure OpenAI base URL'), 'Pi\'s error is not in the console output');
-  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, no shell left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console).`);
+
+  // A1: archive and unarchive. Fake Pi keeps a stand-in for Pi's session file under the
+  // temporary HOME (never the real ~/.pi).
+  const sha = async (path) => createHash('sha256').update(await readFile(path)).digest('hex');
+  const piSessionFile = (id) => join(home, '.pi', 'agent', 'sessions', 'railyard-fake', `${id}.jsonl`);
+  const nav = (page) => page.getByRole('navigation', { name: 'Local sessions' });
+  const archivedToggle = (page) => nav(page).getByRole('button', { name: /^Archived \(\d+\)$/u });
+  const entryFor = async (id) => (await readIndex()).find((entry) => entry.id === id);
+  let archivePage = await launch(1500, { RAILYARD_FAKE_SESSION_FILES: '1' });
+  const other = (await readIndex()).find((entry) => entry.title === 'Write in the other project');
+  await sessionRows(archivePage).filter({ hasText: 'Write in the other project' }).click();
+  let archiveMessage = archivePage.getByRole('textbox', { name: 'Message', exact: true });
+  await archiveMessage.fill('Before archiving');
+  await archivePage.keyboard.press('Enter');
+  await expect(archivePage.locator('.turn', { hasText: 'Before archiving' }).locator('.activity')).toContainText('Completed', { timeout: 20_000 });
+  const otherFiles = [piSessionFile(other.id), join(cache, `${other.id}.json`)];
+  const hashes = async () => Promise.all(otherFiles.map(sha));
+  await expect.poll(async () => (await readFile(otherFiles[0], 'utf8')).includes('Before archiving')).toBe(true);
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  const beforeArchive = await hashes();
+  const otherUpdatedAt = (await entryFor(other.id)).updatedAt;
+  // Criterion 1 and 2: the row's Archive button. Only archivedAt changes; nothing is deleted.
+  await sessionRows(archivePage).filter({ hasText: 'Write in the other project' }).hover();
+  await nav(archivePage).getByRole('button', { name: 'Archive Write in the other project', exact: true }).click();
+  await expect(archivedToggle(archivePage)).toHaveText('Archived (1)');
+  await expect(sessionRows(archivePage).filter({ hasText: 'Write in the other project' })).toHaveCount(0);
+  await expect(archivePage.getByRole('status').filter({ hasText: 'Archived “Write in the other project”' })).toBeVisible();
+  assert.ok((await entryFor(other.id)).archivedAt, 'archivedAt is in the session cache');
+  assert.equal((await entryFor(other.id)).updatedAt, otherUpdatedAt);
+  assert.deepEqual(await hashes(), beforeArchive, 'Pi\'s session file and the cached transcript are unchanged by archiving');
+
+  // Criterion 3 and 7: a working session with a busy terminal. One confirmation; Cancel changes nothing.
+  await sessionRows(archivePage).filter({ hasText: 'Write the first fixture' }).click();
+  await archivePage.getByRole('group', { name: 'Side panel' }).getByRole('button', { name: 'Terminal' }).click();
+  const archiveTerm = archivePage.locator('.side-panel-content:not([hidden]) .xterm');
+  await expect(archiveTerm).toBeVisible();
+  await archiveTerm.click();
+  await expect.poll(() => screen(archivePage)).toContain('$');
+  const archiveShell = Number(await run(archivePage, 'echo $$'));
+  await archivePage.keyboard.type('sleep 1000');
+  await archivePage.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  archiveMessage = archivePage.getByRole('textbox', { name: 'Message', exact: true });
+  await archiveMessage.fill('Working when archived');
+  await archivePage.keyboard.press('Enter');
+  await expect(archivePage.locator('.turn', { hasText: 'Working when archived' }).locator('.response p')).toHaveText(/^Fake Pi/u, { timeout: 15_000 });
+  const stopAndArchive = archivePage.locator('.session-header').getByRole('button', { name: 'Stop and archive' });
+  await stopAndArchive.click();
+  const confirmArchive = archivePage.getByRole('alertdialog', { name: 'Stop Pi and archive “Write the first fixture”?' });
+  await expect(confirmArchive).toContainText('Pi is still working on this session.');
+  await expect(confirmArchive).toContainText('A program is still running in one of its terminals.');
+  await confirmArchive.getByRole('button', { name: 'Cancel' }).click();
+  await expect(confirmArchive).toHaveCount(0);
+  await expect(archivePage.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
+  await expect(archivePage.getByRole('tab', { name: 'Terminal 1' })).toBeVisible();
+  assert.equal((await entryFor(first.id)).archivedAt, undefined, 'Cancel archives nothing');
+  assert.equal((await entryFor(first.id)).state, 'working', 'Cancel stops nothing');
+  await stopAndArchive.click();
+  await confirmArchive.getByRole('button', { name: 'Stop and archive' }).click();
+  await expect(archivedToggle(archivePage)).toHaveText('Archived (2)');
+  await expect.poll(async () => (await entryFor(first.id)).state).toBe('stopped');
+  assert.ok((await entryFor(first.id)).archivedAt);
+  assert.ok(await ended(archiveShell), 'archiving closed the session\'s terminal and ended its shell');
+  assert.deepEqual(await hashes(), beforeArchive);
+  await quit();
+
+  // Criterion 1: both are still archived after a relaunch, in the collapsed section.
+  archivePage = await launch(500, { RAILYARD_FAKE_SESSION_FILES: '1' });
+  await expect(archivedToggle(archivePage)).toHaveText('Archived (2)');
+  await expect(archivedToggle(archivePage)).toHaveAttribute('aria-expanded', 'false');
+  await expect(sessionRows(archivePage).filter({ hasText: /Write the first fixture|Write in the other project/u })).toHaveCount(0);
+  assert.deepEqual(await hashes(), beforeArchive, 'unchanged after a relaunch');
+  await archivedToggle(archivePage).click();
+  const archivedList = archivePage.getByRole('list', { name: 'Archived sessions' });
+  await expect(archivedList.locator('.session-row')).toHaveText(['Write the first fixture', 'Write in the other project']);
+  // The read-only transcript of an archived session, with Unarchive.
+  await archivedList.locator('.session-row', { hasText: 'Write in the other project' }).click();
+  await expect(archivePage.getByText('Fake Pi completed: Before archiving (turn 1)')).toBeVisible();
+  await expect(archivePage.getByText('This session is archived.', { exact: false })).toBeVisible();
+  await expect(archivePage.locator('.session-header').getByRole('button', { name: 'Unarchive' })).toBeVisible();
+  // Unarchive from the row button: back in the list, at its place by last activity.
+  await archivedList.locator('.session-item', { hasText: 'Write the first fixture' }).hover();
+  await nav(archivePage).getByRole('button', { name: 'Unarchive Write the first fixture', exact: true }).click();
+  await expect(sessionRows(archivePage).filter({ hasText: 'Write the first fixture' })).toHaveCount(1);
+  assert.equal((await entryFor(first.id)).archivedAt, undefined);
+  await expect(archivedToggle(archivePage)).toHaveText('Archived (1)');
+  // Criterion 5: sending to the archived session unarchives it and runs the message.
+  assert.deepEqual(await hashes(), beforeArchive, 'opening an archived session changes nothing');
+  archiveMessage = archivePage.getByRole('textbox', { name: 'Message', exact: true });
+  await archiveMessage.fill('After unarchiving');
+  await archivePage.keyboard.press('Enter');
+  await expect(archivePage.locator('.turn', { hasText: 'After unarchiving' }).locator('.activity')).toContainText('Completed', { timeout: 20_000 });
+  await expect(archivedToggle(archivePage)).toHaveCount(0);
+  await expect(sessionRows(archivePage).filter({ hasText: 'Write in the other project' })).toHaveAttribute('aria-current', 'page');
+  assert.equal((await entryFor(other.id)).archivedAt, undefined);
+  assert.ok((await readFile(otherFiles[0], 'utf8')).includes('After unarchiving'), 'the same Pi session continued');
+  const titles = await sessionRows(archivePage).allInnerTexts();
+  const expectedOrder = (await readIndex()).filter((entry) => titles.includes(entry.title) && entry.title !== 'New session' && entry.id !== other.id)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((entry) => entry.title);
+  assert.deepEqual(titles.filter((title) => title !== 'New session' && title !== 'Write in the other project'), expectedOrder, 'the unarchived session is back at its place by last activity');
+  await quit();
+  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, no shell left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged).`);
 } finally {
   try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
 }

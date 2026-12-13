@@ -89,8 +89,10 @@ function receive(entry: Entry, data: string) {
 }
 
 /** The app's own shortcuts still work while a terminal has focus. */
-const appShortcut = (event: KeyboardEvent) => (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
-  && (['j', 'n', '\\'].includes(event.key.toLowerCase()) || event.code === 'Backslash');
+const appShortcut = (event: KeyboardEvent) => (event.metaKey || event.ctrlKey) && !event.altKey && (!event.shiftKey
+  ? ['j', 'n', '\\'].includes(event.key.toLowerCase()) || event.code === 'Backslash'
+  // A1: ⌘/Ctrl+Shift+A archives the session.
+  : event.key.toLowerCase() === 'a' || event.code === 'KeyA');
 
 function entryFor(tabId: string, attachTo?: string, fix?: FixTarget): Entry {
   let entry = entries.get(tabId);

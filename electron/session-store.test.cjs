@@ -204,3 +204,82 @@ test('H0: a failed turn keeps Pi\'s error across a new store instance; a non-tex
   third.load();
   assert.throws(() => third.readTranscript('failed-1'), /could not be read/u);
 });
+
+const { createHash } = require('node:crypto');
+const sha = (path) => createHash('sha256').update(fs.readFileSync(path)).digest('hex');
+
+test('A1: archivedAt is set and cleared in the index only, keeps updatedAt, and survives a reload', async (t) => {
+  const dir = await folder(t);
+  let clock = new Date('2026-12-13T08:00:00.000Z');
+  const store = new SessionStore({ dir, now: () => clock });
+  store.load();
+  store.createSession(entry('session-1'));
+  store.addTurn('session-1', turn('turn-1', { status: 'done', text: 'Done.' }));
+  const transcript = join(dir, 'session-1.json');
+  const before = sha(transcript);
+  const { updatedAt } = store.get('session-1');
+
+  clock = new Date('2026-12-13T09:30:00.000Z');
+  assert.equal(store.setArchived('session-1', true), '2026-12-13T09:30:00.000Z');
+  assert.equal(store.isArchived('session-1'), true);
+  assert.equal(store.get('session-1').updatedAt, updatedAt, 'archiving is not activity');
+  assert.equal(sha(transcript), before, 'the transcript file is untouched');
+  // Archiving again keeps the first time.
+  clock = new Date('2026-12-13T10:00:00.000Z');
+  assert.equal(store.setArchived('session-1', true), '2026-12-13T09:30:00.000Z');
+  store.close();
+
+  const reopened = new SessionStore({ dir, now: () => clock });
+  assert.equal(reopened.load()[0].archivedAt, '2026-12-13T09:30:00.000Z');
+  assert.equal(readJson(join(dir, 'index.json')).version, 1, 'no version bump');
+  assert.equal(reopened.setArchived('session-1', false), null);
+  assert.equal('archivedAt' in reopened.get('session-1'), false);
+  assert.equal(reopened.get('session-1').updatedAt, updatedAt);
+  assert.equal(sha(transcript), before);
+  reopened.close();
+  assert.equal('archivedAt' in new SessionStore({ dir }).load()[0], false);
+});
+
+test('A1: older entries and malformed archivedAt values are not archived; other fields are kept', async (t) => {
+  const dir = await folder(t);
+  fs.mkdirSync(dir, { recursive: true });
+  const base = { ...entry('x'), host: { kind: 'local' }, createdAt: 'a', updatedAt: 'b', state: 'idle' };
+  fs.writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: 1, sessions: [
+    { ...base, id: 'old' }, { ...base, id: 'bad', archivedAt: 12 }, { ...base, id: 'junk', archivedAt: 'yesterday-ish' },
+    { ...base, id: 'kept', archivedAt: '2026-12-01T00:00:00.000Z', pinned: true },
+  ] }));
+  const store = new SessionStore({ dir });
+  const listed = Object.fromEntries(store.load().map((record) => [record.id, record]));
+  assert.equal(listed.old.archivedAt, undefined);
+  assert.equal(listed.bad.archivedAt, undefined);
+  assert.equal(listed.junk.archivedAt, undefined);
+  assert.equal(listed.kept.archivedAt, '2026-12-01T00:00:00.000Z');
+  store.updateSession('kept', { state: 'idle' });
+  const saved = readJson(join(dir, 'index.json')).sessions.find((record) => record.id === 'kept');
+  assert.equal(saved.archivedAt, '2026-12-01T00:00:00.000Z', 'a state change keeps archivedAt');
+  assert.equal(saved.pinned, true);
+});
+
+test('A1: setArchived checks its input, and a failed write leaves the session where it was', async (t) => {
+  const dir = await folder(t);
+  let fail = false;
+  const errors = [];
+  const store = new SessionStore({ dir, onError: (error) => errors.push(error), write: (path, data) => {
+    if (fail) throw new Error('disk full');
+    atomicWrite(path, data);
+  } });
+  store.load();
+  store.createSession(entry('session-1'));
+  assert.throws(() => store.setArchived('../x', true), /identifier/u);
+  assert.throws(() => store.setArchived('missing', true), /not saved/u);
+  assert.throws(() => store.setArchived('session-1', 'yes'), /Invalid archive setting/u);
+  fail = true;
+  assert.throws(() => store.setArchived('session-1', true), /could not save/u);
+  assert.equal(store.isArchived('session-1'), false);
+  assert.equal(errors.length, 1);
+  fail = false;
+  store.setArchived('session-1', true);
+  fail = true;
+  assert.throws(() => store.setArchived('session-1', false), /could not save/u);
+  assert.equal(store.isArchived('session-1'), true);
+});

@@ -3,7 +3,7 @@
 // (copying a Pi setup) criteria 1 to 5, and the side panel on a host (T6).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { access, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
@@ -89,7 +89,12 @@ async function quit() {
 const sshCalls = async () => { try { return (await readFile(sshLog, 'utf8')).trim().split('\n').filter(Boolean).length; } catch { return 0; } };
 const relayEvents = async (sessionId) => (await readFile(join(relayDir, 'sessions', sessionId, 'events.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
 const sshChildren = (pid) => { try { return execFileSync('pgrep', ['-a', '-P', String(pid)], { encoding: 'utf8' }).split('\n').filter((line) => /ssh/u.test(line)); } catch { return []; } };
-const rows = (page) => page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button');
+// The session list's rows (not the Archive buttons beside them, nor the Archived section).
+const rows = (page) => page.getByRole('navigation', { name: 'Local sessions' }).locator('.local-session-list .session-row');
+// A1: the Archived section's toggle, and hashes of files archiving must leave alone.
+const archivedToggle = (page) => page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button', { name: /^Archived \(\d+\)$/u });
+const sha = async (path) => createHash('sha256').update(await readFile(path)).digest('hex');
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 // The visible terminal's screen, one line per row.
 const screen = (page) => page.locator('.side-panel-content:not([hidden]) .xterm-rows').evaluate((element) => [...element.children].map((row) => row.textContent.replace(/\u00a0/gu, ' ').trimEnd()).join('\n'));
 let commandCount = 0;
@@ -323,6 +328,58 @@ try {
   assert.deepEqual(sshChildren(app.process().pid), []);
   await quit();
 
+  // A1 criterion 6: an archived remote session last seen working does not reconnect its host at
+  // launch, though auto-reconnect is on for Remote one; unarchiving it does. Criterion 2: the
+  // relay's log and the cached transcript are unchanged by archiving.
+  page = await launch();
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
+  await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Archived while last seen working');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.turn', { hasText: 'Archived while last seen working' }).locator('.response p')).toHaveText(/^Fake Pi/u, { timeout: 15_000 });
+  const settledA1 = (await relayEvents(sessionId)).filter((record) => record.event.type === 'settled').length;
+  await quit();
+  const cachedEntry = async () => JSON.parse(await readFile(join(profile, 'sessions', 'index.json'), 'utf8')).sessions.find((entry) => entry.id === sessionId);
+  assert.equal((await cachedEntry()).state, 'working');
+  await expect.poll(async () => (await relayEvents(sessionId)).filter((record) => record.event.type === 'settled').length, { timeout: 15_000 }).toBe(settledA1 + 1);
+  const relayFiles = ['events.jsonl', 'meta.json'].map((name) => join(relayDir, 'sessions', sessionId, name));
+  const cachedTranscript = join(profile, 'sessions', `${sessionId}.json`);
+  const relayHashes = () => Promise.all(relayFiles.map(sha));
+  const beforeRelay = await relayHashes();
+  const beforeTranscript = await sha(cachedTranscript);
+  // The host can't be reached, so the session stays last seen working; archive it from its row.
+  page = await launch({ RAILYARD_FAKE_SSH_DOWN: 'remote-one' });
+  const lastSeenRow = rows(page).filter({ hasText: 'Hello from Railyard' });
+  await expect(lastSeenRow.getByRole('img', { name: 'Last seen working' })).toBeVisible();
+  await lastSeenRow.hover();
+  await page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button', { name: 'Archive Hello from Railyard', exact: true }).click();
+  await expect(archivedToggle(page)).toHaveText('Archived (1)');
+  await expect(rows(page).filter({ hasText: 'Hello from Railyard' })).toHaveCount(0);
+  assert.ok((await cachedEntry()).archivedAt, 'archivedAt is in Railyard\'s session cache');
+  assert.equal((await cachedEntry()).state, 'working');
+  assert.equal(await sha(cachedTranscript), beforeTranscript, 'the cached transcript is unchanged by archiving');
+  assert.deepEqual(await relayHashes(), beforeRelay, 'the relay\'s log is unchanged by archiving');
+  await quit();
+  // Relaunch with the host reachable: no connection for the archived session.
+  const callsA1 = (await aliases()).length;
+  page = await launch();
+  await expect(archivedToggle(page)).toHaveText('Archived (1)');
+  await page.waitForTimeout(2_500);
+  assert.equal((await aliases()).length, callsA1, 'an archived session last seen working does not reconnect its host at launch');
+  assert.deepEqual(sshChildren(app.process().pid), []);
+  assert.deepEqual(await relayHashes(), beforeRelay);
+  // Unarchiving it connects Remote one (auto-reconnect is on), which catches the session up.
+  await archivedToggle(page).click();
+  await page.getByRole('list', { name: 'Archived sessions' }).locator('.session-item', { hasText: 'Hello from Railyard' }).hover();
+  await page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button', { name: 'Unarchive Hello from Railyard', exact: true }).click();
+  await expect(rows(page).filter({ hasText: 'Hello from Railyard' })).toHaveCount(1);
+  await expect.poll(async () => (await aliases()).length, { timeout: 15_000 }).toBeGreaterThan(callsA1);
+  assert.deepEqual([...new Set((await aliases()).slice(callsA1))], ['dev@remote-one']);
+  await expect.poll(async () => (await cachedEntry()).state, { timeout: 20_000 }).toBe('idle');
+  assert.equal((await cachedEntry()).archivedAt, undefined);
+  assert.deepEqual(await relayHashes(), beforeRelay, 'unarchiving and catching up leave the relay\'s log as it was');
+  await quit();
+
 
   // Side panel T6: a terminal and the Diff tab for a session on the host. The relay runs the
   // shell and git there, in the session's folder; a temporary repository with a bare origin.
@@ -406,6 +463,50 @@ try {
   await hostRow(page).click();
   await expect(hostTerminals).toContainText('No terminals are open on Remote one.', { timeout: 15_000 });
   await hostRow(page).click();
+  await quit();
+
+  // A1 criterion 7: archiving a remote session closes its terminals on the host (asking first,
+  // as a program is running), and the relay can then shut down when idle. The relay restarts
+  // here with a short idle timeout: the daemon keeps the environment of the connection that
+  // started it.
+  const relayPid = async () => Number(await readFile(join(relayDir, 'relay.pid'), 'utf8'));
+  const oldRelay = await relayPid();
+  process.kill(oldRelay, 'SIGTERM');
+  await expect.poll(() => alive(oldRelay), { timeout: 10_000 }).toBe(false);
+  page = await launch({ RAILYARD_RELAY_IDLE_EXIT_MS: '3000' });
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
+  await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
+  const daemon = await relayPid();
+  assert.notEqual(daemon, oldRelay);
+  await panelButtons().getByRole('button', { name: 'Terminal' }).click();
+  const archiveTerm = page.locator('.side-panel-content:not([hidden]) .xterm');
+  await expect(archiveTerm).toBeVisible();
+  await archiveTerm.click();
+  await expect.poll(() => screen(page), { timeout: 20_000 }).toContain('$');
+  await page.keyboard.type('sleep 1000');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(500);
+  const relayBefore = await relayHashes();
+  // Archived from its row while another session is shown: its hidden terminal tab is closed too,
+  // and the selection stays where it is (no other host is opened).
+  await rows(page).filter({ hasText: 'New session' }).click();
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).hover();
+  await page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button', { name: 'Archive Hello from Railyard', exact: true }).click();
+  const confirmRemote = page.getByRole('alertdialog', { name: 'Archive “Hello from Railyard”?' });
+  await expect(confirmRemote).toContainText('A program is still running in one of its terminals.');
+  await confirmRemote.getByRole('button', { name: 'Close terminals and archive' }).click();
+  await expect(archivedToggle(page)).toHaveText('Archived (1)');
+  await expect(page.locator('.session-row[aria-current="page"]')).toHaveText('New session');
+  // Nothing keeps the relay running now: no terminal, no working session, and Railyard lets go
+  // of the host once none of its sessions is open.
+  await expect.poll(() => alive(daemon), { timeout: 30_000 }).toBe(false);
+  assert.match(await readFile(join(relayDir, 'relay.log'), 'utf8'), /relay stopping: idle/u);
+  assert.deepEqual(await relayHashes(), relayBefore, 'the relay\'s log is unchanged by archiving');
+  // Unarchive it again for the steps after this one.
+  await archivedToggle(page).click();
+  await page.getByRole('list', { name: 'Archived sessions' }).locator('.session-item', { hasText: 'Hello from Railyard' }).hover();
+  await page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button', { name: 'Unarchive Hello from Railyard', exact: true }).click();
+  await expect(rows(page).filter({ hasText: 'Hello from Railyard' })).toHaveCount(1);
   await quit();
 
   // H0: a remote turn Pi fails shows Pi's own error under the turn and in the banner, and again
@@ -740,7 +841,7 @@ try {
     assert.ok(!(await readFile(join(envHome, '.railyard', 'relay', 'relay.log'), 'utf8')).includes(value), `relay.log: ${value}`);
   }
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6).`);
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6), and archiving remote sessions (A1: an archived session last seen working doesn't reconnect its host at launch and unarchiving does; archiving closes its terminals on the host and the relay then shuts down when idle; the relay's log and the cached transcript unchanged).`);
 } finally {
   const child = app?.process();
   try {
@@ -748,7 +849,7 @@ try {
   } catch {}
   try { child?.kill('SIGKILL'); } catch {}
   {
-    for (const pidFile of [join(relayDir, 'relay.pid'), ...['nosignin-pi', 'nodl-app', 'nopi-app', 'hostkey-new-app', 'lingerfix-app', 'password-only-app', 'shellhang-app'].map((name) => join(root, 'hosts', name, 'home', '.railyard', 'relay', 'relay.pid'))]) {
+    for (const pidFile of [join(relayDir, 'relay.pid'), ...['remote-two', 'remote-three', 'nosignin-pi', 'nodl-app', 'nopi-app', 'hostkey-new-app', 'lingerfix-app', 'password-only-app', 'shellhang-app'].map((name) => join(root, 'hosts', name, 'home', '.railyard', 'relay', 'relay.pid'))]) {
       try { process.kill(Number(await readFile(pidFile, 'utf8')), 'SIGKILL'); } catch {}
     }
     if (process.env.RAILYARD_SMOKE_KEEP) console.log(`Kept ${root}`);
