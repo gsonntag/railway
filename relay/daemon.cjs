@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const { dirname, isAbsolute, join } = require('node:path');
 const { PiRunner, canonicalDirectory, sessionTitle, findPi } = require('../runner/pi-runner.cjs');
-const { PROTOCOL_VERSION, FEATURES, LineReader, RequestError, parseRequest, settledState } = require('./protocol.cjs');
+const { PROTOCOL_VERSION, FEATURES, LineReader, RequestError, parseRequest, settledState, cleanErrorMessage } = require('./protocol.cjs');
 const git = require('../runner/git.cjs');
 const { writeCommitMessage, CommitMessageError } = require('../runner/commit-message.cjs');
 const { RelayTerminals } = require('./terminals.cjs');
@@ -445,7 +445,9 @@ class RelayDaemon {
     else if (type === 'settled') {
       // A stop requested before Pi accepted the prompt settles a turn that was never logged.
       if (this.sessionLog.activeTurnId(sessionId) !== event.turnId) return;
-      this.record(sessionId, { type, turnId: event.turnId, aborted: event.aborted, failed: event.failed, at });
+      // Pi's error goes to the session's event log, which holds the transcript, never to relay.log.
+      const errorMessage = event.failed ? cleanErrorMessage(event.errorMessage) : undefined;
+      this.record(sessionId, { type, turnId: event.turnId, aborted: event.aborted, failed: event.failed, ...(errorMessage ? { errorMessage } : {}), at });
       this.log(`session ${sessionId} turn settled (${event.aborted ? 'stopped' : event.failed ? 'failed' : 'done'})`);
     } else if (type === 'exit') {
       // Pi exiting while idle is not a failure: the next prompt resumes the session.

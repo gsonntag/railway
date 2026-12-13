@@ -30,6 +30,10 @@ const gitEnv = { HOME: home, XDG_CONFIG_HOME: join(home, '.config'), GIT_CONFIG_
 await writeFile(fakePi, await readFile(join(import.meta.dirname, '..', 'tests', 'fake-pi.cjs')));
 await chmod(fakePi, 0o755);
 let app;
+// H0: fake Pi's provider error for 'simulate provider error'. It may be in the transcript and the
+// session cache, never in Railyard's console output (main process or renderer).
+const azureError = 'Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.';
+let consoleOutput = '';
 
 async function launch(delay) {
   app = await electron.launch({
@@ -37,8 +41,13 @@ async function launch(delay) {
     args: [`--user-data-dir=${profile}`],
     env: { ...process.env, ...gitEnv, SHELL: '/bin/bash', RAILYARD_PI_PATH: fakePi, RAILYARD_FAKE_DELAY_MS: String(delay), RAILYARD_FAKE_ARGS_LOG: argsLog },
   });
+  app.process().stdout?.on('data', (chunk) => { consoleOutput += chunk; });
+  app.process().stderr?.on('data', (chunk) => { consoleOutput += chunk; });
   const page = await app.firstWindow();
-  page.on('console', (message) => { if (message.type() === 'error') console.error(message.text()); });
+  page.on('console', (message) => {
+    consoleOutput += `${message.text()}\n`;
+    if (message.type() === 'error') console.error(message.text());
+  });
   page.on('pageerror', (error) => console.error(error));
   assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), profile, 'the cache is written inside the test profile');
   await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
@@ -331,6 +340,14 @@ try {
   await expect(page.getByText('Fake Pi completed: After the crash (turn 1)')).toBeVisible();
   await expect(page.locator('.local-banner')).toHaveCount(0);
 
+  // H0: a turn Pi fails with its own error shows that error under the turn and in the banner.
+  // Wait for the reply above to settle, so this message is sent rather than queued.
+  await expect(page.locator('.turn').last().locator('.activity')).toContainText('Completed');
+  await message.fill('simulate provider error');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.turn').last().locator('.turn-error')).toHaveText(`Pi reported: ${azureError}`);
+  await expect(page.locator('.local-banner')).toHaveText(`Pi could not finish this response: ${azureError}`);
+
   const viewport = () => page.evaluate(() => [innerWidth, innerHeight]);
   const resize = (width, height) => app.evaluate(({ BrowserWindow }, size) => {
     BrowserWindow.getAllWindows()[0].setContentSize(...size);
@@ -360,12 +377,16 @@ try {
   assert.ok(first, 'the first session is in the cache');
   assert.equal(first.state, 'idle');
   assert.equal(first.cwd, await realpath(firstProject));
-  assert.equal(savedIndex.find((entry) => entry.title === 'Write in the other project')?.state, 'idle');
+  assert.equal(savedIndex.find((entry) => entry.title === 'Write in the other project')?.state, 'failed');
   await quit();
 
   let relaunched = await launch(10_000);
   await expect(sessionRows(relaunched)).toHaveText(['New session', 'Write in the other project', 'Write the first fixture']);
   await expect(relaunched.getByRole('heading', { name: 'Choose a project' })).toBeVisible();
+  // H0: after a relaunch, the failed turn shows Pi's error from the cache, and so does the banner.
+  await sessionRows(relaunched).filter({ hasText: 'Write in the other project' }).click();
+  await expect(relaunched.locator('.turn').last().locator('.turn-error')).toHaveText(`Pi reported: ${azureError}`);
+  await expect(relaunched.locator('.local-banner')).toHaveText(`Pi could not finish this response: ${azureError}`);
   await sessionRows(relaunched).filter({ hasText: 'Write the first fixture' }).click();
   await expect(relaunched.getByText('Fake Pi completed: Write the first fixture (turn 1)')).toBeVisible();
   await expect(relaunched.getByText('Fake Pi completed: Run after the current turn (turn 4)')).toBeVisible();
@@ -455,7 +476,9 @@ try {
     assert.ok(!content.includes('railyard-commit-secret'), `${file} holds no commit message`);
     assert.ok(!content.includes('Written by the fake Pi') && !content.includes('railyard-diff-secret'), `${file} holds no AI message or diff`);
   }
-  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, no shell left after quit), and the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit).`);
+  // H0: Pi's error was never written to the console.
+  assert.ok(!consoleOutput.includes('Azure OpenAI base URL'), 'Pi\'s error is not in the console output');
+  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, no shell left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console).`);
 } finally {
   try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
 }

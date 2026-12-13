@@ -363,6 +363,24 @@ test('failed and stopped turns leave the matching session state', async (t) => {
   assert.match(turn.text, /Fake Pi completed: Hold/u);
 });
 
+test('H0: Pi\'s error for a failed turn is saved, sent to the window and loaded again after a relaunch', async (t) => {
+  const fixture = await recorded(t);
+  const { handlers } = fixture;
+  const azure = 'Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.';
+  await handlers['local:start-session']({ sessionId: 'azure', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'azure', turnId: 'turn-azure', message: 'simulate provider error', modelId, thinkingLevel: 'low' });
+  const settled = await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-azure');
+  assert.equal(settled.errorMessage, azure);
+  assert.equal(fixture.store.get('azure').state, 'failed');
+  await fixture.server.close();
+  // A relaunch reads the cache from disk.
+  const reopened = new SessionStore({ dir: fixture.dir });
+  reopened.load();
+  const { turns } = await createLocalHandlers({ server: fixture.server, store: reopened, chooseFolder: async () => null })['local:load-session']('azure');
+  assert.equal(turns[0].status, 'error');
+  assert.equal(turns[0].errorMessage, azure);
+});
+
 test('closing the server mid-turn leaves the session interrupted', async (t) => {
   const fixture = await recorded(t, { RAILYARD_FAKE_DELAY_MS: '5000' });
   const { handlers } = fixture;

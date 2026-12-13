@@ -6,7 +6,7 @@ const { validateHostId } = require('./hosts.cjs');
 const { TERMINAL_ID_PATTERN } = require('../relay/protocol.cjs');
 
 const ENTRY_FIELDS = ['id', 'title', 'cwd', 'modelId', 'effort', 'createdAt', 'updatedAt', 'state'];
-const TURN_FIELDS = ['id', 'prompt', 'modelId', 'modelName', 'effort', 'delivery', 'text', 'activity', 'status', 'startedAt', 'settledAt'];
+const TURN_FIELDS = ['id', 'prompt', 'modelId', 'modelName', 'effort', 'delivery', 'text', 'activity', 'status', 'startedAt', 'settledAt', 'errorMessage'];
 const pick = (record, fields) => Object.fromEntries(fields.filter((field) => record[field] !== undefined).map((field) => [field, record[field]]));
 
 const optionalHostId = (hostId) => {

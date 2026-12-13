@@ -25,6 +25,8 @@ const DIFF_VIEWS = new Set(['uncommitted', 'unpushed', 'branch']);
 // even fully escaped it stays well under the line limit.
 const MAX_TERMINAL_INPUT = 64 * 1024;
 const MAX_COMMIT_MESSAGE = 100_000;
+// Pi's own error for a failed turn (its assistant message's errorMessage), as shown to the user.
+const MAX_ERROR_MESSAGE = 500;
 
 /** True when cutting `text` at `index` would split a surrogate pair (one emoji) in two. */
 function splitsPair(text, index) {
@@ -32,6 +34,24 @@ function splitsPair(text, index) {
   const before = text.charCodeAt(index - 1);
   const after = text.charCodeAt(index);
   return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
+// Pi's error text made safe to store and show: terminal colour codes are removed, control and bidirectional-formatting characters
+// become spaces, runs of spaces collapse, and the result is cut to MAX_ERROR_MESSAGE characters
+// (never inside an emoji). Returns undefined when nothing is left. Applied by the runner and
+// again by Railyard to anything a host sends, since the host is not trusted.
+function cleanErrorMessage(value) {
+  if (typeof value !== 'string') return undefined;
+  const limit = splitsPair(value, MAX_ERROR_MESSAGE * 8) ? MAX_ERROR_MESSAGE * 8 - 1 : MAX_ERROR_MESSAGE * 8;
+  let text = value.slice(0, limit).replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, '').replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]+/gu, ' ')
+    .replace(/ {2,}/gu, ' ').trim();
+  if (!text) return undefined;
+  if (text.length > MAX_ERROR_MESSAGE) {
+    let end = MAX_ERROR_MESSAGE - 1;
+    if (splitsPair(text, end)) end--;
+    text = `${text.slice(0, end).trimEnd()}…`;
+  }
+  return text;
 }
 
 class RequestError extends Error {
@@ -183,6 +203,8 @@ function applyEvent(turns, event) {
   } else if (event.type === 'settled' && turn) {
     turn.status = settledStatus(event);
     turn.settledAt = event.at;
+    const errorMessage = turn.status === 'error' ? cleanErrorMessage(event.errorMessage) : undefined;
+    if (errorMessage) turn.errorMessage = errorMessage;
   }
   return turns;
 }
@@ -194,6 +216,6 @@ function turnsFromEvents(events) {
 }
 
 module.exports = {
-  PROTOCOL_VERSION, MAX_LINE_BYTES, ID_PATTERN, VERSION_PATTERN, FEATURES, TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, MAX_COMMIT_MESSAGE, RequestError, LineReader, splitsPair,
+  PROTOCOL_VERSION, MAX_LINE_BYTES, MAX_ERROR_MESSAGE, cleanErrorMessage, ID_PATTERN, VERSION_PATTERN, FEATURES, TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, MAX_COMMIT_MESSAGE, RequestError, LineReader, splitsPair,
   parseRequest, turnFromStarted, settledStatus, settledState, applyEvent, turnsFromEvents,
 };

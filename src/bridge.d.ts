@@ -118,12 +118,14 @@ declare global {
     status: 'active' | 'done' | 'error' | 'stopped';
     startedAt?: string;
     settledAt?: string;
+    /** Pi's own error for a failed turn, at most 500 characters. */
+    errorMessage?: string;
   }
 
   type PiEvent =
     | { type: 'text'; sessionId: string; turnId: string; text: string }
     | { type: 'activity'; sessionId: string; turnId: string; label: string }
-    | { type: 'settled'; sessionId: string; turnId: string; aborted: boolean; failed: boolean }
+    | { type: 'settled'; sessionId: string; turnId: string; aborted: boolean; failed: boolean; errorMessage?: string }
     | { type: 'exit'; sessionId: string }
     | { type: 'host'; host: RailyardHost }
     | { type: 'synced'; sessionId: string; hostId: string; state: SavedSessionState; activeTurnId: string | null; replayed: number };

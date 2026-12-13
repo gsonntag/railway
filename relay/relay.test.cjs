@@ -64,6 +64,40 @@ test('R2.1: a client starts a session and receives text, activity and settled ev
   assert.doesNotMatch(relayLog, /Hello relay|Fake Pi completed/u);
 });
 
+test('H0: a failed turn\'s settled event carries Pi\'s error into the session log, never into relay.log or the console', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const secret = 'Azure OpenAI base URL is required (marker-h0-relay)';
+  const { client, child, events, close } = await connectLocal(fixture, { env: { RAILYARD_FAKE_ERROR_MESSAGE: `${secret}\n\u001b[1m${'z'.repeat(600)}` } });
+  t.after(close);
+  let consoleText = '';
+  child.stderr.on('data', (chunk) => { consoleText += chunk; });
+  child.stdout.on('data', (chunk) => { consoleText += chunk; });
+  await startSession(client, fixture, 'session-error');
+  await client.request('subscribe', { sessionId: 'session-error', afterSeq: 0 });
+  await client.request('prompt', { sessionId: 'session-error', turnId: 'turn-1', message: 'simulate provider error', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => events.at(-1)?.event.type === 'state' && settledCount(events, 'session-error') === 1);
+  const settled = events.find((event) => event.event.type === 'settled').event;
+  assert.equal(settled.failed, true);
+  assert.equal(settled.errorMessage.length, 500);
+  assert.ok(settled.errorMessage.startsWith(`${secret} zzz`));
+  assert.deepEqual(events.at(-1).event, { type: 'state', state: 'failed' });
+  assert.deepEqual(readLog(fixture.home, 'session-error'), events.map(({ seq, event }) => ({ seq, event })));
+  const [turn] = turnsFromEvents(events.map(({ event }) => event));
+  assert.equal(turn.status, 'error');
+  assert.equal(turn.errorMessage, settled.errorMessage);
+  // relay.log says the turn failed, and nothing of Pi's error. The connection's own output
+  // (the protocol on stdout aside) carries none of it either.
+  const relayLog = fs.readFileSync(join(fixture.home, '.railyard', 'relay', 'relay.log'), 'utf8');
+  assert.match(relayLog, /turn settled \(failed\)/u);
+  assert.doesNotMatch(relayLog, /marker-h0-relay|Azure|zzzz/u);
+  assert.doesNotMatch(consoleText.split('\n').filter((line) => !line.startsWith('{')).join('\n'), /marker-h0-relay/u);
+  // A failure without a message from Pi logs no errorMessage field.
+  await client.request('prompt', { sessionId: 'session-error', turnId: 'turn-2', message: 'simulate failure', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => settledCount(events, 'session-error') === 2);
+  assert.equal('errorMessage' in events.filter((event) => event.event.type === 'settled')[1].event, false);
+});
+
 test('R2.2: a client that disconnects mid-turn catches up exactly from afterSeq, then receives live events', async (t) => {
   const fixture = await makeHome();
   t.after(() => fixture.cleanup());

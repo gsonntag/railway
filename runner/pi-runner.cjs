@@ -9,6 +9,7 @@ const { constants } = require('node:fs');
 const { delimiter, join } = require('node:path');
 const { homedir } = require('node:os');
 const { randomUUID } = require('node:crypto');
+const { cleanErrorMessage } = require('../relay/protocol.cjs');
 
 const execFileAsync = promisify(execFile);
 const MIN_PI_VERSION = [1, 9, 1];
@@ -392,7 +393,7 @@ class PiRunner {
       const state = await worker.request('get_state').catch(() => null);
       const named = Boolean(saved) || (typeof state?.sessionName === 'string' && state.sessionName.length > 0);
       if (this.cancelledStarts.delete(sessionId)) throw new Error('Pi session startup was stopped.');
-      this.sessions.set(sessionId, { worker, cwd: directory, named, activeTurn: null, hasPrompt: false, configuring: false, stopRequested: false, stopping: false, turnFailed: false, authenticatedModels: new Set([modelId]) });
+      this.sessions.set(sessionId, { worker, cwd: directory, named, activeTurn: null, hasPrompt: false, configuring: false, stopRequested: false, stopping: false, turnFailed: false, turnError: undefined, authenticatedModels: new Set([modelId]) });
       return { sessionId };
     } catch (error) {
       await worker.close();
@@ -422,6 +423,7 @@ class PiRunner {
     session.configuring = true;
     session.stopRequested = false;
     session.turnFailed = false;
+    session.turnError = undefined;
     try {
       if (!session.authenticatedModels.has(modelId)) {
         const auth = await this.checkAuth(modelId);
@@ -500,6 +502,7 @@ class PiRunner {
         id: turnId, prompt: message, modelId, modelName: this.models.find(({ id }) => id === modelId)?.name ?? modelId,
         effort: thinkingLevel, ...(delivery ? { delivery } : {}), text: record.text, activity: record.activity,
         status: record.final?.status ?? 'active', startedAt, ...(record.final ? { settledAt: record.final.settledAt } : {}),
+        ...(record.final?.errorMessage ? { errorMessage: record.final.errorMessage } : {}),
       });
       record.recorded = true;
       // Railyard closed this session while Pi was accepting the prompt.
@@ -508,16 +511,18 @@ class PiRunner {
   }
 
   // Records a turn's final status and the session's last known state.
-  recordSettled(sessionId, session, turnId, status, state) {
+  // errorMessage is Pi's own error for a failed turn, already cleaned.
+  recordSettled(sessionId, session, turnId, status, state, errorMessage) {
     const record = session.record;
     if (!this.store || record?.turnId !== turnId) return;
     const settledAt = new Date().toISOString();
+    const error = errorMessage ? { errorMessage } : {};
     if (!record.recorded) {
-      record.final = { status, state, settledAt };
+      record.final = { status, state, settledAt, ...error };
       return;
     }
     try {
-      this.store.updateTurn(sessionId, turnId, { status, activity: record.activity, settledAt });
+      this.store.updateTurn(sessionId, turnId, { status, activity: record.activity, settledAt, ...error });
       this.store.updateSession(sessionId, { state });
     } catch {}
   }
@@ -544,15 +549,21 @@ class PiRunner {
       }
       this.emit({ type: 'activity', sessionId, turnId, label });
     } else if (event.type === 'message_end' && event.message?.role === 'assistant' && turnId) {
-      if (event.message.stopReason === 'error') session.turnFailed = true;
+      if (event.message.stopReason === 'error') {
+        session.turnFailed = true;
+        // Pi's own reason, for example "Azure OpenAI base URL is required…". The last one wins.
+        session.turnError = cleanErrorMessage(event.message.errorMessage) ?? session.turnError;
+      }
     } else if (event.type === 'agent_settled' && turnId) {
       const aborted = event.aborted === true;
       const failed = session.turnFailed;
+      const errorMessage = !aborted && failed ? session.turnError : undefined;
       session.activeTurn = null;
       session.stopping = false;
       session.turnFailed = false;
-      this.recordSettled(sessionId, session, turnId, aborted ? 'stopped' : failed ? 'error' : 'done', aborted ? 'stopped' : failed ? 'failed' : 'idle');
-      this.emit({ type: 'settled', sessionId, turnId, aborted, failed });
+      session.turnError = undefined;
+      this.recordSettled(sessionId, session, turnId, aborted ? 'stopped' : failed ? 'error' : 'done', aborted ? 'stopped' : failed ? 'failed' : 'idle', errorMessage);
+      this.emit({ type: 'settled', sessionId, turnId, aborted, failed, ...(errorMessage ? { errorMessage } : {}) });
     } else if (event.type === 'exit') {
       // Forget the dead process: the next message starts Pi again and resumes the
       // saved Pi session by ID. An exit while idle loses nothing, so it is not a failure.

@@ -7,7 +7,7 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { SshHost, HostError, validateAlias, checkRuntime, checkAuthInfo, checkLevels, checkListing } = require('./ssh-host.cjs');
-const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState } = require('../relay/protocol.cjs');
+const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState, cleanErrorMessage } = require('../relay/protocol.cjs');
 const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-runner.cjs');
 const { agentDir, piModelsCheck } = require('../runner/pi-setup.cjs');
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
@@ -632,7 +632,10 @@ class HostRegistry {
     if (!this.live.has(sessionId)) return;
     if (event.type === 'text') this.emit({ type: 'text', sessionId, turnId: event.turnId, text: event.text });
     else if (event.type === 'activity') this.emit({ type: 'activity', sessionId, turnId: event.turnId, label: event.label });
-    else if (event.type === 'settled') this.emit({ type: 'settled', sessionId, turnId: event.turnId, aborted: event.aborted === true, failed: event.failed === true });
+    else if (event.type === 'settled') {
+      const errorMessage = settledError(event);
+      this.emit({ type: 'settled', sessionId, turnId: event.turnId, aborted: event.aborted === true, failed: event.failed === true, ...(errorMessage ? { errorMessage } : {}) });
+    }
   }
 
   // Applies one relay event to the cache with the same rules as turnsFromEvents.
@@ -660,7 +663,8 @@ class HostRegistry {
         store.updateTurn(sessionId, event.turnId, { activity: event.label }, { flush: false });
       } else if (event.type === 'settled') {
         store.setCursor(sessionId, seq);
-        store.updateTurn(sessionId, event.turnId, { status: settledStatus(event), settledAt: event.at });
+        const errorMessage = settledError(event);
+        store.updateTurn(sessionId, event.turnId, { status: settledStatus(event), settledAt: event.at, ...(errorMessage ? { errorMessage } : {}) });
         store.updateSession(sessionId, { state: settledState(event) });
       } else if (event.type === 'state') {
         store.setCursor(sessionId, seq, { flush: true });
@@ -739,6 +743,8 @@ const isBoolean = (value) => typeof value === 'boolean';
 const optional = (value, check) => value === undefined || check(value);
 const SESSION_STATES = new Set(['idle', 'working', 'stopped', 'failed', 'interrupted']);
 const isRemoteDirectory = (value) => typeof value === 'string' && value.startsWith('/') && value.length <= 4096 && !value.includes('\0');
+// Pi's error for a failed turn, cleaned again here because the host is not trusted.
+const settledError = (event) => settledStatus(event) === 'error' ? cleanErrorMessage(event.errorMessage) : undefined;
 function validEvent(event) {
   switch (event.type) {
     case 'turn_started': return isTurnId(event.turnId) && isString(event.prompt) && isString(event.modelId) && isString(event.effort)
@@ -746,7 +752,8 @@ function validEvent(event) {
     case 'text': return isTurnId(event.turnId) && isString(event.text);
     case 'activity': return isTurnId(event.turnId) && isString(event.label);
     case 'settled': return isTurnId(event.turnId) && optional(event.at, isString)
-      && optional(event.aborted, isBoolean) && optional(event.failed, isBoolean) && optional(event.interrupted, isBoolean);
+      && optional(event.aborted, isBoolean) && optional(event.failed, isBoolean) && optional(event.interrupted, isBoolean)
+      && optional(event.errorMessage, isString);
     case 'state': return SESSION_STATES.has(event.state);
     default: return isString(event.type);
   }

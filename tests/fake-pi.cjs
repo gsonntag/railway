@@ -78,6 +78,8 @@ if (args[0] === 'auth' && args[1] === 'check') {
   process.exit(status === 'ready' ? 0 : 1);
 }
 
+// Pi 1.9.1's message for an Azure model without a base URL (pi-ai's azure-openai-config.js).
+const AZURE_ERROR = 'Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.';
 let messages = 0;
 let active = false;
 let aborting = false;
@@ -198,6 +200,16 @@ async function handle(request) {
         if (request.message === 'simulate crash') {
           send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Partial' } });
           setTimeout(() => process.exit(1), 50);
+          return;
+        }
+        // A provider error with Pi's own reason, like Azure's on `dev` when its settings were only in
+        // .bashrc. RAILYARD_FAKE_ERROR_MESSAGE replaces the reason.
+        if (request.message === 'simulate provider error') {
+          await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_DELAY_MS || 100)));
+          const errorMessage = process.env.RAILYARD_FAKE_ERROR_MESSAGE ?? AZURE_ERROR;
+          send({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage } });
+          send({ type: 'agent_settled', aborted: false });
+          active = false;
           return;
         }
         if (request.message === 'simulate failure') {

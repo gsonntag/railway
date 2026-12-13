@@ -48,3 +48,50 @@ test('runner/ loads in plain Node without Electron and drives a fake Pi session 
   assert.deepEqual(output.events[2], { type: 'settled', sessionId: 'plain-node-session', turnId: 'turn-1', aborted: false, failed: false });
   assert.equal(await readFile(join(project, 'fake-pi.txt'), 'utf8'), 'Hello from plain Node\n');
 });
+
+test('H0: a turn Pi fails carries Pi\'s own error, cleaned and cut to 500 characters', async (t) => {
+  const { cleanErrorMessage, MAX_ERROR_MESSAGE } = require('../relay/protocol.cjs');
+  const { PiRunner } = require('./pi-runner.cjs');
+  const root = await mkdtemp(join(tmpdir(), 'railyard-runner-error-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pi = join(root, 'pi');
+  const project = join(root, 'project');
+  await mkdir(project);
+  await writeFile(pi, await readFile(join(__dirname, '..', 'tests', 'fake-pi.cjs')));
+  await chmod(pi, 0o755);
+  const run = async (message, env = {}) => {
+    const events = [];
+    const runner = new PiRunner({ executablePath: pi, env: { ...process.env, RAILYARD_FAKE_DELAY_MS: '20', ...env }, emit: (event) => events.push(event) });
+    t.after(() => runner.close());
+    await runner.inspect();
+    await runner.startSession({ sessionId: 'error-session', cwd: project, modelId: 'test/test-model', thinkingLevel: 'low' });
+    await runner.prompt({ sessionId: 'error-session', turnId: 'turn-1', message, modelId: 'test/test-model', thinkingLevel: 'low' });
+    const started = Date.now();
+    while (!events.some((event) => event.type === 'settled') && Date.now() - started < 5000) await new Promise((r) => setTimeout(r, 10));
+    await runner.close();
+    return events.find((event) => event.type === 'settled');
+  };
+
+  // Pi 1.9.1's message_end for a provider error: { role: 'assistant', stopReason: 'error', errorMessage }.
+  assert.deepEqual(await run('simulate provider error'), {
+    type: 'settled', sessionId: 'error-session', turnId: 'turn-1', aborted: false, failed: true,
+    errorMessage: 'Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.',
+  });
+  // Control characters, colour codes and bidirectional overrides go; long text is cut.
+  const hostile = `\u001b[31mBad\u001b[0m\nrequest:\t‮evil\u0007 ${'x'.repeat(1000)}`;
+  const settled = await run('simulate provider error', { RAILYARD_FAKE_ERROR_MESSAGE: hostile });
+  assert.equal(settled.failed, true);
+  assert.equal(settled.errorMessage.length, MAX_ERROR_MESSAGE);
+  assert.ok(settled.errorMessage.startsWith('Bad request: evil xxx'));
+  assert.ok(settled.errorMessage.endsWith('…'));
+  assert.doesNotMatch(settled.errorMessage, /[\u0000-\u001f\u007f-\u009f‮]/u);
+  // A failure without a message, or one that cleans to nothing, has no errorMessage field.
+  assert.deepEqual(await run('simulate failure'), { type: 'settled', sessionId: 'error-session', turnId: 'turn-1', aborted: false, failed: true });
+  assert.equal('errorMessage' in await run('simulate provider error', { RAILYARD_FAKE_ERROR_MESSAGE: ' \n\t ' }), false);
+
+  assert.equal(cleanErrorMessage(42), undefined);
+  assert.equal(cleanErrorMessage('  fine  '), 'fine');
+  // Never cut inside an emoji.
+  const emoji = cleanErrorMessage(`${'a'.repeat(498)}😀${'b'.repeat(10)}`);
+  assert.ok(emoji.length <= MAX_ERROR_MESSAGE && !/[\ud800-\udbff]…$/u.test(emoji));
+});

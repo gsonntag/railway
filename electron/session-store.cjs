@@ -28,7 +28,8 @@ function validEntry(entry) {
     && STATES.has(entry.state);
 }
 
-const OPTIONAL_TEXT_FIELDS = ['modelId', 'modelName', 'effort', 'delivery', 'activity', 'startedAt', 'settledAt'];
+// errorMessage: Pi's own error for a failed turn (at most 500 characters, see relay/protocol.cjs).
+const OPTIONAL_TEXT_FIELDS = ['modelId', 'modelName', 'effort', 'delivery', 'activity', 'startedAt', 'settledAt', 'errorMessage'];
 function validTurn(turn) {
   return isObject(turn) && typeof turn.id === 'string' && typeof turn.prompt === 'string'
     && typeof turn.text === 'string' && TURN_STATUSES.has(turn.status)

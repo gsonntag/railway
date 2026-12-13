@@ -328,6 +328,51 @@ test('a malformed event for a known session is skipped and the cursor keeps movi
   assert.equal(subscribes(), syncedBefore, 'no resubscribe was needed');
 });
 
+test('H0: a remote failed turn shows Pi\'s error live and from the cache after a relaunch, and a host\'s error text is checked', async (t) => {
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '50' } });
+  const added = await ctx.registry.add('dev@mike', 'Mike');
+  const sessionId = 'remote-error';
+  const azure = 'Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.';
+  fs.mkdirSync(join(ctx.fixture.home('mike'), 'work'));
+  ctx.registry.openSession(sessionId, added.id);
+  await ctx.registry.startSession({ sessionId, hostId: added.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  await ctx.registry.prompt({ sessionId, turnId: 'turn-1', message: 'simulate provider error', modelId: MODEL, thinkingLevel: 'low' });
+  const settled = await waitFor(() => ctx.events.find((event) => event.type === 'settled' && event.turnId === 'turn-1'));
+  assert.deepEqual(settled, { type: 'settled', sessionId, turnId: 'turn-1', aborted: false, failed: true, errorMessage: azure });
+  await waitFor(() => ctx.store.get(sessionId)?.state === 'failed');
+  ctx.store.flush(sessionId);
+  const logFile = join(ctx.fixture.relayDir('mike'), 'sessions', sessionId, 'events.jsonl');
+  const relayEvents = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line).event);
+  assert.equal(hash(ctx.store.readTranscript(sessionId).turns), hash(turnsFromEvents(relayEvents)), 'the cache matches the relay log, error included');
+  assert.doesNotMatch(fs.readFileSync(join(ctx.fixture.relayDir('mike'), 'relay.log'), 'utf8'), /Azure/u);
+
+  // A relaunch shows the error from the cache, before any connection.
+  await ctx.registry.close();
+  ctx.reopen();
+  const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
+  const { turns } = await handlers['local:load-session'](sessionId);
+  assert.equal(turns[0].status, 'error');
+  assert.equal(turns[0].errorMessage, azure);
+
+  // A host is not trusted: its error text is cleaned again, and a non-text one is skipped.
+  const hostile = ctx.registry.hosts.get(added.id);
+  let seq = ctx.store.remoteCursor(sessionId);
+  ctx.registry.openSession(sessionId, added.id);
+  const turnStarted = { type: 'turn_started', turnId: 'turn-2', prompt: 'Again', modelId: MODEL, modelName: 'Test', effort: 'low', at: '2026-01-01T00:00:00.000Z' };
+  hostile.emit('relay-event', { sessionId, seq: ++seq, event: turnStarted });
+  hostile.emit('relay-event', { sessionId, seq: ++seq, event: { type: 'settled', turnId: 'turn-2', aborted: false, failed: true, errorMessage: { html: '<b>' } } });
+  assert.equal(ctx.store.readTranscript(sessionId).turns[1].status, 'active', 'a settled event with a non-text error is skipped');
+  hostile.emit('relay-event', { sessionId, seq: ++seq, event: { type: 'settled', turnId: 'turn-2', aborted: false, failed: true, errorMessage: `\u001b[2Jbad\r\nnews ${'y'.repeat(900)}` } });
+  const cached = ctx.store.readTranscript(sessionId).turns[1];
+  assert.equal(cached.status, 'error');
+  assert.equal(cached.errorMessage.length, 500);
+  assert.ok(cached.errorMessage.startsWith('bad news yyy'));
+  // An error on a turn that did not fail is ignored.
+  hostile.emit('relay-event', { sessionId, seq: ++seq, event: { ...turnStarted, turnId: 'turn-3' } });
+  hostile.emit('relay-event', { sessionId, seq: ++seq, event: { type: 'settled', turnId: 'turn-3', aborted: false, failed: false, errorMessage: 'not an error' } });
+  assert.equal('errorMessage' in ctx.store.readTranscript(sessionId).turns[2], false);
+});
+
 test('turn fields from a host must be plain values before they reach the cache or the renderer', async (t) => {
   const ctx = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '50' } });
   const added = await ctx.registry.add('dev@lima', 'Lima');

@@ -183,3 +183,24 @@ test('an index written by a newer Railyard is left untouched and nothing is save
   assert.deepEqual(touched, []);
   assert.match(errors[0], /version 2/u);
 });
+
+test('H0: a failed turn keeps Pi\'s error across a new store instance; a non-text error makes the transcript unreadable', async (t) => {
+  const dir = await folder(t);
+  const first = new SessionStore({ dir });
+  first.load();
+  first.createSession(entry('failed-1'));
+  first.addTurn('failed-1', turn('turn-1'));
+  first.updateTurn('failed-1', 'turn-1', { status: 'error', settledAt: '2026-12-13T08:01:30.000Z', errorMessage: 'Azure OpenAI base URL is required.' });
+  first.updateSession('failed-1', { state: 'failed' });
+  first.close();
+  const second = new SessionStore({ dir });
+  second.load();
+  assert.equal(second.get('failed-1').state, 'failed');
+  assert.equal(second.readTranscript('failed-1').turns[0].errorMessage, 'Azure OpenAI base URL is required.');
+
+  assert.throws(() => second.addTurn('failed-1', turn('turn-2', { errorMessage: { html: '<b>' } })), /Invalid turn/u);
+  fs.writeFileSync(join(dir, 'failed-1.json'), JSON.stringify({ version: 1, turns: [turn('turn-1', { status: 'error', errorMessage: ['x'] })] }));
+  const third = new SessionStore({ dir });
+  third.load();
+  assert.throws(() => third.readTranscript('failed-1'), /could not be read/u);
+});

@@ -16,6 +16,8 @@ type LocalTurn = {
   activity: string;
   status: TurnStatus;
   delivery?: 'next' | 'queued';
+  /** Pi's own error for a failed turn. */
+  errorMessage?: string;
 };
 type LocalSession = {
   id: string;
@@ -64,7 +66,16 @@ const restoredTurn = (turn: SavedTurn, remote = false): LocalTurn => ({
   id: turn.id, prompt: turn.prompt, modelId: turn.modelId, modelName: turn.modelName, effort: turn.effort,
   text: turn.text, activity: turn.activity, status: turn.status === 'active' && !remote ? 'stopped' : turn.status,
   ...(turn.delivery ? { delivery: turn.delivery } : {}),
+  ...(turn.status === 'error' && turn.errorMessage ? { errorMessage: turn.errorMessage } : {}),
 });
+const failedNotice = (errorMessage?: string) => errorMessage
+  ? `Pi could not finish this response: ${errorMessage}`
+  : 'Pi could not finish this response. Queued messages are paused.';
+// A session restored or caught up in the failed state shows its last turn's error from Pi.
+const restoredNotice = (notice: string, state: SavedSessionState | null, turns: LocalTurn[]) => {
+  const last = turns.at(-1);
+  return !notice && state === 'failed' && last?.status === 'error' && last.errorMessage ? failedNotice(last.errorMessage) : notice;
+};
 const stateMarks: Partial<Record<SavedSessionState, string>> = { interrupted: 'Interrupted', failed: 'Failed', working: 'Last seen working' };
 const displayPath = (path: string) => path.replace(/\/$/u, '').split('/').at(-1) || path;
 const hostMarks: Record<HostStatus, string> = { connected: 'Connected', connecting: 'Connecting', disconnected: 'Disconnected', attention: 'Needs attention' };
@@ -177,7 +188,7 @@ export function LocalApp() {
           activeTurnId: working ? event.activeTurnId : null,
           phase: busyPhases.has(current.phase) && current.phase !== 'running' && !wasRunning ? current.phase : nextTurn ? 'starting' : phase,
           lastState: event.state,
-          notice: current.notice.startsWith('Pi was working on this when you left') || (current.notice === remoteInterruptedNotice && event.state !== 'interrupted') ? '' : current.notice,
+          notice: restoredNotice(current.notice.startsWith('Pi was working on this when you left') || (current.notice === remoteInterruptedNotice && event.state !== 'interrupted') ? '' : current.notice, event.state, shownTurns),
         };
       });
       if (nextTurn) void runTurn(event.sessionId, nextTurn, true);
@@ -217,13 +228,14 @@ export function LocalApp() {
       if (phase === 'idle' && !queuePaused && queue.length) nextTurn = queue.shift();
       return {
         ...session,
-        turns: session.turns.map((turn) => turn.id === event.turnId ? { ...turn, status } : turn),
+        turns: session.turns.map((turn) => turn.id !== event.turnId ? turn
+          : { ...turn, status, ...(status === 'error' && event.errorMessage ? { errorMessage: event.errorMessage } : {}) }),
         queue,
         queuePaused,
         activeTurnId: null,
         lastState: event.aborted ? 'stopped' : event.failed ? 'failed' : 'idle',
         phase: nextTurn ? 'starting' : phase,
-        notice: event.aborted ? 'Pi stopped. Queued messages are paused.' : event.failed ? 'Pi could not finish this response. Queued messages are paused.' : '',
+        notice: event.aborted ? 'Pi stopped. Queued messages are paused.' : event.failed ? failedNotice(event.errorMessage) : '',
       };
     });
     if (nextTurn) void runTurn(event.sessionId, nextTurn, true);
@@ -326,7 +338,8 @@ export function LocalApp() {
       updateSession(sessionId, (session) => {
         // A message sent while the transcript was loading is already in both lists.
         const shown = new Set(session.turns.map(({ id }) => id));
-        return { ...session, transcript: 'loaded', turns: [...turns.filter(({ id }) => !shown.has(id)).map((turn) => restoredTurn(turn, remote)), ...session.turns] };
+        const loaded = [...turns.filter(({ id }) => !shown.has(id)).map((turn) => restoredTurn(turn, remote)), ...session.turns];
+        return { ...session, transcript: 'loaded', turns: loaded, notice: restoredNotice(session.notice, session.lastState, loaded) };
       });
     }).catch(() => {
       updateSession(sessionId, (session) => ({ ...session, transcript: 'unreadable', notice: session.notice || unreadableNotice }));
@@ -772,6 +785,7 @@ export function LocalApp() {
                 {turn.status === 'active' ? turn.activity : turn.status === 'error' ? 'This response did not finish.' : turn.status === 'stopped' ? 'Stopped' : 'Completed'}
               </div>
               {turn.text && <p>{turn.text}</p>}
+              {turn.status === 'error' && turn.errorMessage && <p className="turn-error"><span>Pi reported:</span> {turn.errorMessage}</p>}
             </div></div>
           </article>)}
         </div>}

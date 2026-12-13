@@ -31,6 +31,9 @@ const sshLog = join(root, 'ssh-args.log');
 // This computer's Pi agent folder for every launch, so the real ~/.pi is never read.
 const localAgent = join(root, 'local-agent');
 let app;
+// H0: fake Pi's provider error for 'simulate provider error', which must never reach the console.
+const azureError = 'Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.';
+let consoleOutput = '';
 
 const baseEnv = {
   ...process.env,
@@ -49,7 +52,10 @@ const baseEnv = {
 
 async function launch(extraEnv = {}) {
   app = await electron.launch({ executablePath, args: [`--user-data-dir=${profile}`], env: { ...baseEnv, ...extraEnv } });
+  app.process().stdout?.on('data', (chunk) => { consoleOutput += chunk; });
+  app.process().stderr?.on('data', (chunk) => { consoleOutput += chunk; });
   const page = await app.firstWindow();
+  page.on('console', (entry) => { consoleOutput += `${entry.text()}\n`; });
   page.on('pageerror', (error) => console.error(error));
   await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
   return page;
@@ -384,6 +390,34 @@ try {
   await hostRow(page).click();
   await quit();
 
+  // H0: a remote turn Pi fails shows Pi's own error under the turn and in the banner, and again
+  // from the cache after a relaunch. relay.log and the console never get it.
+  page = await launch();
+  await page.getByLabel('Host', { exact: true }).selectOption({ label: 'Remote one' });
+  await page.getByRole('button', { name: 'Choose remote folder' }).click();
+  const errorChooser = page.getByRole('dialog', { name: 'Choose a folder on Remote one' });
+  await errorChooser.getByRole('button', { name: 'work' }).click();
+  await errorChooser.getByRole('button', { name: 'Use this folder' }).click();
+  await expect(page.getByText('test · API key')).toBeVisible({ timeout: 20_000 });
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('simulate provider error');
+  await page.keyboard.press('Enter');
+  const failedTurn = page.locator('.turn', { hasText: 'simulate provider error' });
+  await expect(failedTurn.locator('.turn-error')).toHaveText(`Pi reported: ${azureError}`, { timeout: 20_000 });
+  await expect(failedTurn.locator('.activity')).toContainText('This response did not finish.');
+  await expect(page.locator('.local-banner')).toHaveText(`Pi could not finish this response: ${azureError}`);
+  const failedId = JSON.parse(await readFile(join(profile, 'sessions', 'index.json'), 'utf8')).sessions.find((entry) => entry.title === 'simulate provider error').id;
+  assert.equal((await relayEvents(failedId)).find((record) => record.event.type === 'settled').event.errorMessage, azureError);
+  await quit();
+  page = await launch();
+  await rows(page).filter({ hasText: 'simulate provider error' }).click();
+  await expect(page.locator('.turn', { hasText: 'simulate provider error' }).locator('.turn-error')).toHaveText(`Pi reported: ${azureError}`);
+  await expect(page.locator('.local-banner')).toHaveText(`Pi could not finish this response: ${azureError}`);
+  await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator('.local-banner')).toHaveText(`Pi could not finish this response: ${azureError}`);
+  await quit();
+  assert.ok(!(await readFile(join(relayDir, 'relay.log'), 'utf8')).includes('Azure OpenAI base URL'), 'Pi\'s error is not in relay.log');
+  assert.ok(!consoleOutput.includes('Azure OpenAI base URL'), 'Pi\'s error is not in the console output');
+
   // S4: copy a Pi setup. Both agent folders are temporary: PI_CODING_AGENT_DIR here, the fake
   // host's home there. A marker is in every secret field on both sides.
   const MARKER = `sk-RAILYARD-MARKER-${randomBytes(8).toString('hex')}`;
@@ -539,7 +573,7 @@ try {
   assert.ok(!(await readFile(join(freshHome, '.railyard', 'relay', 'relay.log'), 'utf8')).includes('RAILYARD-MARKER'), 'no secret in relay.log');
   await quit();
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache).`);
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console).`);
 } finally {
   const child = app?.process();
   try {
