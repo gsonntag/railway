@@ -13,6 +13,38 @@ if (args[0] === '--version') {
   process.stdout.write(`${process.env.RAILYARD_FAKE_VERSION || '1.9.1'}\n`);
   process.exit(0);
 }
+// With RAILYARD_FAKE_AUTH_FROM_FILES=1, `auth check --provider <p>` reads Pi's agent folder
+// ($PI_CODING_AGENT_DIR, else $HOME/.pi/agent) the way Pi does: an auth.json entry first,
+// then a literal models.json apiKey. Otherwise the check reports RAILYARD_FAKE_AUTH as before.
+const providerIndex = args.indexOf('--provider');
+if (args[0] === 'auth' && args[1] === 'check' && process.env.RAILYARD_FAKE_AUTH_FROM_FILES === '1' && providerIndex >= 0) {
+  const { readFileSync } = require('node:fs');
+  const provider = args[providerIndex + 1];
+  const configured = process.env.PI_CODING_AGENT_DIR;
+  const home = process.env.HOME || '';
+  const dir = !configured ? join(home, '.pi', 'agent')
+    : configured === '~' ? home : configured.startsWith('~/') ? join(home, configured.slice(2)) : configured;
+  const read = (name) => {
+    try { return JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch (error) { return error.code === 'ENOENT' ? {} : null; }
+  };
+  // A usable key: not a !command, and every $NAME it reads is supplied by the credential's own `env`.
+  const literal = (value, env = {}) => typeof value === 'string' && value !== '' && !value.startsWith('!')
+    && [...value.replace(/\$[$!]/gu, '').matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)/gu)].every(([, name]) => typeof env[name] === 'string' && env[name]);
+  const auth = read('auth.json');
+  const models = read('models.json');
+  let result;
+  if (!auth || !models) result = { status: 'invalid', provider, reason: 'invalid_state' };
+  else {
+    const entry = Object.prototype.hasOwnProperty.call(auth, provider) ? auth[provider] : undefined;
+    const custom = models.providers && Object.prototype.hasOwnProperty.call(models.providers, provider) ? models.providers[provider] : undefined;
+    if (entry && entry.type === 'oauth') result = { status: 'ready', provider, authType: 'oauth' };
+    else if (entry && entry.type === 'api_key' && literal(entry.key, entry.env || {})) result = { status: 'ready', provider, authType: 'api_key' };
+    else if (!entry && custom && literal(custom.apiKey)) result = { status: 'ready', provider, authType: 'api_key' };
+    else result = { status: 'not_ready', provider, reason: 'credentials_not_configured' };
+  }
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  process.exit(result.status === 'ready' ? 0 : 1);
+}
 if (args[0] === 'auth' && args[1] === 'check') {
   const status = process.env.RAILYARD_FAKE_AUTH || 'ready';
   const authType = process.env.RAILYARD_FAKE_AUTH_TYPE || 'api_key';

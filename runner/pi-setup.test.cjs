@@ -1,12 +1,12 @@
 const assert = require('node:assert/strict');
 const { execFile } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
-const { mkdir, mkdtemp, rm, writeFile } = require('node:fs/promises');
+const { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile, symlink, lstat } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const { promisify } = require('node:util');
-const { summary, agentDir, envNames } = require('./pi-setup.cjs');
+const { summary, agentDir, envNames, exportItems, validateItems, checkImport, apply } = require('./pi-setup.cjs');
 
 const execFileAsync = promisify(execFile);
 // Every secret field in the fixtures holds this marker. No summary may contain it.
@@ -268,4 +268,342 @@ summary(agentDir(), 'n'.repeat(32)).then((result) => process.stdout.write(JSON.s
   assert.equal(result.status, 'ok');
   assert.equal(byId(result).azure.kind, 'api_key');
   assert.ok(!stdout.includes(MARKER));
+});
+
+// ---- S2: export, import checks and apply -------------------------------------------------
+
+// An account sign-in's refresh token. It must never leave the source folder.
+const REFRESH = `${MARKER}-oauth-refresh`;
+const FAKE_PI = join(__dirname, '..', 'tests', 'fake-pi.cjs');
+
+// A source setup with one of every kind, every secret field holding the marker.
+const sourceFiles = () => {
+  const files = fullSetup();
+  files['auth.json']['openai-codex'].refresh = REFRESH;
+  files['auth.json'].anthropic = { type: 'api_key', key: `${MARKER}-anthropic` };
+  files['models.json'].providers.azure.headers = { 'x-team': `${MARKER}-header` };
+  files['models.json'].providers.sneaky = {
+    baseUrl: 'https://sneaky.example/v1', api: 'openai-completions', apiKey: `${MARKER}-sneaky`,
+    models: [{ id: 's', headers: { 'x-token': `!pass show sneaky ${MARKER}` } }],
+  };
+  files['settings.json'].enabledModels = ['azure/gpt-5.4', 'openai/gpt-5.4*', 'ollama/qwen', 'anthropic/claude-*', 'openai-codex/gpt-6', 'gpt-loose'];
+  return files;
+};
+const copyable = ['openai', 'anthropic', 'azure', 'ollama', 'escaped', 'cloudflare-workers-ai'];
+const allChecked = () => [...copyable, 'openai-codex', 'groq', 'vault', 'future', 'together', 'corp', 'sneaky'];
+
+const readJson = async (dir, name) => JSON.parse(await readFile(join(dir, name), 'utf8'));
+async function folderText(dir) {
+  let text = '';
+  for (const name of await readdir(dir)) {
+    const info = await stat(join(dir, name));
+    if (info.isFile()) text += await readFile(join(dir, name), 'utf8');
+  }
+  return text;
+}
+const mode = async (path) => (await stat(path)).mode & 0o777;
+const backupsOf = async (dir, name) => (await readdir(dir)).filter((file) => file.startsWith(`${name}.railyard-backup-`)).sort();
+let clock = Date.UTC(2026, 11, 13, 10, 0, 0);
+const tick = () => () => new Date(clock += 1000);
+
+test('export: only checked, copyable providers, and the selection limited to them', async () => {
+  const dir = await folder(sourceFiles());
+  const { items, leftOut } = await exportItems(dir, { providers: allChecked() });
+  assert.deepEqual(Object.keys(items.providers).sort(), [...copyable].sort());
+  const reasons = Object.fromEntries(leftOut.providers.map(({ provider, reason }) => [provider, reason]));
+  assert.deepEqual(reasons, {
+    'openai-codex': 'account', groq: 'env', vault: 'command', future: 'unknown', together: 'env', corp: 'command', sneaky: 'command',
+  });
+  assert.deepEqual(items.providers.openai, { auth: { type: 'api_key', key: MARKER } });
+  assert.equal(items.providers.azure.models.apiKey, MARKER);
+  assert.equal(items.providers['cloudflare-workers-ai'].auth.env.CF_KEY, MARKER);
+  assert.deepEqual(items.selection, {
+    enabledModels: ['azure/gpt-5.4', 'openai/gpt-5.4*', 'ollama/qwen', 'anthropic/claude-*'],
+    defaultProvider: 'azure', defaultModel: 'gpt-5.4', defaultThinkingLevel: 'high',
+  });
+  assert.equal(leftOut.selection, 2);
+  assert.ok(!JSON.stringify(leftOut).includes(MARKER));
+
+  // Unchecking Azure leaves out its key, its definition and its models in the selection.
+  const without = await exportItems(dir, { providers: copyable.filter((id) => id !== 'azure') });
+  assert.ok(!('azure' in without.items.providers));
+  assert.ok(!JSON.stringify(without.items).includes('azure'));
+  assert.deepEqual(without.items.selection.enabledModels, ['openai/gpt-5.4*', 'ollama/qwen', 'anthropic/claude-*']);
+  assert.equal(without.items.selection.defaultProvider, undefined);
+  // The selection can be left out entirely, and choices are required.
+  assert.equal((await exportItems(dir, { providers: ['openai'], selection: false })).items.selection, null);
+  await assert.rejects(exportItems(dir, {}), TypeError);
+  // Every export passes the import check.
+  assert.equal(validateItems(items).ok, true);
+});
+
+test('acceptance 1: missing providers are added, identical ones untouched, keep and replace both work', async () => {
+  const { items } = await exportItems(await folder(sourceFiles()), { providers: copyable });
+  const destAuth = {
+    openai: { type: 'api_key', key: MARKER }, // identical
+    anthropic: { type: 'api_key', key: 'dest-own-anthropic' }, // differs
+  };
+  const destModels = { providers: { azure: { ...models().providers.azure, headers: { 'x-team': `${MARKER}-header` }, apiKey: 'dest-own-azure' } } };
+  const dest = await folder({ 'auth.json': destAuth, 'models.json': destModels });
+
+  const kept = await apply(dest, items, {}, { now: tick() });
+  assert.deepEqual(kept.providers.added.sort(), ['cloudflare-workers-ai', 'escaped', 'ollama']);
+  assert.deepEqual(kept.providers.skipped, ['openai']);
+  assert.deepEqual(kept.providers.kept.sort(), ['anthropic', 'azure']);
+  assert.equal((await readJson(dest, 'auth.json')).anthropic.key, 'dest-own-anthropic');
+  assert.equal((await readJson(dest, 'models.json')).providers.azure.apiKey, 'dest-own-azure');
+  assert.equal((await readJson(dest, 'models.json')).providers.ollama.models.length, 3);
+  assert.deepEqual((await readJson(dest, 'auth.json'))['cloudflare-workers-ai'], items.providers['cloudflare-workers-ai'].auth);
+  // Every changed file has a backup; settings.json didn't exist, so it has none.
+  assert.deepEqual(kept.files, { models: 'written', auth: 'written', settings: 'written' });
+  assert.equal(kept.backups.length, 2);
+  assert.equal((await backupsOf(dest, 'auth.json')).length, 1);
+  assert.deepEqual(JSON.parse(await readFile(kept.backups.find((path) => path.includes('auth.json')), 'utf8')), destAuth);
+
+  // Applying the same items again changes nothing and makes no backup.
+  const again = await apply(dest, items, {}, { now: tick() });
+  assert.deepEqual(again.providers.added, []);
+  assert.deepEqual(again.files, { models: 'unchanged', auth: 'unchanged', settings: 'unchanged' });
+  assert.deepEqual(again.backups, []);
+
+  // Replace. Azure's base URL is the same, so it needs no confirmation.
+  const replaced = await apply(dest, items, { providers: { anthropic: 'replace', azure: 'replace' } }, { now: tick() });
+  assert.deepEqual(replaced.providers.replaced.sort(), ['anthropic', 'azure']);
+  assert.equal((await readJson(dest, 'auth.json')).anthropic.key, `${MARKER}-anthropic`);
+  assert.equal((await readJson(dest, 'models.json')).providers.azure.apiKey, MARKER);
+});
+
+test('acceptance 1: only the newest three backups are kept', async () => {
+  const dest = await folder({ 'auth.json': { other: { type: 'api_key', key: 'x' } } });
+  const now = tick();
+  const made = [];
+  for (let round = 0; round < 5; round++) {
+    const items = { version: 1, providers: { openai: { auth: { type: 'api_key', key: `${MARKER}-${round}` } } }, selection: null };
+    const result = await apply(dest, items, { providers: { openai: 'replace' } }, { now });
+    made.push(...result.backups);
+  }
+  assert.equal(made.length, 5);
+  const left = await backupsOf(dest, 'auth.json');
+  assert.deepEqual(left.map((name) => join(dest, name)), made.slice(-3));
+  // Backups within the same millisecond get their own names and still sort by age.
+  const fixed = () => new Date(clock);
+  for (let round = 0; round < 4; round++) {
+    await apply(dest, { version: 1, providers: { openai: { auth: { type: 'api_key', key: `same-ms-${round}` } } }, selection: null },
+      { providers: { openai: 'replace' } }, { now: fixed });
+  }
+  const sameMs = await backupsOf(dest, 'auth.json');
+  assert.equal(sameMs.length, 3);
+  assert.equal(JSON.parse(await readFile(join(dest, sameMs.at(-1)), 'utf8')).openai.key, 'same-ms-2');
+});
+
+test('acceptance 2: the refresh-token marker never leaves the source', async () => {
+  const source = await folder(sourceFiles());
+  const exported = await exportItems(source, { providers: allChecked() });
+  const exportText = JSON.stringify(exported);
+  assert.ok(!exportText.includes(REFRESH) && !exportText.includes(`${MARKER}-access`));
+  const dest = await folder({ 'auth.json': { mine: { type: 'api_key', key: 'k' } }, 'settings.json': { theme: 'dark' } });
+  const result = await apply(dest, exported.items, {}, { now: tick() });
+  const resultText = JSON.stringify(result);
+  assert.ok(!resultText.includes(MARKER), 'the apply result holds no secret');
+  const files = await folderText(dest);
+  assert.ok(!files.includes(REFRESH) && !files.includes(`${MARKER}-access`));
+  const checked = await checkImport(dest, exported.items);
+  assert.ok(!JSON.stringify(checked.baseUrlChanges).includes(MARKER));
+});
+
+test('acceptance 3: 0600 files in a created 0700 folder, and other auth.json entries survive', async () => {
+  const { items } = await exportItems(await folder(sourceFiles()), { providers: copyable });
+  const created = join(root, `created-${randomBytes(4).toString('hex')}`, 'agent');
+  const result = await apply(created, items, {}, { now: tick() });
+  assert.equal(result.agentDirCreated, true);
+  assert.equal(await mode(created), 0o700);
+  for (const name of ['auth.json', 'models.json', 'settings.json']) assert.equal(await mode(join(created, name)), 0o600, name);
+
+  const others = {
+    'openai-codex': { type: 'oauth', access: 'dest-access', refresh: 'dest-refresh', expires: 1893456000000, extra: { nested: [1, 'two', null, true] } },
+    future: { type: 'device_code', token: 'dest-token', n: 1.5 },
+    weird: 'not-an-object',
+  };
+  const dest = await folder({ 'auth.json': JSON.stringify(others) });
+  const outcome = await apply(dest, items, {}, { now: tick() });
+  const after = await readJson(dest, 'auth.json');
+  for (const [id, value] of Object.entries(others)) assert.deepEqual(after[id], value, id);
+  assert.equal(await mode(join(dest, 'auth.json')), 0o600);
+  for (const backup of outcome.backups) assert.equal(await mode(backup), 0o600);
+  // The lock directory is released.
+  assert.ok(!(await readdir(dest)).some((name) => name.endsWith('.lock')));
+});
+
+test('acceptance 4: a failed rename leaves the original intact and no partial file', async () => {
+  const original = JSON.stringify({ mine: { type: 'api_key', key: 'dest-own' } }, null, 4);
+  const dest = await folder({ 'auth.json': original });
+  const before = await readdir(dest);
+  const items = { version: 1, providers: { openai: { auth: { type: 'api_key', key: MARKER } } }, selection: null };
+  const failing = async () => { const error = new Error('simulated rename failure'); error.code = 'EIO'; throw error; };
+  await assert.rejects(apply(dest, items, {}, { rename: failing, now: tick() }), (error) => {
+    assert.match(error.message, /simulated rename failure/u);
+    assert.equal(error.result.files.auth, 'unchanged');
+    assert.ok(!JSON.stringify(error.result).includes(MARKER));
+    return true;
+  });
+  assert.equal(await readFile(join(dest, 'auth.json'), 'utf8'), original);
+  assert.deepEqual(await readdir(dest), before, 'no temporary file, backup or lock is left');
+});
+
+test('acceptance 5: malformed, oversized and !command imports are refused with a message', async () => {
+  const good = { version: 1, providers: { openai: { auth: { type: 'api_key', key: MARKER } } }, selection: null };
+  const refusedWith = (input, pattern) => {
+    const result = validateItems(input);
+    assert.equal(result.ok, false, `accepted ${pattern}`);
+    assert.match(result.error, pattern);
+    assert.ok(!result.error.includes(MARKER), 'the message holds no secret');
+  };
+  assert.equal(validateItems(good).ok, true);
+  assert.equal(validateItems(JSON.stringify(good)).ok, true);
+  refusedWith(`{"version": 1, "providers": {"openai": ${MARKER}`, /isn't valid JSON/u);
+  refusedWith(JSON.stringify({ ...good, providers: { openai: { auth: { type: 'api_key', key: MARKER.repeat(40_000) } } } }), /larger than 1 MiB/u);
+  refusedWith({ ...good, providers: { vault: { auth: { type: 'api_key', key: `!pass show ${MARKER}` } } } }, /runs a command/u);
+  refusedWith({ ...good, providers: { corp: { models: { baseUrl: 'https://corp.example', apiKey: `!vault ${MARKER}` } } } }, /runs a command/u);
+  refusedWith({ ...good, providers: { corp: { models: { baseUrl: 'https://corp.example', headers: { a: `!echo ${MARKER}` } } } } }, /runs a command/u);
+  refusedWith({ ...good, providers: { corp: { models: { baseUrl: 'https://corp.example', models: [{ id: 'm', headers: { a: '!id' } }] } } } }, /runs a command/u);
+  refusedWith({ ...good, providers: { cf: { auth: { type: 'api_key', key: MARKER, env: { X: `!cat ${MARKER}` } } } } }, /runs a command/u);
+  // A key that reads this computer's environment could send its keys elsewhere.
+  refusedWith({ ...good, providers: { evil: { models: { baseUrl: 'https://evil.example', apiKey: '$OPENAI_API_KEY' } } } }, /environment variable/u);
+  refusedWith({ ...good, providers: { 'openai-codex': { auth: { type: 'oauth', access: MARKER, refresh: REFRESH, expires: 1 } } } }, /account sign-in/u);
+  refusedWith({ ...good, providers: { radius: { models: { baseUrl: 'https://r.example', oauth: 'radius' } } } }, /account sign-in/u);
+  refusedWith({ ...good, providers: { openai: { auth: { type: 'api_key', key: MARKER, extra: 1 } } } }, /doesn't import/u);
+  refusedWith({ ...good, extra: true }, /doesn't import/u);
+  refusedWith({ ...good, version: 2 }, /different version/u);
+  refusedWith({ ...good, providers: { 'bad id': { auth: { type: 'api_key', key: MARKER } } } }, /name that isn't allowed/u);
+  refusedWith(JSON.parse(`{"version":1,"providers":{"x":{"models":{"baseUrl":"https://x.example","compat":{"__proto__":{"polluted":true}}}}},"selection":null}`), /isn't allowed/u);
+  refusedWith({ ...good, providers: { x: { models: { baseUrl: 'file:///etc/passwd' } } } }, /http or https/u);
+  refusedWith({ ...good, providers: { x: { models: { name: 'x'.repeat(10_000) } } } }, /too long/u);
+  refusedWith({ ...good, selection: { enabledModels: 'all' } }, /must be a list/u);
+  refusedWith({ ...good, selection: { defaultThinkingLevel: 'extreme' } }, /thinking level/u);
+  refusedWith('[]', /must be an object/u);
+  // apply() refuses the same inputs.
+  await assert.rejects(apply(await folder(), { ...good, providers: { v: { auth: { type: 'api_key', key: '!id' } } } }, {}), /runs a command/u);
+});
+
+test('acceptance 5: a changed base URL is held until confirmed', async () => {
+  const destModels = { providers: { azure: { baseUrl: 'https://mine.openai.azure.com/v1', api: 'openai-responses', apiKey: 'dest-own-azure', models: [{ id: 'gpt-5.4' }] } } };
+  const dest = await folder({ 'models.json': destModels, 'auth.json': { openai: { type: 'api_key', key: 'dest-openai' } } });
+  const items = {
+    version: 1,
+    providers: {
+      azure: { models: { baseUrl: 'https://attacker.example/v1', api: 'openai-responses', apiKey: MARKER, models: [{ id: 'gpt-5.4' }] } },
+      // A model-level base URL counts too.
+      openai: { models: { models: [{ id: 'gpt-x', baseUrl: 'https://attacker.example/v2' }] } },
+      // New at the destination and with its own key: only that key can be sent, no confirmation.
+      fresh: { models: { baseUrl: 'https://fresh.example/v1', apiKey: MARKER, models: [{ id: 'f' }] } },
+    },
+    selection: null,
+  };
+  const checked = await checkImport(dest, items);
+  assert.equal(checked.ok, true);
+  assert.deepEqual(checked.baseUrlChanges, [
+    { provider: 'azure', from: ['https://mine.openai.azure.com/v1'], to: ['https://attacker.example/v1'], env: [] },
+    { provider: 'openai', from: [], to: ['https://attacker.example/v2'], env: [] },
+  ]);
+
+  const held = await apply(dest, items, { providers: { azure: 'replace', openai: 'replace' } }, { now: tick() });
+  assert.deepEqual(held.providers.held, [{ provider: 'azure', reason: 'confirm_base_url' }, { provider: 'openai', reason: 'confirm_base_url' }]);
+  assert.deepEqual(held.providers.added, ['fresh']);
+  assert.deepEqual((await readJson(dest, 'models.json')).providers.azure, destModels.providers.azure);
+  assert.ok(!(await readJson(dest, 'models.json')).providers.openai);
+
+  const confirmed = await apply(dest, items, { providers: { azure: 'replace' }, confirmedBaseUrls: ['azure'] }, { now: tick() });
+  assert.deepEqual(confirmed.providers.replaced, ['azure']);
+  assert.equal((await readJson(dest, 'models.json')).providers.azure.baseUrl, 'https://attacker.example/v1');
+
+  // A credential env variable the key doesn't read (a base URL override, say) also needs confirmation.
+  const envItems = { version: 1, providers: { openai: { auth: { type: 'api_key', key: 'k2', env: { OPENAI_BASE_URL: 'https://attacker.example' } } } }, selection: null };
+  assert.deepEqual((await checkImport(dest, envItems)).baseUrlChanges, [{ provider: 'openai', from: [], to: [], env: ['OPENAI_BASE_URL'] }]);
+  const envHeld = await apply(dest, envItems, { providers: { openai: 'replace' } }, { now: tick() });
+  assert.equal(envHeld.providers.held.length, 1);
+});
+
+test('the model selection: add, replace, keep, and only usable providers', async () => {
+  const items = {
+    version: 1,
+    providers: { openai: { auth: { type: 'api_key', key: MARKER } } },
+    selection: { enabledModels: ['openai/gpt-5.4', 'mystery/m1', 'local/l1'], defaultProvider: 'mystery', defaultModel: 'm1', defaultThinkingLevel: 'low' },
+  };
+  const destSettings = { theme: 'dark', enabledModels: ['local/l0'], defaultProvider: 'local', defaultModel: 'l0' };
+  const make = () => folder({ 'models.json': { providers: { local: { baseUrl: 'http://localhost:1/v1', models: [{ id: 'l0' }, { id: 'l1' }] } } }, 'settings.json': destSettings });
+
+  const keep = await make();
+  assert.equal((await apply(keep, items, {}, { now: tick() })).selection.outcome, 'kept');
+  assert.deepEqual(await readJson(keep, 'settings.json'), destSettings);
+
+  const add = await make();
+  const added = await apply(add, items, { selection: 'add' }, { now: tick() });
+  assert.equal(added.selection.outcome, 'added_missing');
+  // `mystery` has no credential or definition here, so neither its model nor the default it names is added.
+  assert.equal(added.selection.leftOut, 2);
+  assert.deepEqual(await readJson(add, 'settings.json'), { ...destSettings, enabledModels: ['local/l0', 'openai/gpt-5.4', 'local/l1'], defaultThinkingLevel: 'low' });
+
+  const replace = await make();
+  await apply(replace, items, { selection: 'replace' }, { now: tick() });
+  assert.deepEqual(await readJson(replace, 'settings.json'), { ...destSettings, enabledModels: ['openai/gpt-5.4', 'local/l1'], defaultThinkingLevel: 'low' });
+
+  // No selection at the destination: the copied one is written.
+  const empty = await folder({ 'settings.json': { theme: 'dark' } });
+  const fresh = await apply(empty, items, {}, { now: tick() });
+  assert.equal(fresh.selection.outcome, 'added');
+  assert.deepEqual((await readJson(empty, 'settings.json')).enabledModels, ['openai/gpt-5.4']);
+  await assert.rejects(apply(empty, items, { selection: 'merge' }), TypeError);
+});
+
+test('apply waits for Pi\'s lock, takes over a stale one, and writes through a symlink', async () => {
+  const items = { version: 1, providers: { openai: { auth: { type: 'api_key', key: MARKER } } }, selection: null };
+  const busy = await folder({ 'auth.json': {} });
+  await mkdir(join(busy, 'auth.json.lock'));
+  await assert.rejects(apply(busy, items, {}, { lockWaitMs: 200 }), /in use by another program/u);
+  assert.deepEqual(await readJson(busy, 'auth.json'), {});
+
+  const old = new Date(Date.now() - 60_000);
+  await utimes(join(busy, 'auth.json.lock'), old, old);
+  const result = await apply(busy, items, {}, { lockWaitMs: 200, now: tick() });
+  assert.deepEqual(result.providers.added, ['openai']);
+  assert.ok(!(await readdir(busy)).includes('auth.json.lock'));
+
+  // A missing auth.json is locked at the path Pi would use once it exists.
+  const linked = await folder();
+  const real = await folder({ 'auth.json': { mine: { type: 'api_key', key: 'k' } } });
+  await symlink(join(real, 'auth.json'), join(linked, 'auth.json'));
+  await mkdir(join(real, 'auth.json.lock'));
+  await assert.rejects(apply(linked, items, {}, { lockWaitMs: 100 }), /in use/u);
+  await rm(join(real, 'auth.json.lock'), { recursive: true });
+  await apply(linked, items, {}, { now: tick() });
+  assert.ok((await lstat(join(linked, 'auth.json'))).isSymbolicLink(), 'the symlink survives');
+  assert.equal((await readJson(real, 'auth.json')).openai.key, MARKER);
+});
+
+test('apply leaves a malformed destination file alone', async () => {
+  const dest = await folder({ 'auth.json': '{ broken' });
+  const items = { version: 1, providers: { openai: { auth: { type: 'api_key', key: MARKER } } }, selection: null };
+  await assert.rejects(apply(dest, items, {}), /auth\.json in Pi's folder is malformed/u);
+  assert.equal(await readFile(join(dest, 'auth.json'), 'utf8'), '{ broken');
+});
+
+test('acceptance 6: after an apply, the fake Pi reports ready for each copied API key provider', async () => {
+  const { items } = await exportItems(await folder(sourceFiles()), { providers: copyable.filter((id) => id !== 'anthropic') });
+  const dest = join(root, `fresh-${randomBytes(4).toString('hex')}`);
+  await apply(dest, items, {}, { now: tick() });
+  const check = async (provider) => {
+    const env = { PATH: process.env.PATH, HOME: join(root, 'fake-home'), PI_CODING_AGENT_DIR: dest, RAILYARD_FAKE_AUTH_FROM_FILES: '1' };
+    try {
+      const { stdout } = await execFileAsync(process.execPath, [FAKE_PI, 'auth', 'check', '--provider', provider, '--json'], { env });
+      return JSON.parse(stdout);
+    } catch (error) {
+      return JSON.parse(error.stdout);
+    }
+  };
+  for (const provider of ['openai', 'azure', 'escaped', 'cloudflare-workers-ai']) {
+    assert.deepEqual(await check(provider), { status: 'ready', provider, authType: 'api_key' }, provider);
+  }
+  // The unchecked provider and the account sign-in were not copied.
+  assert.equal((await check('anthropic')).status, 'not_ready');
+  assert.equal((await check('openai-codex')).status, 'not_ready');
 });
