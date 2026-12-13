@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { _electron as electron, expect } from '@playwright/test';
@@ -19,7 +20,10 @@ const firstProject = join(root, 'first-project');
 const secondProject = join(root, 'second-project');
 const argsLog = join(root, 'fake-pi-args.log');
 const cache = join(profile, 'sessions');
-await Promise.all([mkdir(profile), mkdir(firstProject), mkdir(secondProject)]);
+// Terminals start the login shell from SHELL, with this HOME, so the prompt is predictable.
+const home = join(root, 'home');
+await Promise.all([mkdir(profile), mkdir(firstProject), mkdir(secondProject), mkdir(home)]);
+await writeFile(join(home, '.bash_profile'), "PS1='$ '\nunset HISTFILE\n");
 await writeFile(fakePi, await readFile(join(import.meta.dirname, '..', 'tests', 'fake-pi.cjs')));
 await chmod(fakePi, 0o755);
 let app;
@@ -28,7 +32,7 @@ async function launch(delay) {
   app = await electron.launch({
     executablePath,
     args: [`--user-data-dir=${profile}`],
-    env: { ...process.env, RAILYARD_PI_PATH: fakePi, RAILYARD_FAKE_DELAY_MS: String(delay), RAILYARD_FAKE_ARGS_LOG: argsLog },
+    env: { ...process.env, HOME: home, SHELL: '/bin/bash', RAILYARD_PI_PATH: fakePi, RAILYARD_FAKE_DELAY_MS: String(delay), RAILYARD_FAKE_ARGS_LOG: argsLog },
   });
   const page = await app.firstWindow();
   page.on('console', (message) => { if (message.type() === 'error') console.error(message.text()); });
@@ -44,6 +48,110 @@ async function quit() {
   await app.evaluate(({ app }) => { setTimeout(() => app.quit(), 0); });
   await exited;
   app = undefined;
+}
+
+async function filesUnder(dir) {
+  const found = [];
+  for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) found.push(...await filesUnder(path));
+    else if (entry.isFile()) found.push(path);
+  }
+  return found;
+}
+
+async function ended(pid, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    try { execFileSync('ps', ['-p', String(pid)], { stdio: 'ignore' }); } catch { return true; }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
+
+// The visible terminal's screen, one line per row.
+const screen = (page) => page.locator('.side-panel-content:not([hidden]) .xterm-rows').evaluate((rows) => [...rows.children].map((row) => row.textContent.replace(/\u00a0/gu, ' ').trimEnd()).join('\n'));
+let commandCount = 0;
+// Types a command into the focused terminal and returns what it printed.
+async function run(page, command, timeout = 15_000) {
+  const mark = `M${++commandCount}X`;
+  await page.keyboard.type(`clear; echo "${mark}"-start; ${command}; echo "${mark}"-end`);
+  await page.keyboard.press('Enter');
+  let output = null;
+  await expect.poll(async () => {
+    const match = (await screen(page)).match(new RegExp(`${mark}-start\\n([\\s\\S]*?)\\n?${mark}-end`, 'u'));
+    output = match ? match[1] : null;
+    return output !== null;
+  }, { timeout }).toBe(true);
+  return output.trim();
+}
+
+// Side panel T2: a terminal in the session's folder; returns the shell and child PIDs that
+// must not outlive Railyard.
+async function checkTerminals(page, folder) {
+  const header = page.getByRole('group', { name: 'Side panel' });
+  await header.getByRole('button', { name: 'Terminal' }).click();
+  const first = page.locator('.side-panel-content:not([hidden]) .xterm');
+  await expect(first).toBeVisible();
+  await first.click();
+  await expect.poll(() => screen(page)).toContain('$');
+  // Criterion 1: node-pty loaded in the packaged app, and the login shell runs in the folder.
+  assert.equal(await run(page, 'pwd'), folder);
+  assert.equal(await run(page, 'echo $SHELL'), '/bin/bash');
+  assert.equal(await run(page, 'shopt -q login_shell && echo login'), 'login');
+  const shell = Number(await run(page, 'echo $$'));
+  const child = Number((await run(page, 'sleep 1000 & echo $!')).split('\n').at(-1));
+  assert.ok(shell > 1 && child > 1);
+  // Criterion 2: tput cols follows the panel width.
+  const narrow = Number(await run(page, 'tput cols'));
+  await page.getByRole('separator', { name: 'Side panel width' }).focus();
+  await page.keyboard.press('End');
+  await first.click();
+  await expect.poll(async () => Number(await run(page, 'tput cols'))).toBeGreaterThan(narrow + 10);
+  // Colors, a full-screen program and Ctrl-C.
+  assert.equal(await run(page, "printf '\\033[31mRED-TEXT\\033[0m\\n'"), 'RED-TEXT');
+  await expect(page.locator('.side-panel-content:not([hidden]) .xterm-rows span.xterm-fg-1', { hasText: 'RED-TEXT' })).toHaveCount(1);
+  await page.screenshot({ path: join(import.meta.dirname, '..', 'review', `terminal-1280x800-${platform}.png`), caret: 'hide' });
+  await page.keyboard.type('vi -u NONE');
+  await page.keyboard.press('Enter');
+  await expect.poll(async () => (await screen(page)).split('\n').filter((line) => line === '~').length).toBeGreaterThan(5);
+  await page.keyboard.type(':q!');
+  await page.keyboard.press('Enter');
+  assert.equal(await run(page, 'echo back-from-vi'), 'back-from-vi');
+  await page.keyboard.type('sleep 100');
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await page.keyboard.press('Control+c');
+  assert.equal(await run(page, 'echo railyard-terminal-secret'), 'railyard-terminal-secret');
+  // Criterion 5: a 50 MB flood streams while the composer keeps taking input.
+  await page.keyboard.type('yes | head -c 50000000; echo "FLOOD"-DONE');
+  await page.keyboard.press('Enter');
+  const message = page.getByRole('textbox', { name: 'Message', exact: true });
+  const started = Date.now();
+  await message.click();
+  await page.keyboard.type('typing during the flood');
+  await expect(message).toHaveValue('typing during the flood');
+  assert.ok(Date.now() - started < 5000, `the composer took ${Date.now() - started} ms to take typing`);
+  await expect.poll(() => screen(page), { timeout: 180_000 }).toContain('FLOOD-DONE');
+  await message.fill('');
+  // Criterion 3: a busy tab asks before closing, and closing ends its shell.
+  await page.keyboard.press('Control+j');
+  const second = page.locator('.side-panel-content:not([hidden]) .xterm');
+  await expect(second).toBeVisible();
+  await second.click();
+  await expect.poll(() => screen(page)).toContain('$');
+  const secondShell = Number(await run(page, 'echo $$'));
+  await page.keyboard.type('sleep 1000');
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await page.getByRole('button', { name: 'Close Terminal 2' }).click();
+  const confirm = page.getByRole('alertdialog', { name: 'Close Terminal 2?' });
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole('button', { name: 'Close terminal' }).click();
+  await expect(page.getByRole('tab', { name: 'Terminal 2' })).toHaveCount(0);
+  assert.ok(await ended(secondShell), 'closing the tab ended its shell');
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true');
+  return [shell, child];
 }
 
 const sessionRows = (page) => page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button');
@@ -63,7 +171,8 @@ try {
   await expect(page.getByText('test · API key')).toBeVisible();
 
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
-  assert.deepEqual(bridgeKeys, ['checkAuth', 'chooseProject', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'startSession', 'stopSession', 'thinkingLevels']);
+  assert.deepEqual(bridgeKeys, ['checkAuth', 'chooseProject', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'startSession', 'stopSession', 'terminals', 'thinkingLevels']);
+  assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.terminals).sort()), ['ack', 'busy', 'close', 'input', 'onEvent', 'open', 'resize']);
   const resources = await page.evaluate(() => ({
     scripts: [...document.querySelectorAll('script[src]')].map((script) => script.src),
     styles: [...document.styleSheets].map((sheet) => sheet.href),
@@ -247,7 +356,20 @@ try {
   await expect(interruptedNotice).toHaveCount(0);
   await expect(relaunched.getByText('Fake Pi completed: Continue after the interruption (turn 1)')).toBeVisible();
   await expect(interruptedRow.getByRole('img', { name: 'Interrupted' })).toHaveCount(0);
-  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, and saved sessions across relaunches (restore, resume, interrupted, long list at 850×560).`);
+
+  // Local terminals (side panel T2), in the saved session's folder.
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 800));
+  await expect.poll(() => relaunched.evaluate(() => [innerWidth, innerHeight])).toEqual([1280, 800]);
+  const shells = await checkTerminals(relaunched, await realpath(firstProject));
+  await quit();
+  // Criterion 4: quitting ends every shell and everything started in them.
+  for (const pid of shells) assert.ok(await ended(pid), `process ${pid} ended when Railyard quit`);
+  // Criterion 6: nothing typed or shown in a terminal is in Railyard's files.
+  for (const file of await filesUnder(profile)) {
+    const content = await readFile(file).catch(() => Buffer.alloc(0));
+    assert.ok(!content.includes('railyard-terminal-secret'), `${file} holds no terminal data`);
+  }
+  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), and local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, no shell left after quit).`);
 } finally {
   try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
 }

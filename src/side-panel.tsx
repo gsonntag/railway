@@ -1,8 +1,9 @@
 // The side panel on the right of the chat: a tab bar (Diff, then terminals) per session.
-// T1 shows placeholder tab contents; terminals arrive in T2 and the diff in T4.
+// Terminal tabs run a shell (terminal-view.tsx); the Diff tab is a placeholder until T4.
 import { FileDiff, PanelRightClose, Plus, SquareTerminal, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
+import { TerminalView, closeTerminal, terminalBusy, useUnseenOutput } from './terminal-view';
 
 export type PanelTab = { id: string; kind: 'diff' | 'terminal'; title: string };
 export type PanelState = { open: boolean; tabs: PanelTab[]; activeId: string | null; terminals: number };
@@ -95,7 +96,12 @@ export function usePanelLayout(area: RefObject<HTMLElement | null>) {
 
 type SidePanelProps = {
   state: PanelState;
+  sessionId: string;
   sessionTitle: string;
+  /** The session runs on a remote host. */
+  remote: boolean;
+  /** The session has started, so main knows its folder. */
+  ready: boolean;
   layout: ReturnType<typeof usePanelLayout>;
   /** Bumped to move focus to the active tab, for example after a shortcut opened the panel. */
   focusRequest: number;
@@ -103,11 +109,14 @@ type SidePanelProps = {
   onHide: () => void;
 };
 
-export function SidePanel({ state, sessionTitle, layout, focusRequest, onChange, onHide }: SidePanelProps) {
+export function SidePanel({ state, sessionId, sessionTitle, remote, ready, layout, focusRequest, onChange, onHide }: SidePanelProps) {
   const root = useRef<HTMLElement>(null);
   const drag = useRef<{ x: number; width: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null);
+  // A terminal tab whose close waits for the user to confirm stopping its running program.
+  const [confirming, setConfirming] = useState<PanelTab | null>(null);
+  const unseen = useUnseenOutput();
   const active = state.tabs.find(({ id }) => id === state.activeId) ?? state.tabs[0];
 
   const focusTab = (id: string | undefined) => requestAnimationFrame(() => {
@@ -128,7 +137,17 @@ export function SidePanel({ state, sessionTitle, layout, focusRequest, onChange,
     if (focus) focusTab(id);
   }
 
+  async function requestClose(tab: PanelTab) {
+    if (tab.kind === 'terminal' && await terminalBusy(tab.id)) {
+      setConfirming(tab);
+      return;
+    }
+    close(tab.id);
+  }
+
   function close(id: string) {
+    setConfirming(null);
+    closeTerminal(id);
     const next = panel.close(state, id);
     onChange((current) => panel.close(current, id));
     if (!next.open) { onHide(); return; }
@@ -152,7 +171,7 @@ export function SidePanel({ state, sessionTitle, layout, focusRequest, onChange,
       select(state.tabs[target].id);
     } else if (event.key === 'Delete') {
       event.preventDefault();
-      close(tab.id);
+      void requestClose(tab);
     } else if (event.key === 'F2' && tab.kind === 'terminal') {
       event.preventDefault();
       setRenaming({ id: tab.id, value: tab.title });
@@ -204,9 +223,10 @@ export function SidePanel({ state, sessionTitle, layout, focusRequest, onChange,
                 aria-keyshortcuts={tab.kind === 'terminal' ? 'Delete F2' : 'Delete'}
                 onClick={() => select(tab.id, false)} onKeyDown={(event) => onTabKeyDown(event, tab, index)}
                 onDoubleClick={() => { if (tab.kind === 'terminal') setRenaming({ id: tab.id, value: tab.title }); }}>
-                <Icon /><span>{tab.title}</span></button>}
+                <Icon /><span>{tab.title}</span>
+                {!selected && unseen(tab.id) && <span className="side-panel-tab-dot" role="img" aria-label="New output" />}</button>}
             <button type="button" className="side-panel-tab-close" aria-label={`Close ${tab.title}`} title={`Close ${tab.title}`}
-              tabIndex={selected ? 0 : -1} onClick={() => close(tab.id)}><X /></button>
+              tabIndex={selected ? 0 : -1} onClick={() => void requestClose(tab)}><X /></button>
           </div>;
         })}
       </div>
@@ -219,7 +239,24 @@ export function SidePanel({ state, sessionTitle, layout, focusRequest, onChange,
       className="side-panel-content" hidden={tab.id !== active.id} tabIndex={0}>
       {tab.kind === 'diff'
         ? <div className="side-panel-placeholder"><FileDiff /><p>Uncommitted changes, unpushed commits and the branch diff will appear here.</p></div>
-        : <div className="side-panel-placeholder"><SquareTerminal /><p>{tab.title} will open a shell in this session’s folder.</p></div>}
+        : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote} ready={ready} />}
     </div>)}
+    {confirming && <div className="side-panel-confirm" role="alertdialog" aria-modal="true" aria-labelledby="side-panel-confirm-title" aria-describedby="side-panel-confirm-text"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        setConfirming(null);
+        focusTab(confirming.id);
+      }}>
+      <div className="side-panel-confirm-box">
+        <h2 id="side-panel-confirm-title">Close {confirming.title}?</h2>
+        <p id="side-panel-confirm-text">A program is still running in this terminal. Closing the tab stops it.</p>
+        <div className="side-panel-confirm-actions">
+          <button type="button" autoFocus onClick={() => { const id = confirming.id; setConfirming(null); focusTab(id); }}>Cancel</button>
+          <button type="button" className="is-danger" onClick={() => close(confirming.id)}>Close terminal</button>
+        </div>
+      </div>
+    </div>}
   </section>;
 }

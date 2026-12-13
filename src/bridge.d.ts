@@ -128,6 +128,25 @@ declare global {
     | { type: 'host'; host: RailyardHost }
     | { type: 'synced'; sessionId: string; hostId: string; state: SavedSessionState; activeTurnId: string | null; replayed: number };
 
+  type TerminalEvent =
+    | { type: 'data'; terminalId: string; data: string }
+    | { type: 'exit'; terminalId: string; exitCode: number | null; signal: number | null };
+
+  /** Local terminals. Each belongs to this window; none takes a path. */
+  interface RailyardTerminals {
+    /** Starts the login shell in the session's project folder, which main looks up. */
+    open(sessionId: string, cols: number, rows: number): Promise<{ terminalId: string }>;
+    input(terminalId: string, data: string): Promise<void>;
+    resize(terminalId: string, cols: number, rows: number): Promise<void>;
+    /** Reports that count characters of output were drawn, so main sends more. */
+    ack(terminalId: string, count: number): Promise<void>;
+    /** True while a program other than the shell runs in the foreground. */
+    busy(terminalId: string): Promise<boolean>;
+    /** Ends the shell and everything started in it. */
+    close(terminalId: string): Promise<{ closed: boolean }>;
+    onEvent(callback: (event: TerminalEvent) => void): () => void;
+  }
+
   interface Window {
     railyard?: {
       /** Omit hostId for this computer. */
@@ -158,6 +177,7 @@ declare global {
         applyPiSetupCopy(token: string, choices: { providers: string[]; selection?: PiSetupSelectionMode; confirmedBaseUrls?: string[] }): Promise<PiSetupResult>;
         cancelPiSetupCopy(token: string): Promise<{ cancelled: boolean }>;
       };
+      terminals?: RailyardTerminals;
       onEvent(callback: (event: PiEvent) => void): () => void;
     };
   }

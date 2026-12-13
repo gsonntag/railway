@@ -1,8 +1,24 @@
+// node-pty is the one native module. Forge's own rebuild works only on modules copied with
+// their sources (binding.gyp), and the allowlist below copies just the runtime files, so the
+// prePackage hook rebuilds node-pty in place for the Electron version being packaged.
+const ELECTRON_VERSION = require('electron/package.json').version;
+
+// The node-pty files the main process loads at runtime on macOS and Linux.
+const NODE_PTY = String.raw`\/node_modules(?:$|\/node-pty(?:$|\/(?:package\.json$|lib(?:$|\/(?:index|interfaces|types|terminal|unixTerminal|utils|eventEmitter2)\.js$)|build(?:$|\/Release(?:$|\/(?:pty\.node|spawn-helper)$)))))`;
+// Vite has already bundled the renderer; the main process uses built-ins and node-pty.
+const ALLOWED = new RegExp(String.raw`^(?:$|\/package\.json$|\/dist(?:\/|$)|\/electron(?:$|\/(?:main|preload|local-server|bridge-guard|session-store|ipc-handlers|terminal-handlers|ssh-host|hosts|pi-setup-copy)\.cjs$)|\/runner(?:$|\/(?:pi-runner|pi-setup|terminal)\.cjs$)|\/relay(?:$|\/(?:client|protocol)\.cjs$)|\/dist-relay(?:$|\/railyard-relay\.(?:cjs|json)$)|${NODE_PTY})`);
+
 module.exports = {
   packagerConfig: {
-    asar: true,
+    // The native module (and macOS's spawn-helper) is loaded or run from outside the archive.
+    asar: { unpack: '**/node_modules/node-pty/build/Release/*' },
     appBundleId: 'com.railyardworkspace.preview',
-    // Vite has already bundled the renderer and the main process uses only built-ins.
-    ignore: (path) => !/^(?:$|\/package\.json$|\/dist(?:\/|$)|\/electron(?:$|\/(?:main|preload|local-server|bridge-guard|session-store|ipc-handlers|ssh-host|hosts|pi-setup-copy)\.cjs$)|\/runner(?:$|\/pi-(?:runner|setup)\.cjs$)|\/relay(?:$|\/(?:client|protocol)\.cjs$)|\/dist-relay(?:$|\/railyard-relay\.(?:cjs|json)$))/.test(path),
+    ignore: (path) => !ALLOWED.test(path),
+  },
+  hooks: {
+    prePackage: async (_config, _platform, arch) => {
+      const { rebuild } = await import('@electron/rebuild');
+      await rebuild({ buildPath: __dirname, electronVersion: ELECTRON_VERSION, arch, onlyModules: ['node-pty'], force: true });
+    },
   },
 };

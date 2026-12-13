@@ -23,6 +23,21 @@ const api = Object.freeze({
     applyPiSetupCopy: (token, choices) => ipcRenderer.invoke('hosts:apply-pi-setup-copy', token, choices),
     cancelPiSetupCopy: (token) => ipcRenderer.invoke('hosts:cancel-pi-setup-copy', token),
   }),
+  // Terminals are opened by session ID; main finds the folder. Nothing here takes a path.
+  terminals: Object.freeze({
+    open: (sessionId, cols, rows) => ipcRenderer.invoke('terminals:open', sessionId, cols, rows),
+    input: (terminalId, data) => ipcRenderer.invoke('terminals:input', terminalId, data),
+    resize: (terminalId, cols, rows) => ipcRenderer.invoke('terminals:resize', terminalId, cols, rows),
+    ack: (terminalId, count) => ipcRenderer.invoke('terminals:ack', terminalId, count),
+    busy: (terminalId) => ipcRenderer.invoke('terminals:busy', terminalId),
+    close: (terminalId) => ipcRenderer.invoke('terminals:close', terminalId),
+    onEvent: (callback) => {
+      if (typeof callback !== 'function') throw new TypeError('An event callback is required.');
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on('terminals:event', listener);
+      return () => ipcRenderer.removeListener('terminals:event', listener);
+    },
+  }),
   onEvent: (callback) => {
     if (typeof callback !== 'function') throw new TypeError('An event callback is required.');
     const listener = (_event, payload) => callback(payload);

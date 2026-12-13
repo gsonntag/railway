@@ -820,7 +820,8 @@ export function LocalApp() {
         {isBusy && <><span><kbd>Tab</kbd> queue</span><span aria-hidden="true">·</span></>}
         <span><kbd>⌘↵</kbd> new line</span></div>
     </main>
-    <SidePanel key={selected.id} state={panelState} sessionTitle={selected.title} layout={panelLayout} focusRequest={panelFocus}
+    <SidePanel key={selected.id} state={panelState} sessionId={selected.id} sessionTitle={selected.title} remote={Boolean(selected.hostId)}
+      ready={selected.saved || selected.runnerStarted} layout={panelLayout} focusRequest={panelFocus}
       onChange={(update) => updatePanel(selected.id, update)} onHide={hidePanel} />
     </div>
       {folderChooser && <div className="folder-chooser-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setFolderChooser(null); }}>

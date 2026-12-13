@@ -39,11 +39,36 @@ function packaged(path) {
 
 test('every file the packaged app loads is in the forge allowlist', () => {
   const files = [...new Set([...requiredFiles([packageJson.main, 'electron/preload.cjs']), ...RUNTIME_FILES])];
-  for (const expected of ['electron/main.cjs', 'electron/hosts.cjs', 'electron/ssh-host.cjs', 'runner/pi-runner.cjs', 'relay/client.cjs', 'relay/protocol.cjs']) {
+  for (const expected of ['electron/main.cjs', 'electron/hosts.cjs', 'electron/ssh-host.cjs', 'electron/terminal-handlers.cjs', 'runner/pi-runner.cjs', 'runner/terminal.cjs', 'relay/client.cjs', 'relay/protocol.cjs']) {
     assert.ok(files.includes(expected), `${expected} is found by following require()`);
   }
   const missing = files.filter((file) => !packaged(file));
   assert.deepEqual(missing, [], `forge.config.cjs leaves out files the packaged app needs: ${missing.join(', ')}`);
+});
+
+// node-pty is loaded by package name, so require() following does not see it. Its runtime:
+// the JavaScript the Unix side loads and the native module rebuilt for Electron.
+test('node-pty ships only what it needs at runtime', () => {
+  const lib = join(repo, 'node_modules', 'node-pty', 'lib');
+  const loaded = new Set(['index.js']);
+  const queue = ['index.js'];
+  while (queue.length) {
+    const source = fs.readFileSync(join(lib, queue.shift()), 'utf8');
+    for (const [, target] of source.matchAll(/require\(\s*['"]\.\/([^'"]+)['"]\s*\)/gu)) {
+      const file = target.endsWith('.js') ? target : `${target}.js`;
+      // Windows-only modules are never loaded on macOS or Linux.
+      if (file.startsWith('windows') || file.startsWith('conpty') || loaded.has(file)) continue;
+      loaded.add(file);
+      queue.push(file);
+    }
+  }
+  for (const file of [...loaded].map((name) => `node_modules/node-pty/lib/${name}`).concat(['node_modules/node-pty/package.json', 'node_modules/node-pty/build/Release/pty.node', 'node_modules/node-pty/build/Release/spawn-helper'])) {
+    assert.ok(packaged(file), `${file} is packaged`);
+  }
+  for (const file of ['node_modules/node-pty/binding.gyp', 'node_modules/node-pty/src/unix/pty.cc', 'node_modules/node-pty/lib/unixTerminal.test.js', 'node_modules/node-pty/lib/windowsTerminal.js',
+    'node_modules/node-pty/prebuilds/darwin-arm64/pty.node', 'node_modules/node-pty/build/Makefile', 'node_modules/node-pty/build/Release/obj.target/pty/src/unix/pty.o', 'node_modules/node-addon-api/package.json', 'node_modules/@xterm/xterm/lib/xterm.js']) {
+    assert.equal(packaged(file), false, `${file} is not packaged`);
+  }
 });
 
 test('the allowlist still leaves out development files', () => {

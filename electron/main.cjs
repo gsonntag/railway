@@ -7,15 +7,20 @@ const { createLocalHandlers, registerLocalHandlers } = require('./ipc-handlers.c
 const { LocalServer } = require('./local-server.cjs');
 const { SessionStore } = require('./session-store.cjs');
 const { HostRegistry } = require('./hosts.cjs');
+const { createTerminalHandlers, registerTerminalHandlers } = require('./terminal-handlers.cjs');
+const { TerminalService } = require('../runner/terminal.cjs');
 
 const origin = 'railyard://workspace';
-const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+// xterm.js sets its theme and cell sizes in <style> elements, hence style-src-elem. default-src
+// 'none' still blocks every font, image and connection a style could load.
+const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 protocol.registerSchemesAsPrivileged([{ scheme: 'railyard', privileges: { standard: true, secure: true } }]);
 
 let mainWindow;
 let localServer;
 let sessionStore;
 let hostRegistry;
+let terminals;
 let closingServer = false;
 
 function serveBundle(browserSession) {
@@ -65,6 +70,10 @@ function createWindow() {
   window.webContents.on('will-frame-navigate', (event) => event.preventDefault());
   window.webContents.on('will-attach-webview', (event) => event.preventDefault());
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  // A window's terminals end with it, and when its page loads again (they could not be reached).
+  const contents = window.webContents;
+  contents.on('did-start-loading', () => terminals?.closeOwner(contents).catch(() => {}));
+  contents.once('destroyed', () => terminals?.closeOwner(contents).catch(() => {}));
   window.once('ready-to-show', () => window.show());
   return window.loadURL(`${origin}/`);
 }
@@ -82,6 +91,13 @@ app.whenReady().then(async () => {
   localServer = new LocalServer({ store: sessionStore, emit: send });
   hostRegistry = new HostRegistry({ dir: app.getPath('userData'), localServer, store: sessionStore, relay: bundledRelay(), emit: send });
   hostRegistry.load();
+  // Local terminals. Their output goes only to the window that opened them, and is never logged.
+  terminals = new TerminalService({
+    emit: (contents, event) => {
+      if (!contents.isDestroyed()) contents.send('terminals:event', event);
+    },
+  });
+  registerTerminalHandlers(ipcMain, createTerminalHandlers({ terminals, store: sessionStore, server: localServer }), () => mainWindow);
   registerLocalHandlers(ipcMain, createLocalHandlers({
     server: localServer,
     store: sessionStore,
@@ -104,8 +120,15 @@ app.on('before-quit', (event) => {
   event.preventDefault();
   closingServer = true;
   // Remote work keeps running on its host: closing only ends the SSH connections.
-  (hostRegistry ? hostRegistry.close() : localServer.close()).finally(() => app.quit());
+  // Local terminals end with Railyard, with everything started in them.
+  Promise.allSettled([
+    hostRegistry ? hostRegistry.close() : localServer.close(),
+    terminals?.closeAll(),
+  ]).finally(() => app.quit());
 });
+
+// If Railyard exits without the shutdown above, no shell is left behind.
+process.on('exit', () => terminals?.killAllSync());
 
 // The relay Railyard installs on remote hosts, built into dist-relay/ by npm run build.
 function bundledRelay() {
