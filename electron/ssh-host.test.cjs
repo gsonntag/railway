@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { join } = require('node:path');
+const { tmpdir } = require('node:os');
+const { dirname, join } = require('node:path');
 const { test } = require('node:test');
 const { SshHost, HostError, validateAlias, SSH_OPTIONS, connectCommand } = require('./ssh-host.cjs');
 const { makeSshFixture, buildRelay } = require('../tests/ssh-helpers.cjs');
@@ -94,8 +95,10 @@ test('R4.3: a corrupted upload is deleted and reported, and the previous current
 });
 
 test('R4.4: a busy relay of an older version is not stopped by an update; an idle one is replaced', async (t) => {
-  // Long enough that the busy turn outlasts a second connect on a loaded machine.
-  const fixture = await makeSshFixture({ RAILYARD_FAKE_DELAY_MS: '5000' });
+  // The turn stays open until the test writes `release`, however long the update takes.
+  const release = join(fs.mkdtempSync(join(tmpdir(), 'railyard-hold-')), 'release');
+  t.after(() => fs.rmSync(dirname(release), { recursive: true, force: true }));
+  const fixture = await makeSshFixture({ RAILYARD_FAKE_DELAY_MS: '500', RAILYARD_FAKE_HOLD_FILE: release });
   t.after(() => fixture.cleanup());
   const old = buildRelay({ version: '0.0.1-bbbbbbbbbbbb' });
   const first = host(fixture, 'updating', old);
@@ -114,7 +117,8 @@ test('R4.4: a busy relay of an older version is not stopped by an update; an idl
   assert.equal(subscribed.state, 'working');
   const events = [];
   second.on('event', (event) => events.push(event));
-  await waitFor(() => events.some((event) => event.event.type === 'settled'), 15_000);
+  fs.writeFileSync(release, '');
+  await waitFor(() => events.some((event) => event.event.type === 'settled'), 8_000);
   assert.equal(events.find((event) => event.event.type === 'settled').event.aborted, false, 'the work finished, not stopped');
   second.close();
 

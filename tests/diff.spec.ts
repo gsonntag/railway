@@ -171,6 +171,23 @@ const openDiff = async (page: Page) => {
   await expect(diffPanel(page)).toBeVisible();
 };
 
+// How long the page's main thread was blocked (the summed length of its long tasks, 50 ms and
+// over) from `startBlockedTime` to `blockedTime`. Unlike wall-clock time around Playwright
+// actions, it leaves out the test driver's own round trips, which grow a lot under CPU load.
+type BlockedTimer = { observer: PerformanceObserver; total: number };
+const startBlockedTime = (page: Page) => page.evaluate(() => {
+  const timer = { total: 0 } as BlockedTimer;
+  timer.observer = new PerformanceObserver((list) => { for (const entry of list.getEntries()) timer.total += entry.duration; });
+  timer.observer.observe({ type: 'longtask' });
+  (window as unknown as { __blocked: BlockedTimer }).__blocked = timer;
+});
+const blockedTime = (page: Page) => page.evaluate(() => {
+  const timer = (window as unknown as { __blocked: BlockedTimer }).__blocked;
+  for (const entry of timer.observer.takeRecords()) timer.total += entry.duration;
+  timer.observer.disconnect();
+  return timer.total;
+});
+
 test('a folder outside git says "Not a git repository"', async ({ page }) => {
   await openApp(page, 'not_repo');
   await openDiff(page);
@@ -362,12 +379,14 @@ test('a 10,000-line diff renders without freezing, drawn in steps, with the cut-
   await openDiff(page);
   const uncommitted = section(page, /^Uncommitted/u);
   await expect(uncommitted.getByRole('note').first()).toHaveText('Files over 5,000 diff lines are cut short.');
-  const started = await page.evaluate(() => performance.now());
+  // Measured on a 4-core Linux box: drawing both files whole (5,000 lines each) blocked the main
+  // thread for about 3 s even when idle; drawing 1,000 lines of each, 0.8 s idle and at most
+  // 1.1 s with the CPUs heavily oversubscribed.
+  await startBlockedTime(page);
   await uncommitted.getByRole('button', { name: /^big\/one\.txt/u }).click();
   await uncommitted.getByRole('button', { name: /^big\/two\.txt/u }).click();
   await expect(uncommitted.getByRole('region', { name: 'Changes in big/two.txt' }).locator('.diff-line').first()).toBeVisible();
-  const elapsed = await page.evaluate((start) => performance.now() - start, started);
-  expect(elapsed).toBeLessThan(2000);
+  expect(await blockedTime(page)).toBeLessThan(2000);
   const one = uncommitted.getByRole('region', { name: 'Changes in big/one.txt' });
   await expect(one.locator('.diff-line')).toHaveCount(1000);
   await expect(one.getByRole('note')).toHaveText("This file's diff is cut short at 5,000 lines.");
@@ -375,10 +394,10 @@ test('a 10,000-line diff renders without freezing, drawn in steps, with the cut-
   await expect(one.locator('.diff-line')).toHaveCount(2000);
   // The composer still takes typing at once.
   const composer = page.getByRole('textbox', { name: 'Message', exact: true });
-  const typing = Date.now();
+  await startBlockedTime(page);
   await composer.fill('still responsive');
   await expect(composer).toHaveValue('still responsive');
-  expect(Date.now() - typing).toBeLessThan(1000);
+  expect(await blockedTime(page)).toBeLessThan(1000);
 });
 
 test('the tab refreshes when it opens, when a Pi turn settles, on window focus and with the button', async ({ page }) => {

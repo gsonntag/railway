@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
 const fs = require('node:fs');
-const { join } = require('node:path');
+const { tmpdir } = require('node:os');
+const { dirname, join } = require('node:path');
 const { test } = require('node:test');
 const { HostRegistry } = require('./hosts.cjs');
 const { LocalServer } = require('./local-server.cjs');
@@ -194,7 +195,10 @@ test('S3.2 and S3.5: after a copy to a host stopped at pi_signin, it reaches con
 });
 
 test('S3.3: a turn running on the host during an apply finishes normally', async (t) => {
-  const { fixture, registry, events, store, localAgentDir } = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '2500', RAILYARD_FAKE_CHUNKS: '10' } });
+  // The first turn stays open until the test writes `release`, however long the apply takes.
+  const release = join(fs.mkdtempSync(join(tmpdir(), 'railyard-hold-')), 'release');
+  t.after(() => fs.rmSync(dirname(release), { recursive: true, force: true }));
+  const { fixture, registry, events, store, localAgentDir } = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '500', RAILYARD_FAKE_CHUNKS: '10', RAILYARD_FAKE_HOLD_FILE: release } });
   writeJson(localAgentDir, 'auth.json', { other: { type: 'api_key', key: MARKER } });
   const alias = 'me@busy';
   const added = await registry.add(alias, 'Busy');
@@ -212,6 +216,7 @@ test('S3.3: a turn running on the host during an apply finishes normally', async
   assert.equal(result.reloaded, true, 'the running daemon was told');
   assert.equal(result.refresh.status, 'connected');
   assert.ok(!events.some((event) => event.type === 'settled' && event.sessionId === sessionId), 'the turn was still running during the apply');
+  fs.writeFileSync(release, '');
 
   const settled = await waitFor(() => events.find((event) => event.type === 'settled' && event.sessionId === sessionId), 15_000);
   assert.equal(settled.aborted, false);

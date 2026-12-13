@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-const { appendFileSync } = require('node:fs');
+const { appendFileSync, existsSync } = require('node:fs');
 const { appendFile } = require('node:fs/promises');
 const { join } = require('node:path');
 
@@ -232,6 +232,13 @@ async function handle(request) {
           const delta = text.slice(index * size, (index + 1) * size);
           if (delta) send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } });
           await new Promise((resolve) => setTimeout(resolve, delay / chunks));
+        }
+        // With RAILYARD_FAKE_HOLD_FILE, the turn stays open after its text until that file exists,
+        // so a test can do something while a turn is running without racing a timer.
+        const hold = process.env.RAILYARD_FAKE_HOLD_FILE;
+        while (hold && !existsSync(hold)) {
+          if (cancelled()) return;
+          await new Promise((resolve) => setTimeout(resolve, 20));
         }
         if (cancelled()) return;
         saveMessage('assistant', text);

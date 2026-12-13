@@ -215,6 +215,23 @@ test('uncommitted: renames, deletions, edits, untracked, binary and odd names ma
   assert.ok(noNewline.some((line) => line.type === 'note' && line.text === 'No newline at end of file'));
 });
 
+test('uncommitted: a same-size edit in the index\'s own second still shows with untracked files', async (t) => {
+  const f = fixture(t);
+  const { work } = f.clone();
+  // Make a.txt "racily clean": its entry, the file and the index all have the same whole-second
+  // mtime, so only a content check (which git does for such entries) shows the edit.
+  const past = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000);
+  fs.utimesSync(join(work, 'a.txt'), past, past);
+  f.run(work, 'update-index', '--refresh');
+  f.write(work, 'a.txt', 'one\nTWO\nthree\nfour\nfive\n');
+  fs.utimesSync(join(work, 'a.txt'), past, past);
+  fs.utimesSync(join(work, '.git', 'index'), past, past);
+  f.write(work, 'new.txt', 'new\n');
+  assert.equal(f.run(work, 'diff', '--name-only'), 'a.txt\n', 'git by hand sees the edit (git status would rewrite the index)');
+  const result = await git.diff(work, 'uncommitted', f.options);
+  assert.deepEqual(result.files.map((file) => file.path).sort(), ['a.txt', 'new.txt']);
+});
+
 test('a staged rename and a nested repository', async (t) => {
   const f = fixture(t);
   const { work } = f.clone();
