@@ -4,7 +4,7 @@
 // the last window lets go it is only detached, and it can be attached again later, getting its
 // recent output first. Terminal data is never logged or written anywhere.
 // No Electron imports, so Node can test this directly.
-const { TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT } = require('../relay/protocol.cjs');
+const { TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, splitsPair } = require('../relay/protocol.cjs');
 const { checkTerminalList } = require('./hosts.cjs');
 
 class RemoteTerminals {
@@ -74,9 +74,12 @@ class RemoteTerminals {
 
   async write(owner, terminalId, data) {
     const record = this.owned(owner, terminalId);
-    // A large paste goes in pieces, in order.
-    for (let start = 0; start < data.length; start += MAX_TERMINAL_INPUT) {
-      await this.request(record, 'terminal_input', { sessionId: record.sessionId, terminalId, data: data.slice(start, start + MAX_TERMINAL_INPUT) });
+    // A large paste goes in pieces, in order, never cut inside an emoji (a surrogate pair).
+    for (let start = 0; start < data.length;) {
+      let end = Math.min(data.length, start + MAX_TERMINAL_INPUT);
+      if (splitsPair(data, end)) end -= 1;
+      await this.request(record, 'terminal_input', { sessionId: record.sessionId, terminalId, data: data.slice(start, end) });
+      start = end;
     }
   }
 

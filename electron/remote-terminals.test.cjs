@@ -203,3 +203,30 @@ test('an older relay without terminals and git gets a clear "update the relay" m
   registry.disconnect(HOST);
   await assert.rejects(git['git:status']('remote-term'), /not connected to Term host/u);
 });
+
+test('a large paste is split into pieces without cutting an emoji in two', async () => {
+  const { MAX_TERMINAL_INPUT } = require('../relay/protocol.cjs');
+  const { EventEmitter } = require('node:events');
+  const sent = [];
+  const host = { id: HOST, connected: true };
+  const hosts = {
+    panel: new EventEmitter(),
+    panelHost: () => host,
+    panelRequest: async () => ({ terminalId: 'A'.repeat(22) }),
+    hostRequest: async (_host, type, params) => { if (type === 'terminal_input') sent.push(params.data); return {}; },
+    scheduleIdle: () => {},
+  };
+  const remote = new RemoteTerminals({ hosts, emit: () => {} });
+  const owner = {};
+  const { terminalId } = await remote.open(owner, 'remote-term', 80, 24);
+  for (const before of [MAX_TERMINAL_INPUT - 1, MAX_TERMINAL_INPUT - 2, MAX_TERMINAL_INPUT]) {
+    sent.length = 0;
+    const paste = `${'a'.repeat(before)}😀${'b'.repeat(10)}😀`;
+    await remote.write(owner, terminalId, paste);
+    assert.equal(sent.join(''), paste);
+    for (const piece of sent) {
+      assert.ok(piece.isWellFormed(), `a piece ends or starts inside an emoji (${before})`);
+      assert.ok(piece.length > 0 && piece.length <= MAX_TERMINAL_INPUT);
+    }
+  }
+});

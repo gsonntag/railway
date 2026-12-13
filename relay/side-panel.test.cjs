@@ -333,3 +333,19 @@ test('T6 through the fake ssh: SshHost reaches a terminal and git on the host', 
   assert.deepEqual(await host.request('git_status', { sessionId: 'ssh-session' }), { repo: false });
   await host.request('terminal_close', { sessionId: 'ssh-session', terminalId });
 });
+
+test('the ring buffer is never cut between the two halves of an emoji', () => {
+  const { RelayTerminals } = require('./terminals.cjs');
+  const terminals = new RelayTerminals({ send: () => {}, backend: { spawn: () => { throw new Error('not used'); } }, ringLimit: 10 });
+  for (let start = 0; start < 12; start++) {
+    const record = { ring: [], ringSize: 0 };
+    // The emoji's two UTF-16 units sit at every position across the cut.
+    terminals.remember(record, `${'a'.repeat(start)}😀${'b'.repeat(12 - start)}`);
+    const kept = record.ring.join('');
+    assert.ok(kept.isWellFormed(), `start ${start}: ${JSON.stringify(kept)}`);
+    assert.equal(record.ringSize, kept.length);
+    assert.ok(kept.length <= 10);
+    terminals.remember(record, '😀');
+    assert.ok(record.ring.join('').isWellFormed());
+  }
+});

@@ -10,7 +10,7 @@
 //
 // Terminal input and output never go to relay.log, the session event log or any file.
 const { TerminalService, scriptBackend, HIGH_WATER } = require('../runner/terminal.cjs');
-const { RequestError } = require('./protocol.cjs');
+const { RequestError, splitsPair } = require('./protocol.cjs');
 
 const RING_LIMIT = 256 * 1024;
 // When the ring is cut, the cut moves on to the next line break within this many characters,
@@ -170,6 +170,8 @@ class RelayTerminals {
       let cut = excess;
       const newline = first.indexOf('\n', cut);
       if (newline !== -1 && newline - cut < RING_ALIGN) cut = newline + 1;
+      // Never keep half of an emoji (a surrogate pair): cut one unit further.
+      if (splitsPair(first, cut)) cut += 1;
       record.ring[0] = first.slice(cut);
       record.ringSize -= cut;
     }

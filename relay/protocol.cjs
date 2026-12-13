@@ -26,6 +26,14 @@ const DIFF_VIEWS = new Set(['uncommitted', 'unpushed', 'branch']);
 const MAX_TERMINAL_INPUT = 64 * 1024;
 const MAX_COMMIT_MESSAGE = 100_000;
 
+/** True when cutting `text` at `index` would split a surrogate pair (one emoji) in two. */
+function splitsPair(text, index) {
+  if (index <= 0 || index >= text.length) return false;
+  const before = text.charCodeAt(index - 1);
+  const after = text.charCodeAt(index);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
 class RequestError extends Error {
   constructor(message, code = 'invalid_request') {
     super(message);
@@ -186,6 +194,6 @@ function turnsFromEvents(events) {
 }
 
 module.exports = {
-  PROTOCOL_VERSION, MAX_LINE_BYTES, ID_PATTERN, VERSION_PATTERN, FEATURES, TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, MAX_COMMIT_MESSAGE, RequestError, LineReader,
+  PROTOCOL_VERSION, MAX_LINE_BYTES, ID_PATTERN, VERSION_PATTERN, FEATURES, TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, MAX_COMMIT_MESSAGE, RequestError, LineReader, splitsPair,
   parseRequest, turnFromStarted, settledStatus, settledState, applyEvent, turnsFromEvents,
 };
