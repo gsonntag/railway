@@ -1,0 +1,297 @@
+// Reaches a remote host's relay through the system `ssh` program, so the user's
+// ~/.ssh/config, keys, agent and known_hosts apply. ssh is always started with an argument
+// array, never through a local shell, and runs non-interactively: password, two-factor and
+// unknown-host prompts are never answered here. Railyard stores only the alias.
+const { spawn } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const { RelayClient, RelayError } = require('../relay/client.cjs');
+const { VERSION_PATTERN } = require('../relay/protocol.cjs');
+const { isSupportedVersion } = require('../runner/pi-runner.cjs');
+
+const ALIAS_PATTERN = /^[A-Za-z0-9._@:-]{1,253}$/u;
+const SSH_OPTIONS = ['-T', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=20'];
+const MIN_NODE = [22, 13, 0];
+const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
+const CHECK_TIMEOUT_MS = 45_000;
+const UPLOAD_TIMEOUT_MS = 120_000;
+
+// Rejects anything but a plain SSH alias or user@host before ssh runs. A leading "-" would
+// be read by ssh as an option.
+function validateAlias(alias) {
+  if (typeof alias !== 'string' || !ALIAS_PATTERN.test(alias) || alias.startsWith('-')) {
+    throw new HostError('Enter an SSH host alias or user@host, using only letters, digits and . _ @ : -', 'invalid_alias');
+  }
+  return alias;
+}
+
+class HostError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
+
+// Directories ssh's non-interactive PATH often misses (Homebrew, ~/.local/bin, Pi's own).
+// The relay wrapper adds the same ones, so the check and the relay find the same programs.
+const EXTRA_PATH = '$HOME/.pi/agent/bin:$HOME/.local/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin';
+
+// Sent on stdin to `sh -s`. Prints key=value lines and nothing from the user's files.
+const CHECK_SCRIPT = `
+PATH="$PATH:${EXTRA_PATH}"; export PATH
+os=$(uname -s 2>/dev/null); echo "os=$os"
+echo "arch=$(uname -m 2>/dev/null)"
+if [ "$os" = Darwin ]; then echo "osVersion=macOS $(sw_vers -productVersion 2>/dev/null)";
+elif [ -r /etc/os-release ]; then echo "osVersion=$(. /etc/os-release && echo "$PRETTY_NAME")"; fi
+if command -v node >/dev/null 2>&1; then echo "node=$(node --version 2>/dev/null | head -n 1)"; else echo "node="; fi
+if command -v pi >/dev/null 2>&1; then echo "pi=$(pi --version 2>/dev/null | head -n 1)"; else echo "pi="; fi
+echo "relay=$(cat "$HOME/.railyard/relay/current/VERSION" 2>/dev/null | head -n 1)"
+if [ "$os" = Linux ]; then
+  echo "killUserProcesses=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)"
+  echo "linger=$(loginctl show-user "$(id -u)" --property=Linger --value 2>/dev/null)"
+fi
+`;
+
+// Run as `sh -c '<this>' railyard-upload <version>`: writes the uploaded relay to a .partial file.
+const UPLOAD_COMMAND = `sh -c 'umask 077 && d="$HOME/.railyard/relay/$1" && mkdir -p "$d" && cat > "$d/railyard-relay.cjs.partial"' railyard-upload`;
+
+// Sent on stdin to `sh -s -- <version> <sha256>`. Checks the upload's SHA-256 on the host,
+// deletes it on a mismatch, otherwise moves it into place and points "current" at it with
+// one rename, so a failed update never touches the previous version.
+const FINALIZE_SCRIPT = `
+umask 077
+PATH="$PATH:${EXTRA_PATH}"; export PATH
+version=$1; expected=$2
+base="$HOME/.railyard/relay"; dir="$base/$version"; partial="$dir/railyard-relay.cjs.partial"
+actual=$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex"))' "$partial" 2>/dev/null) || actual=
+if [ "$actual" != "$expected" ]; then rm -f "$partial"; echo "result=checksum"; exit 0; fi
+mv -f "$partial" "$dir/railyard-relay.cjs" || { echo "result=failed"; exit 0; }
+cat > "$dir/railyard-relay" <<'WRAPPER'
+#!/bin/sh
+PATH="$PATH:${EXTRA_PATH}"; export PATH
+exec node "$(dirname "$0")/railyard-relay.cjs" "$@"
+WRAPPER
+chmod 700 "$dir/railyard-relay"
+echo "$version" > "$dir/VERSION"
+ln -s "$version" "$base/current.new.$$" && node -e 'require("fs").renameSync(process.argv[1], process.argv[2])' "$base/current.new.$$" "$base/current" || { rm -f "$base/current.new.$$"; echo "result=failed"; exit 0; }
+echo "result=ok"
+`;
+
+const CONNECT_COMMAND = '~/.railyard/relay/current/railyard-relay connect';
+
+function sshArgs(alias, remoteCommand, configFile) {
+  return [...SSH_OPTIONS, ...(configFile ? ['-F', configFile] : []), '--', validateAlias(alias), remoteCommand];
+}
+
+// Turns an ssh failure into a message that says what to run. Raw ssh output is never shown.
+function sshFailure(alias, stderr) {
+  const text = String(stderr);
+  if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|No (?:ED25519|RSA|ECDSA)? ?host key is known/iu.test(text)) {
+    return new HostError(`${alias}'s host key is not trusted on this computer yet. Run "ssh ${alias}" once in a terminal to check and accept it, then retry.`, 'host_key');
+  }
+  if (/Permission denied|Too many authentication failures|no matching host key type/iu.test(text)) {
+    return new HostError(`${alias} did not accept Railyard's SSH sign-in. Railyard uses your SSH keys and agent only, without passwords or two-factor prompts. Run "ssh ${alias}" in a terminal and set up key access, then retry.`, 'auth');
+  }
+  return new HostError(`Railyard could not reach ${alias}. Check the host name and your network, and that "ssh ${alias}" works in a terminal, then retry.`, 'unreachable');
+}
+
+function parseKeyValues(text) {
+  const result = {};
+  for (const line of String(text).split('\n')) {
+    const match = /^([A-Za-z]{1,32})=(.{0,200})$/u.exec(line.trim());
+    if (match) result[match[1]] = match[2].replace(/[^\x20-\x7e]/gu, '').trim();
+  }
+  return result;
+}
+
+function nodeVersion(value) {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/u.exec(value ?? '');
+  return match ? match.slice(1).map(Number) : null;
+}
+
+function atLeast(version, minimum) {
+  for (let index = 0; index < 3; index++) {
+    if (version[index] !== minimum[index]) return version[index] > minimum[index];
+  }
+  return true;
+}
+
+// Interprets the host check. Returns the facts to show, or throws a HostError naming the fix.
+function checkFacts(alias, values) {
+  const facts = { os: values.os, osVersion: values.osVersion, arch: values.arch, node: values.node, pi: values.pi, relay: values.relay };
+  if (values.os !== 'Linux' && values.os !== 'Darwin') {
+    throw new HostError(`${alias} is not a Linux or macOS machine. Railyard's relay supports only those.`, 'unsupported_os');
+  }
+  const node = nodeVersion(values.node);
+  if (!node) throw new HostError(`Node.js was not found on ${alias} in a non-interactive SSH session. Install Node.js 22.13 or newer there, and check that "ssh ${alias} node --version" prints it.`, 'node_missing');
+  if (!atLeast(node, MIN_NODE)) throw new HostError(`${alias} has Node.js ${values.node}, and Railyard's relay needs 22.13 or newer. Update Node.js there, and check that "ssh ${alias} node --version" prints the new version.`, 'node_old');
+  if (!values.pi) throw new HostError(`Pi was not found on ${alias}. Install Pi there, and check that "ssh ${alias} pi --version" works.`, 'pi_missing');
+  if (!isSupportedVersion(values.pi)) throw new HostError(`${alias} has Pi ${values.pi}, and Railyard needs Pi 1.9.1 or newer. Update Pi there, then retry.`, 'pi_old');
+  if (values.killUserProcesses === 'b true' && values.linger !== 'yes') {
+    throw new HostError(`${alias} stops your processes when you log out, so remote work would stop whenever Railyard disconnects. Run "loginctl enable-linger" on ${alias}, then retry.`, 'linger');
+  }
+  return facts;
+}
+
+class SshHost extends EventEmitter {
+  // relay: { source, version, sha256 } of the bundled relay.
+  constructor({ id, alias, relay, sshPath = 'ssh', configFile = process.env.RAILYARD_SSH_CONFIG || undefined, env = process.env }) {
+    super();
+    this.id = id;
+    this.alias = validateAlias(alias);
+    this.relay = relay;
+    this.sshPath = sshPath;
+    this.configFile = configFile;
+    this.env = env;
+    this.client = null;
+    this.child = null;
+    this.facts = null;
+    this.hello = null;
+  }
+
+  run(remoteCommand, input, timeout = CHECK_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.sshPath, sshArgs(this.alias, remoteCommand, this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: this.env, windowsHide: true });
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new HostError(`${this.alias} did not answer in time. Check that "ssh ${this.alias}" works in a terminal, then retry.`, 'timeout')); }, timeout);
+      child.stdout.on('data', (chunk) => { if (stdout.length < 65_536) stdout += chunk; });
+      child.stderr.on('data', (chunk) => { if (stderr.length < 65_536) stderr += chunk; });
+      child.on('error', () => { clearTimeout(timer); reject(new HostError('Railyard could not run ssh. Install OpenSSH on this computer, then retry.', 'no_ssh')); });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 255) reject(sshFailure(this.alias, stderr));
+        else resolve({ code, stdout });
+      });
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    });
+  }
+
+  // The short check: OS, architecture, Node, Pi and the installed relay version.
+  async check() {
+    const { stdout } = await this.run('sh -s', CHECK_SCRIPT);
+    this.facts = checkFacts(this.alias, parseKeyValues(stdout));
+    return this.facts;
+  }
+
+  // Uploads the bundled relay when the host has none or a different version.
+  async install() {
+    if (this.facts?.relay === this.relay.version) return { uploaded: false };
+    const { version, sha256, source } = this.relay;
+    if (!VERSION_PATTERN.test(version) || !SHA256_PATTERN.test(sha256)) throw new HostError('Railyard’s bundled relay is invalid. Reinstall Railyard.', 'bundle');
+    const upload = await this.run(`${UPLOAD_COMMAND} ${version}`, source, UPLOAD_TIMEOUT_MS);
+    if (upload.code !== 0) throw new HostError(`Railyard could not copy its relay to ${this.alias}. Check that your home folder there is writable, then retry.`, 'upload');
+    const { stdout } = await this.run(`sh -s -- ${version} ${sha256}`, FINALIZE_SCRIPT);
+    const result = parseKeyValues(stdout).result;
+    if (result === 'checksum') throw new HostError(`The relay copied to ${this.alias} was damaged in transfer and was deleted. The previous relay was kept. Retry to copy it again.`, 'checksum');
+    if (result !== 'ok') throw new HostError(`Railyard could not install its relay on ${this.alias}. Check that your home folder there is writable, then retry.`, 'install');
+    this.facts = { ...this.facts, relay: version };
+    return { uploaded: true };
+  }
+
+  // Check, install if needed, then open the relay connection and say hello.
+  async connect() {
+    await this.check();
+    const installed = await this.install();
+    let hello;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        hello = await this.open();
+        break;
+      } catch (error) {
+        // An idle relay of another version exits so the installed one starts. Try once more.
+        if (error instanceof RelayError && error.restarting && attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          continue;
+        }
+        throw error;
+      }
+    }
+    const runtime = await this.verifyPi();
+    return { ...installed, hello, facts: this.facts, runtime };
+  }
+
+  // Pi on the host must have models in scope and be signed in for at least the first of them.
+  async verifyPi() {
+    const runtime = await this.request('inspect', {}, CHECK_TIMEOUT_MS);
+    if (runtime?.status !== 'ready' || !runtime.models?.length) {
+      throw new HostError(runtime?.status === 'no-models'
+        ? `Pi on ${this.alias} has no models in its current scope. Enable models in Pi there, then retry.`
+        : `Pi on ${this.alias} is not ready. Check that "ssh ${this.alias} pi --version" works, then retry.`, 'pi_not_ready');
+    }
+    const auth = await this.request('check_auth', { modelId: runtime.models[0].id }, CHECK_TIMEOUT_MS);
+    if (auth?.status !== 'ready') {
+      throw new HostError(`Pi on ${this.alias} is not signed in. Run "ssh ${this.alias}", start pi and sign in with /login (or add an API key), then retry.`, 'pi_signin');
+    }
+    this.runtime = runtime;
+    return runtime;
+  }
+
+  open() {
+    this.close();
+    const child = spawn(this.sshPath, sshArgs(this.alias, CONNECT_COMMAND, this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: this.env, windowsHide: true });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { if (stderr.length < 65_536) stderr += chunk; });
+    child.stdin.on('error', () => {});
+    const client = new RelayClient(child.stdout, child.stdin);
+    this.child = child;
+    this.client = client;
+    let exitCode = null;
+    const exited = new Promise((resolve) => child.on('close', (code) => { exitCode = code; resolve(code); }));
+    child.on('error', () => client.close(new HostError('Railyard could not run ssh. Install OpenSSH on this computer, then retry.', 'no_ssh')));
+    exited.then(() => client.close());
+    client.on('event', (event) => this.emit('event', event));
+    client.once('close', (error) => {
+      if (this.client === client) {
+        this.client = null;
+        this.child = null;
+        this.hello = null;
+        this.emit('close', error);
+      }
+    });
+    return client.hello(this.relay.version, CHECK_TIMEOUT_MS).then((hello) => {
+      if (hello.protocol !== require('../relay/protocol.cjs').PROTOCOL_VERSION) throw new HostError('The relay answered with an unexpected protocol.', 'protocol');
+      this.hello = hello;
+      return hello;
+    }, async (error) => {
+      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      this.close();
+      if (exitCode === 255) throw sshFailure(this.alias, stderr);
+      throw this.relayFailure(error);
+    });
+  }
+
+  relayFailure(error) {
+    if (error instanceof RelayError) {
+      if (error.restarting) return error; // connect() retries once the old relay has exited.
+      if (error.code === 'incompatible_protocol') return new HostError(`This host's relay is finishing work on an older version. Railyard will use the new relay once that work is done. ${error.message}`, 'relay_busy_old');
+      if (error.code === 'insecure_folder') return new HostError(`The relay folder on ${this.alias} can be read by other users, so the relay will not start. ${error.message}`, 'insecure_folder');
+      if (error.code === 'relay_unavailable') return new HostError(`The relay on ${this.alias} did not start. See ~/.railyard/relay/relay.log there.`, 'relay_unavailable');
+    }
+    if (error instanceof HostError) return error;
+    return new HostError(`Railyard lost its connection to ${this.alias}. Retry to reconnect.`, 'closed');
+  }
+
+  request(type, params, timeout) {
+    if (!this.client) return Promise.reject(new HostError(`Railyard is not connected to ${this.alias}.`, 'disconnected'));
+    return this.client.request(type, params, timeout);
+  }
+
+  get connected() {
+    return Boolean(this.client && this.hello);
+  }
+
+  close() {
+    const { child, client } = this;
+    this.client = null;
+    this.child = null;
+    this.hello = null;
+    if (child) {
+      child.stdin.destroy();
+      child.kill('SIGTERM');
+    }
+    client?.close();
+  }
+}
+
+module.exports = { SshHost, HostError, validateAlias, sshArgs, sshFailure, checkFacts, parseKeyValues, SSH_OPTIONS, CONNECT_COMMAND };

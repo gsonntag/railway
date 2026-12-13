@@ -21,6 +21,9 @@ up)
     docker exec "$name" systemctl is-active --quiet ssh 2>/dev/null && break
     sleep 0.5
   done
+  # Always use this checkout's fake Pi.
+  docker cp "$(dirname "$0")/../fake-pi.cjs" "$name:/usr/local/bin/pi" >/dev/null
+  docker exec "$name" chmod 755 /usr/local/bin/pi
   if [ "$kill" = kill ]; then
     docker exec "$name" sh -c 'mkdir -p /etc/systemd/logind.conf.d && printf "[Login]\nKillUserProcesses=yes\n" > /etc/systemd/logind.conf.d/kill.conf && systemctl restart systemd-logind'
   fi

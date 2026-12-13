@@ -8,7 +8,8 @@
 // The first request on a connection must be `hello`.
 const PROTOCOL_VERSION = 1;
 const MAX_LINE_BYTES = 1024 * 1024;
-const ID_PATTERN = /^[\w-]{1,80}$/u;
+// Session and turn IDs follow Pi's --session-id rule.
+const ID_PATTERN = /^[A-Za-z0-9](?:[\w-]{0,78}[A-Za-z0-9])?$/u;
 const REQUEST_ID_PATTERN = /^[\w-]{1,64}$/u;
 const VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9a-f]{12})?$/u;
 const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);

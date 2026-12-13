@@ -84,8 +84,9 @@ async function catchUp(sessionId, first) {
     else process.kill(first.child.pid, 'SIGSTOP');
     await sleep(9_000);
     if (scenario === 'network') {
-      await new Promise((resolve) => first.child.once('exit', resolve)); // ssh notices the lost connection.
+      if (first.child.exitCode === null && first.child.signalCode === null) await new Promise((resolve) => first.child.once('exit', resolve)); // ssh notices the lost connection.
       execFileSync('docker', ['network', 'connect', '--ip', process.env.RAILYARD_TEST_IP, 'railyard-test-net', container]);
+      await waitFor(() => { try { remote('true'); return true; } catch { return false; } });
     } else {
       process.kill(first.child.pid, 'SIGCONT');
       await sleep(500);

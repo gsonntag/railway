@@ -1,0 +1,82 @@
+#!/usr/bin/env node
+// A stand-in for the system ssh, put first on PATH by tests. It records its arguments and
+// runs the requested remote command locally with `sh -c`, as sshd would, in a temporary
+// home folder per host alias: $RAILYARD_FAKE_SSH_ROOT/hosts/<alias>/home.
+//
+// The alias prefix picks a host's behaviour:
+//   unreachable*  could not resolve the host      refused*   key not accepted
+//   hostkey*      unknown host key                nonode*    no Node.js on PATH
+//   oldnode*      Node.js 20                      nopi*      no Pi on PATH
+//   oldpi*        Pi 1.8.0                        nosignin*  Pi not signed in
+//   linger*       logind KillUserProcesses=yes and no linger
+// RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads. RAILYARD_FAKE_SSH_PI is the Pi to install.
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const { join } = require('node:path');
+
+const args = process.argv.slice(2);
+const root = process.env.RAILYARD_FAKE_SSH_ROOT;
+if (!root) { process.stderr.write('fake ssh: RAILYARD_FAKE_SSH_ROOT is not set\n'); process.exit(255); }
+fs.appendFileSync(join(root, 'ssh-args.log'), `${JSON.stringify({ pid: process.pid, args })}\n`);
+
+const WITH_VALUE = new Set(['-o', '-F', '-p', '-i', '-l', '-J', '-E', '-b', '-c', '-m', '-L', '-R', '-D', '-W']);
+let index = 0;
+while (index < args.length) {
+  const arg = args[index];
+  if (arg === '--') { index++; break; }
+  if (!arg.startsWith('-')) break;
+  index += WITH_VALUE.has(arg) ? 2 : 1;
+}
+const alias = args[index];
+const command = args.slice(index + 1).join(' ');
+if (!alias || !command) { process.stderr.write('fake ssh: a host and a remote command are required\n'); process.exit(255); }
+const name = alias.replace(/^[^@]*@/u, '');
+const fail = (message) => { process.stderr.write(`${message}\r\n`); process.exit(255); };
+if (name.startsWith('unreachable')) fail(`ssh: Could not resolve hostname ${name}: Name or service not known`);
+if (name.startsWith('refused')) fail(`${alias}: Permission denied (publickey).`);
+if (name.startsWith('hostkey')) fail(`No ED25519 host key is known for ${name} and you have requested strict checking.\r\nHost key verification failed.`);
+
+const hostDir = join(root, 'hosts', name.replace(/[^\w.-]/gu, '_'));
+const home = join(hostDir, 'home');
+const bin = join(hostDir, 'bin');
+fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+fs.mkdirSync(bin, { recursive: true });
+const link = (target, file) => { try { fs.symlinkSync(target, join(bin, file)); } catch {} };
+// Basic tools only, so a host without Node really has none (this machine has /usr/bin/node).
+for (const tool of ['sh', 'cat', 'mkdir', 'mv', 'rm', 'ln', 'chmod', 'uname', 'head', 'id', 'dirname', 'env', 'sleep', 'kill', 'printf', 'echo', 'test', 'ls']) {
+  for (const dir of ['/usr/bin', '/bin']) if (fs.existsSync(join(dir, tool))) { link(join(dir, tool), tool); break; }
+}
+if (name.startsWith('oldnode')) {
+  if (!fs.existsSync(join(bin, 'node'))) fs.writeFileSync(join(bin, 'node'), '#!/bin/sh\necho v20.11.0\n', { mode: 0o755 });
+} else if (!name.startsWith('nonode')) link(process.execPath, 'node');
+if (!name.startsWith('nopi') && !fs.existsSync(join(bin, 'pi'))) {
+  fs.copyFileSync(process.env.RAILYARD_FAKE_SSH_PI || join(__dirname, 'fake-pi.cjs'), join(bin, 'pi'));
+  fs.chmodSync(join(bin, 'pi'), 0o755);
+}
+if (name.startsWith('linger')) {
+  if (!fs.existsSync(join(bin, 'busctl'))) fs.writeFileSync(join(bin, 'busctl'), '#!/bin/sh\necho "b true"\n', { mode: 0o755 });
+  if (!fs.existsSync(join(bin, 'loginctl'))) fs.writeFileSync(join(bin, 'loginctl'), '#!/bin/sh\necho no\n', { mode: 0o755 });
+}
+
+const env = {
+  HOME: home, PATH: bin, LANG: 'C',
+  RAILYARD_FAKE_SESSION_FILES: '1',
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('RAILYARD_FAKE_') || key.startsWith('RAILYARD_RELAY_'))),
+  ...(name.startsWith('oldpi') ? { RAILYARD_FAKE_VERSION: '1.8.0' } : {}),
+  ...(name.startsWith('nosignin') ? { RAILYARD_FAKE_AUTH: 'not_ready' } : {}),
+};
+const corrupt = process.env.RAILYARD_FAKE_SSH_CORRUPT === '1' && command.includes('railyard-upload');
+const child = spawn('/bin/sh', ['-c', command], { cwd: home, env, stdio: [corrupt ? 'pipe' : 'inherit', 'inherit', 'inherit'], detached: true });
+if (corrupt) {
+  let first = true;
+  process.stdin.on('data', (chunk) => {
+    if (first) { chunk = Buffer.from(chunk); chunk[chunk.length - 1] ^= 0xff; first = false; }
+    child.stdin.write(chunk);
+  });
+  process.stdin.on('end', () => child.stdin.end());
+}
+// Closing the connection ends the remote command, as sshd does.
+const hangUp = () => { try { process.kill(-child.pid, 'SIGHUP'); } catch {} try { process.kill(-child.pid, 'SIGKILL'); } catch {} process.exit(255); };
+process.on('SIGTERM', hangUp);
+process.on('SIGINT', hangUp);
+child.on('exit', (code, signal) => process.exit(code ?? (signal ? 255 : 0)));

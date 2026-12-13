@@ -63,8 +63,10 @@ async function connect({ home, script } = {}) {
     }
   }
   if (!socket) return fatal('relay_unavailable', 'The relay did not start. See ~/.railyard/relay/relay.log on this host.');
-  socket.on('error', () => process.exit(1));
-  socket.on('close', () => process.exit(0));
+  // Exit only after everything the daemon sent has been written out.
+  socket.on('error', () => process.stdout.end());
+  process.stdout.on('finish', () => process.exit(0));
+  process.stdout.on('error', () => process.exit(1));
   process.stdin.on('end', () => socket.end());
   process.stdin.pipe(socket, { end: false });
   socket.pipe(process.stdout);
