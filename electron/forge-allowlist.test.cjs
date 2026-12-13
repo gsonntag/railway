@@ -10,7 +10,10 @@ const { packagerConfig } = require('../forge.config.cjs');
 const repo = resolve(__dirname, '..');
 const packageJson = JSON.parse(fs.readFileSync(join(repo, 'package.json'), 'utf8'));
 // Read by path at runtime rather than through require().
-const RUNTIME_FILES = ['package.json', 'electron/preload.cjs', 'electron/pi-release.json', 'dist/index.html', 'dist-relay/railyard-relay.cjs', 'dist-relay/railyard-relay.json'];
+// dist-relay/node-pty: the node-pty files macOS hosts get with the relay (electron/relay-pty.cjs).
+const RELAY_PTY_FILES = ['lib/index.js', 'lib/interfaces.js', 'lib/types.js', 'lib/terminal.js', 'lib/unixTerminal.js', 'lib/utils.js', 'lib/eventEmitter2.js', 'package.json',
+  'prebuilds/darwin-arm64/pty.node', 'prebuilds/darwin-arm64/spawn-helper', 'prebuilds/darwin-x64/pty.node', 'prebuilds/darwin-x64/spawn-helper'].map((file) => `dist-relay/node-pty/${file}`);
+const RUNTIME_FILES = ['package.json', 'electron/preload.cjs', 'electron/pi-release.json', 'dist/index.html', 'dist-relay/railyard-relay.cjs', 'dist-relay/railyard-relay.json', ...RELAY_PTY_FILES];
 
 function requiredFiles(entries) {
   const seen = new Set();
@@ -39,7 +42,7 @@ function packaged(path) {
 
 test('every file the packaged app loads is in the forge allowlist', () => {
   const files = [...new Set([...requiredFiles([packageJson.main, 'electron/preload.cjs']), ...RUNTIME_FILES])];
-  for (const expected of ['electron/main.cjs', 'electron/hosts.cjs', 'electron/ssh-host.cjs', 'electron/terminal-handlers.cjs', 'runner/pi-runner.cjs', 'runner/terminal.cjs', 'runner/commit-message.cjs', 'relay/client.cjs', 'relay/protocol.cjs']) {
+  for (const expected of ['electron/main.cjs', 'electron/relay-pty.cjs', 'electron/hosts.cjs', 'electron/ssh-host.cjs', 'electron/terminal-handlers.cjs', 'runner/pi-runner.cjs', 'runner/terminal.cjs', 'runner/commit-message.cjs', 'relay/client.cjs', 'relay/protocol.cjs']) {
     assert.ok(files.includes(expected), `${expected} is found by following require()`);
   }
   const missing = files.filter((file) => !packaged(file));
@@ -67,6 +70,15 @@ test('node-pty ships only what it needs at runtime', () => {
   }
   for (const file of ['node_modules/node-pty/binding.gyp', 'node_modules/node-pty/src/unix/pty.cc', 'node_modules/node-pty/lib/unixTerminal.test.js', 'node_modules/node-pty/lib/windowsTerminal.js',
     'node_modules/node-pty/prebuilds/darwin-arm64/pty.node', 'node_modules/node-pty/build/Makefile', 'node_modules/node-pty/build/Release/obj.target/pty/src/unix/pty.o', 'node_modules/node-addon-api/package.json', 'node_modules/@xterm/xterm/lib/xterm.js']) {
+    assert.equal(packaged(file), false, `${file} is not packaged`);
+  }
+});
+
+test('the relay\'s node-pty for macOS hosts ships exactly what the relay build lists', () => {
+  const { manifest } = require('../scripts/build-relay.cjs').buildRelay().nodePty;
+  assert.deepEqual(manifest.map((file) => `dist-relay/node-pty/${file.path}`).sort(), [...RELAY_PTY_FILES].sort());
+  for (const file of ['dist-relay/node-pty/prebuilds/linux-arm64/pty.node', 'dist-relay/node-pty/prebuilds/win32-x64/pty.node', 'dist-relay/node-pty/lib/windowsTerminal.js',
+    'dist-relay/node-pty/lib/unixTerminal.test.js', 'dist-relay/node-pty/binding.gyp', 'dist-relay/railyard-relay.cjs.sha256', 'node_modules/node-pty/prebuilds/darwin-x64/pty.node']) {
     assert.equal(packaged(file), false, `${file} is not packaged`);
   }
 });

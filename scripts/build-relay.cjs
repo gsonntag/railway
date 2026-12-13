@@ -1,10 +1,14 @@
 // Bundles the relay into one CommonJS file that needs only Node's standard library:
 // dist-relay/railyard-relay.cjs, plus railyard-relay.json (version, protocol, SHA-256) and
-// railyard-relay.cjs.sha256. The version is the package version plus a hash of the bundle,
-// so any change to the relay or runner code gives a new version.
+// railyard-relay.cjs.sha256. For macOS hosts it also copies node-pty's runtime files and
+// macOS prebuilds into dist-relay/node-pty (electron/relay-pty.cjs), listed with their SHA-256s
+// in railyard-relay.json. The version is the package version plus a hash of the bundle and of
+// that node-pty pack, so any change to the relay, the runner code or node-pty gives a new
+// version.
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { collectNodePty, packNodePty } = require('../electron/relay-pty.cjs');
 
 const root = path.join(__dirname, '..');
 const MODULES = ['relay/main.cjs', 'relay/connect.cjs', 'relay/daemon.cjs', 'relay/files.cjs', 'relay/protocol.cjs', 'relay/session-log.cjs', 'relay/system.cjs', 'relay/pi-setup.cjs', 'runner/pi-runner.cjs', 'runner/pi-setup.cjs', 'runner/git.cjs', 'runner/commit-message.cjs', 'runner/terminal.cjs', 'relay/terminals.cjs', 'relay/shell-env.cjs'];
@@ -53,12 +57,16 @@ ${parts.join(',\n')}
 `;
 }
 
-function buildRelay({ version } = {}) {
+// nodePtyDir: the installed node-pty to copy from; extraPrebuilds: tests only (relay-pty.cjs).
+function buildRelay({ version, nodePtyDir = path.join(root, 'node_modules', 'node-pty'), extraPrebuilds } = {}) {
+  const files = collectNodePty(nodePtyDir, { extraPrebuilds });
+  const { manifest, pack, sha256: packSha256 } = packNodePty(files);
   const base = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-  const resolved = version ?? `${base}-${createHash('sha256').update(bundle('VERSION')).digest('hex').slice(0, 12)}`;
+  const resolved = version ?? `${base}-${createHash('sha256').update(bundle('VERSION')).update(`\nnode-pty ${packSha256}`).digest('hex').slice(0, 12)}`;
   const source = bundle(resolved);
   const sha256 = createHash('sha256').update(source).digest('hex');
-  return { version: resolved, protocol: require('../relay/protocol.cjs').PROTOCOL_VERSION, source, sha256 };
+  return { version: resolved, protocol: require('../relay/protocol.cjs').PROTOCOL_VERSION, source, sha256,
+    nodePty: { pack, sha256: packSha256, manifest, files } };
 }
 
 function writeRelay(outDir = path.join(root, 'dist-relay'), options) {
@@ -66,12 +74,21 @@ function writeRelay(outDir = path.join(root, 'dist-relay'), options) {
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, 'railyard-relay.cjs'), built.source, { mode: 0o755 });
   fs.writeFileSync(path.join(outDir, 'railyard-relay.cjs.sha256'), `${built.sha256}  railyard-relay.cjs\n`);
-  fs.writeFileSync(path.join(outDir, 'railyard-relay.json'), `${JSON.stringify({ version: built.version, protocol: built.protocol, sha256: built.sha256 }, null, 2)}\n`);
+  // Next to the bundle, as on a host, so a relay run from here (tests on a Mac) finds it too.
+  const ptyDir = path.join(outDir, 'node-pty');
+  fs.rmSync(ptyDir, { recursive: true, force: true });
+  for (const file of built.nodePty.files) {
+    fs.mkdirSync(path.dirname(path.join(ptyDir, file.path)), { recursive: true });
+    fs.writeFileSync(path.join(ptyDir, file.path), file.data, { mode: file.mode });
+    fs.chmodSync(path.join(ptyDir, file.path), file.mode);
+  }
+  const meta = { version: built.version, protocol: built.protocol, sha256: built.sha256, nodePty: { sha256: built.nodePty.sha256, files: built.nodePty.manifest } };
+  fs.writeFileSync(path.join(outDir, 'railyard-relay.json'), `${JSON.stringify(meta, null, 2)}\n`);
   return built;
 }
 
 module.exports = { buildRelay, writeRelay };
 if (require.main === module) {
   const built = writeRelay();
-  console.log(`Built relay ${built.version} (protocol ${built.protocol}) → dist-relay/railyard-relay.cjs`);
+  console.log(`Built relay ${built.version} (protocol ${built.protocol}) → dist-relay/railyard-relay.cjs, with node-pty for macOS hosts (${built.nodePty.pack.length} bytes)`);
 }

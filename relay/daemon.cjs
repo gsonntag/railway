@@ -58,7 +58,8 @@ class RelayRunner extends PiRunner {
 class RelayDaemon {
   // shellEnv: resolve the user's login shell environment for Pi when the daemon starts (host
   // setup, "Pi's environment"). On by default for the real daemon process.
-  constructor({ home, env = process.env, idleExitMs, piIdleMs, followStdio = false, onExit = (code) => process.exit(code), terminalBackend, shellEnv = followStdio } = {}) {
+  // script: the relay bundle's path, next to which a macOS host has node-pty (relay/terminals.cjs).
+  constructor({ home, env = process.env, idleExitMs, piIdleMs, followStdio = false, onExit = (code) => process.exit(code), terminalBackend, shellEnv = followStdio, script = null } = {}) {
     this.paths = relayPaths(home);
     this.idleExitMs = idleExitMs ?? envMs('RAILYARD_RELAY_IDLE_EXIT_MS', 30 * MINUTE);
     this.piIdleMs = piIdleMs ?? envMs('RAILYARD_RELAY_PI_IDLE_MS', 15 * MINUTE);
@@ -81,7 +82,7 @@ class RelayDaemon {
     this.clients = new Set();
     this.state = new Map(); // sessionId → { busy, pending, piTimer }
     this.terminals = new RelayTerminals({
-      env, ...(terminalBackend ? { backend: terminalBackend } : {}),
+      env, script, ...(terminalBackend ? { backend: terminalBackend } : {}),
       send: (client, message) => this.send(client, message),
       onChange: () => this.scheduleIdleExit(),
       log: (text) => this.log(text),

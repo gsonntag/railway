@@ -157,12 +157,15 @@ app.on('before-quit', (event) => {
 // If Railyard exits without the shutdown above, no shell is left behind.
 process.on('exit', () => terminals?.killAllSync());
 
-// The relay Railyard installs on remote hosts, built into dist-relay/ by npm run build.
+// The relay Railyard installs on remote hosts, built into dist-relay/ by npm run build, with the
+// node-pty macOS hosts get next to it (null when missing or changed: a macOS host then gets a
+// "reinstall Railyard" message, other hosts are unaffected).
 function bundledRelay() {
   try {
     const dir = join(app.getAppPath(), 'dist-relay');
     const meta = JSON.parse(readFileSync(join(dir, 'railyard-relay.json'), 'utf8'));
-    return { version: meta.version, sha256: meta.sha256, source: readFileSync(join(dir, 'railyard-relay.cjs')) };
+    const nodePty = require('./relay-pty.cjs').readNodePty(join(dir, 'node-pty'), meta.nodePty);
+    return { version: meta.version, sha256: meta.sha256, source: readFileSync(join(dir, 'railyard-relay.cjs')), nodePty };
   } catch {
     return null;
   }

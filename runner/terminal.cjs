@@ -1,9 +1,11 @@
 // Terminals: a login shell in a PTY per terminal, with batched output and flow control.
 // Used by Electron main for local terminals and by the relay for remote ones. The PTY backend
 // is pluggable: main uses node-pty, loaded lazily so nothing native is loaded until a terminal
-// opens; the relay, a single file with no native code, uses the system `script` command
-// (scriptBackend, see docs/side-panel-plan.md "T6 PTY decision"). Terminal input and output are
-// never logged or written anywhere.
+// opens; the relay, a single file with no native code, uses the system `script` command on
+// Linux (scriptBackend, see docs/side-panel-plan.md "T6 PTY decision") and, on macOS, where BSD
+// `script` refuses a pipe as its input, the node-pty Railyard installs next to it
+// (relay/terminals.cjs relayTerminalBackend). Terminal input and output are never logged or
+// written anywhere.
 const { execFile, spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { accessSync, constants } = require('node:fs');
@@ -21,16 +23,32 @@ const KILL_GRACE_MS = 500;
 const TERMINAL_ID = /^[A-Za-z0-9_-]{22}$/u;
 
 // Kept out of a literal require() so the relay bundler, which bundles only what it can see,
-// never tries to bundle the native module. The relay never uses this backend.
+// never tries to bundle the native module.
 const NODE_PTY = 'node-pty';
 
-/** The default backend: node-pty, loaded on first use. */
-function nodePtyBackend() {
+/**
+ * The default backend: node-pty, loaded on first use. Main loads the package; the relay on a
+ * macOS host passes modulePath, the absolute path of the node-pty folder Railyard installed
+ * next to it (electron/relay-pty.cjs), since BSD `script` can't run there.
+ */
+function nodePtyBackend({ modulePath = null } = {}) {
   let pty;
+  const load = () => {
+    if (pty) return pty;
+    if (!modulePath) return (pty = require(NODE_PTY));
+    try {
+      pty = require('node:module').createRequire(__filename)(modulePath);
+    } catch (error) {
+      const reason = String(error?.message ?? error).split('\n')[0].slice(0, 300);
+      throw new Error(`Terminals need node-pty on this host, and the copy Railyard installed with its relay (${modulePath}) could not be loaded: ${reason}. Remove Railyard from this host (in the host's settings), then connect again to reinstall it.`);
+    }
+    return pty;
+  };
   return {
+    name: 'node-pty',
+    modulePath,
     spawn(file, args, { cwd, env, cols, rows }) {
-      pty ??= require(NODE_PTY);
-      const child = pty.spawn(file, args, { name: 'xterm-256color', cwd, env, cols, rows, encoding: 'utf8' });
+      const child = load().spawn(file, args, { name: 'xterm-256color', cwd, env, cols, rows, encoding: 'utf8' });
       return {
         pid: child.pid,
         ttyName: typeof child.ptsName === 'string' ? child.ptsName : '',
@@ -71,6 +89,7 @@ const READY_TIMEOUT_MS = 5_000;
  */
 function scriptBackend({ platform = process.platform, ps = runPs, script, stty } = {}) {
   return {
+    name: 'script',
     spawn(file, args, { cwd, env, cols, rows }) {
       if (args.some((arg) => arg !== '-l')) throw new Error('The script backend starts a shell with -l or no arguments.');
       const scriptPath = script ?? findProgram('script', env);

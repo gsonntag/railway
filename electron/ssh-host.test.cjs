@@ -1,13 +1,16 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const { tmpdir } = require('node:os');
 const { dirname, join } = require('node:path');
 const { test } = require('node:test');
 const { SshHost, HostError, validateAlias, SSH_OPTIONS, connectCommand } = require('./ssh-host.cjs');
-const { makeSshFixture, buildRelay } = require('../tests/ssh-helpers.cjs');
+const { makeSshFixture, buildRelay, testRelay } = require('../tests/ssh-helpers.cjs');
 
 const MODEL = 'test/test-model';
-const uploads = (calls) => calls.filter((args) => args.at(-1).includes('railyard-upload'));
+// Relay uploads; a macOS host also gets node-pty's (railyard-upload-pty), counted apart.
+const uploads = (calls) => calls.filter((args) => / railyard-upload \S+$/u.test(args.at(-1)));
+const ptyUploads = (calls) => calls.filter((args) => / railyard-upload-pty \S+$/u.test(args.at(-1)));
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const waitFor = async (check, timeout = 8_000) => {
   const start = Date.now();
@@ -41,8 +44,9 @@ test('R4.1: adding a fresh host installs the relay and reaches ready, with exact
     assert.deepEqual(args.slice(SSH_OPTIONS.length, SSH_OPTIONS.length + 2), ['--', 'dev@fresh-box'], 'the alias follows --, as one argument');
     assert.equal(args.length, SSH_OPTIONS.length + 3, 'one fixed remote command');
   }
+  // Fake hosts are macOS hosts when the tests run on a Mac: node-pty is uploaded there too.
   assert.deepEqual(calls.map((args) => args.at(-1).split(' ')[0] === 'sh' ? args.at(-1).split(' ').slice(0, 2).join(' ') : args.at(-1)), [
-    'sh -s', 'sh -c', 'sh -s', 'sh -c',
+    'sh -s', 'sh -c', ...(process.platform === 'darwin' ? ['sh -c'] : []), 'sh -s', 'sh -c',
   ]);
   // The relay runs with the absolute path of the Node.js the check found (H2), not "node".
   assert.equal(calls.at(-1).at(-1), connectCommand(join(fixture.root, 'hosts', 'fresh-box', 'bin', 'node'), join(fixture.root, 'hosts', 'fresh-box', 'bin', 'pi')));
@@ -72,6 +76,97 @@ test('R4.2: reconnecting to a host with the current relay version uploads nothin
   assert.equal(result.uploaded, false);
   assert.equal(before, 1);
   assert.equal(uploads(fixture.sshCalls()).length, 1, 'no second upload');
+});
+
+// macOS hosts (BSD `script` can't run the relay's terminals there) get node-pty next to the
+// relay, checked file by file, once per relay version.
+test('a macOS host gets node-pty with its relay, checked and executable, and not again on reconnect', async (t) => {
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const relay = testRelay();
+  const first = host(fixture, 'darwin-box', relay);
+  const result = await first.connect();
+  first.close();
+  assert.equal(result.uploaded, true);
+  assert.equal(result.facts.os, 'Darwin');
+  assert.equal(uploads(fixture.sshCalls()).length, 1);
+  assert.equal(ptyUploads(fixture.sshCalls()).length, 1);
+  const versionDir = join(fixture.relayDir('darwin-box'), relay.version);
+  const installed = join(versionDir, 'node-pty');
+  const listed = [];
+  const walk = (dir, prefix = '') => { for (const entry of fs.readdirSync(dir, { withFileTypes: true })) entry.isDirectory() ? walk(join(dir, entry.name), `${prefix}${entry.name}/`) : listed.push(`${prefix}${entry.name}`); };
+  walk(installed);
+  assert.deepEqual(listed.sort(), relay.nodePty.manifest.map((file) => file.path).sort(), 'exactly the files in the pack');
+  for (const file of relay.nodePty.manifest) {
+    const path = join(installed, file.path);
+    assert.equal(createHash('sha256').update(fs.readFileSync(path)).digest('hex'), file.sha256, file.path);
+    assert.equal(fs.statSync(path).mode & 0o777, file.path.endsWith('/spawn-helper') ? 0o755 : 0o644, file.path);
+  }
+  for (const arch of ['darwin-arm64', 'darwin-x64']) assert.equal(fs.statSync(join(installed, 'prebuilds', arch, 'spawn-helper')).mode & 0o777, 0o755);
+  assert.deepEqual(fs.readdirSync(versionDir).filter((name) => name.includes('partial') || name.endsWith('.new')), [], 'no upload left behind');
+
+  // Reconnecting: the host has this relay version, so nothing is uploaded, node-pty included.
+  const second = host(fixture, 'darwin-box', relay);
+  t.after(() => second.close());
+  assert.equal((await second.connect()).uploaded, false);
+  assert.equal(uploads(fixture.sshCalls()).length, 1, 'no second relay upload');
+  assert.equal(ptyUploads(fixture.sshCalls()).length, 1, 'no second node-pty upload');
+});
+
+test('a Linux host gets no node-pty', async (t) => {
+  if (process.platform === 'darwin') return t.skip('fake hosts are macOS hosts on a Mac');
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const ssh = host(fixture, 'linux-box');
+  t.after(() => ssh.close());
+  await ssh.connect();
+  assert.equal(ptyUploads(fixture.sshCalls()).length, 0);
+  assert.equal(fs.existsSync(join(fixture.relayDir('linux-box'), fixture.relay.version, 'node-pty')), false);
+});
+
+test('a damaged node-pty upload is refused: nothing is installed and the previous relay stays current', async (t) => {
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const old = buildRelay({ version: '0.0.1-cccccccccccc' });
+  const first = host(fixture, 'darwin-damaged', old);
+  await first.connect();
+  first.close();
+  const relay = testRelay();
+  const damaged = new SshHost({ id: 'host-1', alias: 'darwin-damaged', relay, env: { ...fixture.env, RAILYARD_FAKE_SSH_CORRUPT: 'pty' } });
+  t.after(() => damaged.close());
+  await assert.rejects(damaged.connect(), (error) => {
+    assert.equal(error.code, 'checksum');
+    assert.match(error.message, /damaged in transfer twice/u);
+    return true;
+  });
+  assert.equal(ptyUploads(fixture.sshCalls()).length, 3, 'the first install, then the damaged one and its retry');
+  const relayDir = fixture.relayDir('darwin-damaged');
+  assert.equal(fs.readlinkSync(join(relayDir, 'current')), old.version);
+  const versionDir = join(relayDir, relay.version);
+  for (const name of ['node-pty', 'node-pty.new', 'node-pty.pack.partial', 'railyard-relay.cjs', 'railyard-relay.cjs.partial']) {
+    assert.equal(fs.existsSync(join(versionDir, name)), false, `${name} is not on the host`);
+  }
+  // A pack whose files don't match its manifest is refused even when the whole pack's SHA-256
+  // matches what Railyard sent (the host checks every file too).
+  const header = JSON.parse(relay.nodePty.pack.subarray(0, relay.nodePty.pack.indexOf(10)).toString('utf8'));
+  header.files[0].sha256 = '0'.repeat(64);
+  const body = relay.nodePty.pack.subarray(relay.nodePty.pack.indexOf(10) + 1);
+  const forged = Buffer.concat([Buffer.from(`${JSON.stringify(header)}\n`), body]);
+  const sha256 = createHash('sha256').update(forged).digest('hex');
+  const lying = host(fixture, 'darwin-damaged', { ...relay, nodePty: { ...relay.nodePty, pack: forged, sha256 } });
+  t.after(() => lying.close());
+  await assert.rejects(lying.connect(), (error) => error.code === 'checksum');
+  assert.equal(fs.readlinkSync(join(relayDir, 'current')), old.version);
+  assert.equal(fs.existsSync(join(versionDir, 'node-pty')), false);
+});
+
+test('a copy of Railyard without node-pty for macOS hosts says so instead of installing a relay without terminals', async (t) => {
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const ssh = host(fixture, 'darwin-nobundle', { ...fixture.relay, nodePty: null });
+  t.after(() => ssh.close());
+  await assert.rejects(ssh.connect(), (error) => error.code === 'bundle' && /node-pty/u.test(error.message));
+  assert.equal(uploads(fixture.sshCalls()).length, 0);
 });
 
 test('R4.3: a corrupted upload is deleted and reported, and the previous current stays', async (t) => {

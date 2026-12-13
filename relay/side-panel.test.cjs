@@ -1,7 +1,8 @@
 // T6: terminals and git in the relay, for sessions on a remote host. The relay runs as on a
 // host (`railyard-relay connect` as a child process, a temporary HOME with the fake Pi), and
-// once through the fake ssh with Railyard's own SshHost. Terminals use the relay's PTY backend,
-// the system `script` command.
+// once through the fake ssh with Railyard's own SshHost. Terminals use the relay's PTY backend
+// for this platform: the system `script` command on Linux, the node-pty the relay build puts
+// next to the relay on macOS.
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -348,4 +349,48 @@ test('the ring buffer is never cut between the two halves of an emoji', () => {
     terminals.remember(record, '😀');
     assert.ok(record.ring.join('').isWellFormed());
   }
+});
+
+// macOS: BSD `script` refuses a pipe as its input, so the relay there runs terminals with the
+// node-pty Railyard installed in the node-pty folder next to its script; Linux keeps `script`.
+test('the relay picks its terminal backend by platform: node-pty next to the relay on macOS, script on Linux', async (t) => {
+  const { RelayTerminals, relayTerminalBackend, terminalPlatform } = require('./terminals.cjs');
+  const darwin = relayTerminalBackend({ platform: 'darwin', script: '/home/me/.railyard/relay/1.0.0-abc/railyard-relay.cjs' });
+  assert.equal(darwin.name, 'node-pty');
+  assert.equal(darwin.modulePath, '/home/me/.railyard/relay/1.0.0-abc/node-pty');
+  assert.equal(relayTerminalBackend({ platform: 'linux', script: '/x/railyard-relay.cjs' }).name, 'script');
+  assert.equal(terminalPlatform({ RAILYARD_RELAY_TERMINAL_PLATFORM: 'darwin' }), 'darwin');
+  assert.equal(terminalPlatform({ RAILYARD_RELAY_TERMINAL_PLATFORM: 'win32' }), process.platform);
+  assert.equal(terminalPlatform({}), process.platform);
+
+  // An injected "node-pty" next to a relay script: the darwin relay loads it from there and
+  // starts the login shell with it.
+  const root = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-pty-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(join(root, 'node-pty'));
+  fs.writeFileSync(join(root, 'node-pty', 'package.json'), '{"main":"./index.js"}');
+  fs.writeFileSync(join(root, 'node-pty', 'index.js'), `exports.calls = [];
+exports.spawn = (file, args, options) => {
+  exports.calls.push({ file, args, cwd: options.cwd, cols: options.cols, rows: options.rows });
+  return { pid: 999999997, write() {}, resize() {}, pause() {}, resume() {}, kill() {}, onData() {}, onExit() {} };
+};`);
+  const terminals = new RelayTerminals({ send: () => {}, env: { PATH: '/usr/bin:/bin', HOME: root, SHELL: '/bin/sh', RAILYARD_RELAY_TERMINAL_PLATFORM: 'darwin' }, script: join(root, 'railyard-relay.cjs') });
+  assert.equal(terminals.service.backend.name, 'node-pty');
+  await terminals.open(null, 'pty-session', root, 81, 23);
+  assert.deepEqual(require(join(root, 'node-pty')).calls, [{ file: '/bin/sh', args: ['-l'], cwd: root, cols: 81, rows: 23 }]);
+  terminals.service.terminals.clear();
+  terminals.records.clear();
+  const linux = new RelayTerminals({ send: () => {}, env: { RAILYARD_RELAY_TERMINAL_PLATFORM: 'linux' }, script: join(root, 'railyard-relay.cjs') });
+  assert.equal(linux.service.backend.name, 'script');
+});
+
+test('a macOS relay whose node-pty is missing says so when a terminal opens', async (t) => {
+  const { fixture, open } = await setup(t, { RAILYARD_RELAY_TERMINAL_PLATFORM: 'darwin' });
+  fs.rmSync(join(fixture.root, 'relay-bundle', 'node-pty'), { recursive: true, force: true });
+  const one = await open();
+  await session(fixture, one, 'term-nopty');
+  await assert.rejects(one.client.request('terminal_open', { sessionId: 'term-nopty', cols: 80, rows: 24 }), (error) => {
+    assert.match(error.message, /^Terminals need node-pty on this host, and the copy Railyard installed with its relay \(.*relay-bundle\/node-pty\) could not be loaded: .+ Remove Railyard from this host/u);
+    return true;
+  });
 });

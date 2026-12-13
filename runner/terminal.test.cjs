@@ -6,6 +6,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const { TerminalService, scriptBackend, terminalProcesses, loginShell, shellEnvironment, HIGH_WATER, LOW_WATER } = require('./terminal.cjs');
+const { relayTerminalBackend } = require('../relay/terminals.cjs');
 
 const BASH = '/bin/bash';
 
@@ -304,9 +305,24 @@ test('terminalProcesses follows descendants, process groups and the terminal dev
   assert.deepEqual(result.groups.sort((a, b) => a - b), [10, 11, 15]);
 });
 
-// The relay's backend (T6): the system `script` command as the PTY, `stty` for resizes.
-test('script backend: the login shell starts in the folder, and resizing reaches tput and the shell', async (t) => {
-  const { root, service, output, waitFor, run } = fixture(t, scriptBackend());
+// The relay's backend (T6) for this platform: on Linux the system `script` command as the PTY,
+// `stty` for resizes; on macOS, where BSD `script` refuses a pipe as its input, the node-pty the
+// relay build puts next to the relay (dist-relay/node-pty, the same files a Mac host gets).
+let relayBundle;
+function relayBackend(t) {
+  if (process.platform !== 'darwin') return scriptBackend();
+  if (!relayBundle) {
+    relayBundle = mkdtempSync(join(tmpdir(), 'railyard-relay-pty-'));
+    require('../scripts/build-relay.cjs').writeRelay(relayBundle);
+    process.on('exit', () => rmSync(relayBundle, { recursive: true, force: true }));
+  }
+  const backend = relayTerminalBackend({ platform: 'darwin', script: join(relayBundle, 'railyard-relay.cjs') });
+  assert.equal(backend.name, 'node-pty');
+  return backend;
+}
+
+test('relay backend: the login shell starts in the folder, and resizing reaches tput and the shell', async (t) => {
+  const { root, service, output, waitFor, run } = fixture(t, relayBackend(t));
   const owner = 'session-a';
   const project = join(root, 'my project');
   require('node:fs').mkdirSync(project);
@@ -327,8 +343,8 @@ test('script backend: the login shell starts in the folder, and resizing reaches
   assert.equal(Number(await run(owner, terminalId, 'echo $$')), terminal.child.pid, 'pid is the shell, not script');
 });
 
-test('script backend: Ctrl-C, colors, a full-screen program, closing ends the process group, exit codes', async (t) => {
-  const { root, service, output, exits, waitFor, run } = fixture(t, scriptBackend());
+test('relay backend: Ctrl-C, colors, a full-screen program, closing ends the process group, exit codes', async (t) => {
+  const { root, service, output, exits, waitFor, run } = fixture(t, relayBackend(t));
   const owner = 'session-b';
   const { terminalId } = await service.open({ owner, cwd: root });
   await run(owner, terminalId, 'true');
@@ -348,13 +364,13 @@ test('script backend: Ctrl-C, colors, a full-screen program, closing ends the pr
   const background = Number((await run(owner, terminalId, 'sleep 1000 & echo $!')).split('\r\n').at(-1));
   const script = service.terminals.get(terminalId).child.scriptPid;
   assert.deepEqual(await service.close(owner, terminalId), { closed: true });
-  assert.ok(await gone(shell) && await gone(background) && await gone(script), 'shell, its children and script ended');
+  assert.ok(await gone(shell) && await gone(background) && (!script || await gone(script)), 'shell, its children and script ended');
   const second = (await service.open({ owner, cwd: root })).terminalId;
   service.write(owner, second, 'exit 3\r');
   assert.equal((await waitFor(() => exits.get(second), 'exit')).exitCode, 3);
 });
 
-test('script backend: a flood pauses at the high-water mark and arrives complete', async (t) => {
+test('relay backend: a flood pauses at the high-water mark and arrives complete', async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'railyard-terminal-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   let received = 0;
@@ -365,7 +381,7 @@ test('script backend: a flood pauses at the high-water mark and arrives complete
   const done = new Promise((resolve) => { finished = resolve; });
   const pendingAcks = [];
   const service = new TerminalService({
-    backend: scriptBackend(),
+    backend: relayBackend(t),
     env: { PATH: process.env.PATH, HOME: root, SHELL: '/bin/sh' },
     shell: '/bin/sh',
     emit: (owner, event) => {

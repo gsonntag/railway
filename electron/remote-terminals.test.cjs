@@ -12,7 +12,7 @@ const { RemoteTerminals } = require('./remote-terminals.cjs');
 const { createTerminalHandlers } = require('./terminal-handlers.cjs');
 const { createGitHandlers, createCommitMessageHandlers } = require('./git-handlers.cjs');
 const { createLocalHandlers } = require('./ipc-handlers.cjs');
-const { makeSshFixture } = require('../tests/ssh-helpers.cjs');
+const { makeSshFixture, testRelay } = require('../tests/ssh-helpers.cjs');
 
 const MODEL = 'test/test-model';
 const HOST = '44444444-4444-4444-8444-444444444444';
@@ -27,18 +27,19 @@ async function waitFor(check, timeout = 10_000, message = 'Timed out.') {
   }
 }
 
-async function setup(t, env = {}) {
+async function setup(t, env = {}, { alias = 'dev@term-host', relay } = {}) {
   const fixture = await makeSshFixture(env);
+  if (relay) fixture.relay = relay;
   const userData = join(fixture.root, 'userData');
   fs.mkdirSync(join(userData, 'sessions'), { recursive: true });
-  fs.writeFileSync(join(userData, 'hosts.json'), JSON.stringify({ version: 1, hosts: [{ id: HOST, kind: 'ssh', label: 'Term host', alias: 'dev@term-host', autoReconnect: false }] }));
+  fs.writeFileSync(join(userData, 'hosts.json'), JSON.stringify({ version: 1, hosts: [{ id: HOST, kind: 'ssh', label: 'Term host', alias, autoReconnect: false }] }));
   const store = new SessionStore({ dir: join(userData, 'sessions') });
   store.load();
   const localServer = new LocalServer({ env: fixture.env, executablePath: join(fixture.root, 'no-local-pi'), store, emit: () => {} });
   const registry = new HostRegistry({ dir: userData, localServer, store, relay: fixture.relay, env: fixture.env, retryBaseMs: 50, retryMaxMs: 400, idleMs: 60_000 });
   registry.load();
   t.after(async () => { await registry.close(); await fixture.cleanup(); });
-  const home = fixture.home('dev@term-host');
+  const home = fixture.home(alias);
   // A quiet prompt and a git identity in the host's home.
   fs.mkdirSync(join(home, 'work'), { recursive: true });
   fs.writeFileSync(join(home, '.bash_profile'), "PS1='$ '\nunset HISTFILE\n");
@@ -98,6 +99,29 @@ test('T6.1: a remote session terminal opens on its host, in its folder, through 
   assert.deepEqual(await handlers['terminals:close'](one.owner, terminalId), { closed: true });
   assert.equal(registry.wanted(host), false);
   assert.deepEqual(await handlers['terminals:list'](one.owner, 'remote-term'), { terminals: [] });
+});
+
+// macOS hosts: BSD `script` cannot run a terminal from the relay (its input is a pipe), so the
+// relay there runs terminals with the node-pty Railyard uploads next to it.
+test('a macOS host gets node-pty next to its relay, and its terminals run on it', async (t) => {
+  const relay = testRelay();
+  const { handlers, window, home, fixture } = await setup(t, {}, { alias: 'dev@darwin-term', relay });
+  const versionDir = join(fixture.relayDir('dev@darwin-term'), relay.version);
+  const spawnHelper = join(versionDir, 'node-pty', 'prebuilds', 'darwin-arm64', 'spawn-helper');
+  assert.equal(fs.statSync(spawnHelper).mode & 0o777, 0o755, 'spawn-helper is executable');
+  const one = window();
+  const { terminalId } = await handlers['terminals:open'](one.owner, 'remote-term', 90, 20);
+  await waitFor(() => one.text(terminalId).includes('$ '));
+  await handlers['terminals:input'](one.owner, terminalId, '[ -t 0 ] && echo "at:$(pwd):$(tput cols):tty"\r');
+  await waitFor(() => one.text(terminalId).includes(`at:${fs.realpathSync(join(home, 'work'))}:90:tty`));
+  await handlers['terminals:resize'](one.owner, terminalId, 50, 20);
+  await waitFor(async () => {
+    await handlers['terminals:input'](one.owner, terminalId, 'echo "cols:$(tput cols)"\r');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return one.text(terminalId).includes('cols:50');
+  });
+  await handlers['terminals:input'](one.owner, terminalId, 'exit 3\r');
+  await waitFor(() => one.seen(terminalId).find((event) => event.type === 'exit' && event.exitCode === 3));
 });
 
 test('T6.2 and T6.6: a remote terminal survives its window, reattaches with recent output, and two windows share it', async (t) => {

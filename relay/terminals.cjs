@@ -9,8 +9,28 @@
 // viewer; with nobody attached it runs freely into the ring buffer.
 //
 // Terminal input and output never go to relay.log, the session event log or any file.
-const { TerminalService, scriptBackend, HIGH_WATER } = require('../runner/terminal.cjs');
+const { dirname, join } = require('node:path');
+const { TerminalService, nodePtyBackend, scriptBackend, HIGH_WATER } = require('../runner/terminal.cjs');
 const { RequestError, splitsPair } = require('./protocol.cjs');
+
+// The platform terminals are made for: this machine's, unless RAILYARD_RELAY_TERMINAL_PLATFORM
+// says darwin or linux (tests: a fake macOS host on a Linux machine, tests/fake-ssh.cjs).
+function terminalPlatform(env = process.env) {
+  const forced = env.RAILYARD_RELAY_TERMINAL_PLATFORM;
+  return forced === 'darwin' || forced === 'linux' ? forced : process.platform;
+}
+
+/**
+ * The relay's PTY backend. Linux: the system `script` (no native code). macOS: BSD `script`
+ * exits at once ("tcgetattr/ioctl: Operation not supported on socket") when its input is a
+ * pipe, as the relay's is, so the relay uses the node-pty Railyard installed in the node-pty
+ * folder next to its script (electron/relay-pty.cjs). Without a script path (the relay's own
+ * modules run unbundled, in tests) it loads the node-pty package.
+ */
+function relayTerminalBackend({ platform = terminalPlatform(), script = null } = {}) {
+  if (platform === 'darwin') return nodePtyBackend({ modulePath: script ? join(dirname(script), 'node-pty') : null });
+  return scriptBackend();
+}
 
 const RING_LIMIT = 256 * 1024;
 // When the ring is cut, the cut moves on to the next line break within this many characters,
@@ -25,7 +45,7 @@ class RelayTerminals {
    * @param {() => void} options.onChange a terminal opened or ended (the daemon's idle timer)
    * @param {(text: string) => void} [options.log] lifecycle only, never content
    */
-  constructor({ send, onChange = () => {}, log = () => {}, env = process.env, backend = scriptBackend(), ringLimit = RING_LIMIT, ...serviceOptions }) {
+  constructor({ send, onChange = () => {}, log = () => {}, env = process.env, script = null, backend = relayTerminalBackend({ platform: terminalPlatform(env), script }), ringLimit = RING_LIMIT, ...serviceOptions }) {
     this.send = send;
     this.onChange = onChange;
     this.log = log;
@@ -199,4 +219,4 @@ class RelayTerminals {
   }
 }
 
-module.exports = { RelayTerminals, RING_LIMIT, MAX_TERMINALS, HIGH_WATER };
+module.exports = { RelayTerminals, relayTerminalBackend, terminalPlatform, RING_LIMIT, MAX_TERMINALS, HIGH_WATER };

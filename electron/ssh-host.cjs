@@ -10,6 +10,7 @@ const { isSupportedVersion } = require('../runner/pi-runner.cjs');
 const { NODE_CHECK_SCRIPT, NODE_INSTALL_SCRIPT, NODE_UPLOAD_COMMAND, NODE_INSTALL_TIMEOUT_MS, nodeRelease, selectNode, nodeInstallPlan, localArchive, relayCommand, validNodePath } = require('./host-node.cjs');
 const { PI_CHECK_SCRIPT, PI_INSTALL_TIMEOUT_MS, PI_BUSY_TIMEOUT_MS, piRelease, selectPi, piHostCommand, piHostInput, piInstallPlan, validPiPath } = require('./host-pi.cjs');
 const hostFixes = require('./host-fixes.cjs');
+const { UNPACK_SCRIPT } = require('./relay-pty.cjs');
 const maintenance = require('./host-maintenance.cjs');
 
 const ALIAS_PATTERN = /^[A-Za-z0-9._@:-]{1,253}$/u;
@@ -76,17 +77,33 @@ ${NODE_CHECK_SCRIPT}${PI_CHECK_SCRIPT}`;
 // Run as `sh -c '<this>' railyard-upload <version>`: writes the uploaded relay to a .partial file.
 const UPLOAD_COMMAND = `sh -c 'umask 077 && d="$HOME/.railyard/relay/$1" && mkdir -p "$d" && cat > "$d/railyard-relay.cjs.partial"' railyard-upload`;
 
-// Sent on stdin to `sh -s -- <version> <sha256> <node>`. Checks the upload's SHA-256 on the
-// host with the Node.js the setup chose, deletes it on a mismatch, otherwise moves it into
-// place and points "current" at it with one rename, so a failed update never touches the
-// previous version.
+// macOS hosts: run as `sh -c '<this>' railyard-upload-pty <version>`, writes the uploaded
+// node-pty pack (electron/relay-pty.cjs) next to the relay's .partial file.
+const PTY_UPLOAD_COMMAND = `sh -c 'umask 077 && d="$HOME/.railyard/relay/$1" && mkdir -p "$d" && cat > "$d/node-pty.pack.partial"' railyard-upload-pty`;
+
+// Sent on stdin to `sh -s -- <version> <sha256> <node> [<node-pty sha256>]`. Checks the
+// upload's SHA-256 on the host with the Node.js the setup chose, deletes it on a mismatch. On a
+// macOS host it then checks and unpacks the node-pty pack into <version>/node-pty (each file's
+// SHA-256 too, spawn-helper made executable), deleting both uploads on a mismatch. Only then
+// does it move the relay into place and point "current" at it with one rename, so a failed
+// update never touches the previous version.
 const FINALIZE_SCRIPT = `
 umask 077
 PATH="$PATH:${EXTRA_PATH}"; export PATH
-version=$1; expected=$2; node=$3
+version=$1; expected=$2; node=$3; pty=$4
 base="$HOME/.railyard/relay"; dir="$base/$version"; partial="$dir/railyard-relay.cjs.partial"
 actual=$("$node" -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex"))' "$partial" 2>/dev/null) || actual=
-if [ "$actual" != "$expected" ]; then rm -f "$partial"; echo "result=checksum"; exit 0; fi
+if [ "$actual" != "$expected" ]; then rm -f "$partial" "$dir/node-pty.pack.partial"; echo "result=checksum"; exit 0; fi
+if [ -n "$pty" ]; then
+  "$node" - "$dir/node-pty.pack.partial" "$pty" "$dir/node-pty" >/dev/null 2>&1 <<'UNPACK'
+${UNPACK_SCRIPT}
+UNPACK
+  case $? in
+    0) ;;
+    3) rm -f "$partial"; echo "result=checksum"; exit 0;;
+    *) rm -f "$partial"; echo "result=failed"; exit 0;;
+  esac
+fi
 mv -f "$partial" "$dir/railyard-relay.cjs" || { echo "result=failed"; exit 0; }
 cat > "$dir/railyard-relay" <<'WRAPPER'
 #!/bin/sh
@@ -483,17 +500,26 @@ class SshHost extends EventEmitter {
     return this.pi;
   }
 
-  // Uploads the bundled relay when the host has none or a different version.
+  // Uploads the bundled relay when the host has none or a different version. A macOS host also
+  // gets node-pty next to it (electron/relay-pty.cjs), whose terminals can't use `script`.
   async install() {
     if (this.facts?.relay === this.relay.version) return { uploaded: false };
     const { version, sha256, source } = this.relay;
     if (!VERSION_PATTERN.test(version) || !SHA256_PATTERN.test(sha256)) throw new HostError('Railyard’s bundled relay is invalid. Reinstall Railyard.', 'bundle');
+    const pty = this.facts?.os === 'Darwin' ? this.relay.nodePty : null;
+    if (this.facts?.os === 'Darwin' && (!Buffer.isBuffer(pty?.pack) || !SHA256_PATTERN.test(pty.sha256 ?? ''))) {
+      throw new HostError('This copy of Railyard is missing the terminal support it installs on macOS hosts (node-pty). Reinstall Railyard.', 'bundle');
+    }
     // H6: a copy damaged in transfer is deleted on the host and copied once more by itself.
     let result;
     for (let attempt = 0; attempt < 2; attempt++) {
       const upload = await this.run(`${UPLOAD_COMMAND} ${version}`, source, UPLOAD_TIMEOUT_MS);
       if (upload.code !== 0) throw new HostError(`Railyard could not copy its relay to ${this.alias}. Check that your home folder there is writable, then retry.`, 'upload');
-      const { stdout } = await this.run(`sh -s -- ${version} ${sha256} '${this.nodePath()}'`, FINALIZE_SCRIPT);
+      if (pty) {
+        const ptyUpload = await this.run(`${PTY_UPLOAD_COMMAND} ${version}`, pty.pack, UPLOAD_TIMEOUT_MS);
+        if (ptyUpload.code !== 0) throw new HostError(`Railyard could not copy its relay to ${this.alias}. Check that your home folder there is writable, then retry.`, 'upload');
+      }
+      const { stdout } = await this.run(`sh -s -- ${version} ${sha256} '${this.nodePath()}'${pty ? ` ${pty.sha256}` : ''}`, FINALIZE_SCRIPT);
       result = parseKeyValues(stdout).result;
       if (result !== 'checksum') break;
     }

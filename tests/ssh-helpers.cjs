@@ -81,6 +81,15 @@ function makePiDist(dir, { version = '1.99.0', corrupt = false, corruptDep = fal
   return pathToFileURL(dir).href.replace(/\/?$/u, '/');
 }
 
+// The relay with its node-pty for macOS hosts. On a Linux test machine a fake macOS host
+// (tests/fake-ssh.cjs darwin*) runs the relay with this machine's Node.js, which can't load a
+// macOS pty.node, so the upload also carries this machine's own node-pty build.
+function testRelay(options = {}) {
+  const ownBuild = join(__dirname, '..', 'node_modules', 'node-pty', 'build', 'Release');
+  const extraPrebuilds = process.platform === 'linux' ? { [`linux-${process.arch}`]: ownBuild } : {};
+  return buildRelay({ extraPrebuilds, ...options });
+}
+
 async function makeSshFixture(extraEnv = {}) {
   const root = await mkdtemp(join(tmpdir(), 'railyard-ssh-'));
   const bin = join(root, 'bin');
@@ -132,4 +141,4 @@ function findPidFiles(dir) {
   return found;
 }
 
-module.exports = { makeSshFixture, makeNodeDist, makePiDist, buildRelay, FAKE_DEP };
+module.exports = { makeSshFixture, makeNodeDist, makePiDist, buildRelay, testRelay, FAKE_DEP };

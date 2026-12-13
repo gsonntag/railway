@@ -60,6 +60,8 @@
 //                 Node.js in look like another user's
 //   relaystuck*   the relay daemon can't start: ~/.railyard/relay/relay.sock is a folder
 //   nopi-nospace* Node.js but no Pi, and 10 MB free     nonode-riscv*  a riscv64 CPU, no Node.js
+//   darwin*       a macOS host (uname -s says Darwin, BSD `script` refuses a pipe): terminals
+//                 need the node-pty Railyard uploads with the relay there
 // Sign-in (H5):
 //   password-only* refuses keys ("Permission denied (publickey,password)") until ssh-copy-id
 //                 has added one: then ~/.ssh/authorized_keys exists in its home and it connects
@@ -69,7 +71,7 @@
 // the host's ~/.ssh/authorized_keys. Run as ssh-add, "-l" exits 0 (keys), 1 (an empty agent)
 // or 2 (no agent) for RAILYARD_FAKE_SSH_AGENT=keys|empty|none (default none). ssh -G names
 // the identity file $RAILYARD_FAKE_SSH_ROOT/keys/id_ed25519.
-// RAILYARD_FAKE_SSH_DOWN=<name,...> makes those hosts unreachable, as does a file $RAILYARD_FAKE_SSH_ROOT/down-<name> while it exists. RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads; RAILYARD_FAKE_SSH_STDIN_LOG=1 records stdin. RAILYARD_FAKE_SSH_PI is the Pi to install.
+// RAILYARD_FAKE_SSH_DOWN=<name,...> makes those hosts unreachable, as does a file $RAILYARD_FAKE_SSH_ROOT/down-<name> while it exists. RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads (=pty: only node-pty's); RAILYARD_FAKE_SSH_STDIN_LOG=1 records stdin. RAILYARD_FAKE_SSH_PI is the Pi to install.
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const { join } = require('node:path');
@@ -269,6 +271,17 @@ const piElsewhere = /^(?:oldpi-npm|oldpi-managed|farpi-|brewnode)/u.test(name);
 if (name.startsWith('nonode-riscv') && !fs.existsSync(join(bin, 'uname'))) {
   fs.writeFileSync(join(bin, 'uname'), '#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo riscv64;; *) exec /usr/bin/uname "$@";; esac\n', { mode: 0o755 });
 }
+// darwin*: a macOS host as far as Railyard can tell: uname -s says Darwin, sw_vers answers, and
+// `script` fails as BSD script does when its input is a pipe. The relay there is told it runs on
+// macOS (RAILYARD_RELAY_TERMINAL_PLATFORM), so its terminals use the node-pty Railyard uploads
+// next to it; on a Linux test machine that upload must carry a Linux pty.node
+// (tests/ssh-helpers.cjs testRelay).
+const darwinHost = name.startsWith('darwin');
+if (darwinHost && !fs.existsSync(join(bin, 'sw_vers'))) {
+  fs.writeFileSync(join(bin, 'uname'), '#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) m=$(/usr/bin/uname -m); [ "$m" = aarch64 ] && m=arm64; echo "$m";; *) exec /usr/bin/uname "$@";; esac\n', { mode: 0o755 });
+  fs.writeFileSync(join(bin, 'sw_vers'), '#!/bin/sh\necho 15.1\n', { mode: 0o755 });
+  fs.writeFileSync(join(bin, 'script'), '#!/bin/sh\necho "script: tcgetattr/ioctl: Operation not supported on socket" >&2\nexit 1\n', { mode: 0o755 });
+}
 if (name.startsWith('linger') && !fs.existsSync(join(bin, 'uname'))) {
   fs.writeFileSync(join(bin, 'uname'), '#!/bin/sh\nif [ "$1" = -s ]; then echo Linux; else exec /usr/bin/uname "$@"; fi\n', { mode: 0o755 });
 }
@@ -366,11 +379,14 @@ const env = {
   ...(name.startsWith('oldpi') ? { RAILYARD_FAKE_VERSION: '1.8.0' } : {}),
   ...(name.startsWith('nosignin') ? { RAILYARD_FAKE_AUTH: 'not_ready' } : {}),
   ...(shellHost ? { RAILYARD_FAKE_REQUIRE_ENV: 'AZURE_OPENAI_BASE_URL' } : {}),
+  ...(darwinHost ? { RAILYARD_RELAY_TERMINAL_PLATFORM: 'darwin' } : {}),
 };
 // RAILYARD_FAKE_SSH_CORRUPT=once damages only the first relay upload (H6: it is retried once).
 const corruptOnce = process.env.RAILYARD_FAKE_SSH_CORRUPT === 'once' && command.includes('railyard-upload') && !fs.existsSync(join(root, 'corrupted-once'));
 if (corruptOnce) fs.writeFileSync(join(root, 'corrupted-once'), '');
-const corrupt = (process.env.RAILYARD_FAKE_SSH_CORRUPT === '1' || corruptOnce) && command.includes('railyard-upload');
+// RAILYARD_FAKE_SSH_CORRUPT=pty damages only the node-pty uploads for macOS hosts.
+const corrupt = ((process.env.RAILYARD_FAKE_SSH_CORRUPT === '1' || corruptOnce) && command.includes('railyard-upload'))
+  || (process.env.RAILYARD_FAKE_SSH_CORRUPT === 'pty' && command.includes('railyard-upload-pty'));
 // RAILYARD_FAKE_SSH_STDIN_LOG=1 appends what each command (but a relay upload) got on stdin to
 // $RAILYARD_FAKE_SSH_ROOT/ssh-stdin.log, so tests can check what crossed the connection.
 const captureStdin = process.env.RAILYARD_FAKE_SSH_STDIN_LOG === '1' && !command.includes('railyard-upload');
