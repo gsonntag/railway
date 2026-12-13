@@ -14,6 +14,10 @@ const net = require('node:net');
 const { PROTOCOL_VERSION, LineReader } = require('./protocol.cjs');
 const { relayPaths } = require('./files.cjs');
 const piSetup = require('../runner/pi-setup.cjs');
+const { findPi, buildPath } = require('../runner/pi-runner.cjs');
+
+// Test-only switches for the fake Pi pass through to the models.json check; nothing else does.
+const fakeEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('RAILYARD_FAKE_')));
 
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const NOTIFY_TIMEOUT_MS = 10_000;
@@ -100,7 +104,8 @@ async function run(op, request, { dir = piSetup.agentDir(), socketPath = relayPa
     return piSetup.exportItems(dir, request.choices);
   }
   if (Object.keys(request).some((key) => key !== 'items' && key !== 'decisions') || !isObject(request.items)) throw new SetupError('apply needs { items, decisions }.');
-  const result = await piSetup.apply(dir, request.items, request.decisions);
+  const checkModels = piSetup.piModelsCheck(() => findPi(process.env.RAILYARD_PI_PATH, buildPath(process.env.PATH)), { extraEnv: fakeEnv() });
+  const result = await piSetup.apply(dir, request.items, request.decisions, { checkModels });
   const changed = Object.values(result.files).some((state) => state === 'written');
   const reloaded = changed ? await notifyDaemon(socketPath) : false;
   return { result, reloaded };

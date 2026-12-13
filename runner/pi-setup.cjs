@@ -12,6 +12,7 @@
 // - a key starting with `!` is a command; otherwise `$NAME` and `${NAME}` read environment variables
 //   (from the credential's `env` first), `$$` and `$!` are escapes, and the rest is literal
 // - settings.json: enabledModels, defaultProvider, defaultModel, defaultThinkingLevel
+const { execFile } = require('node:child_process');
 const { createHmac, randomBytes } = require('node:crypto');
 const { chmod, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } = require('node:fs/promises');
 const { homedir } = require('node:os');
@@ -671,9 +672,16 @@ async function updateFile(dir, name, merge, context) {
     }
     const data = current.status === 'ok' ? current.data : {};
     if (!merge(data)) return { changed: false, data };
+    const text = `${JSON.stringify(data, null, 2)}\n`;
+    // Pi ignores every custom provider when any entry breaks its schema, so a merged
+    // models.json is checked with Pi itself before it replaces the file.
+    if (name === FILES.models && context.checkModels) {
+      const problem = await context.checkModels(text, dir);
+      if (problem) throw new Error(`Pi would reject models.json after this copy, so nothing in it was changed. ${problem}`);
+    }
     const backup = current.status === 'ok' ? await writeBackup(target, current.bytes, context.now()) : null;
     try {
-      await atomicWrite(target, `${JSON.stringify(data, null, 2)}\n`, context.rename);
+      await atomicWrite(target, text, context.rename);
     } catch (error) {
       if (backup) await rm(backup, { force: true }).catch(() => {});
       throw error;
@@ -763,6 +771,7 @@ async function apply(dir, items, decisions, options = {}) {
     rename: options.rename ?? rename,
     now: options.now ?? (() => new Date()),
     lockWaitMs: options.lockWaitMs ?? LOCK_WAIT_MS,
+    checkModels: options.checkModels ?? null,
   };
   const incoming = checked.items;
   const result = {
@@ -867,7 +876,41 @@ async function apply(dir, items, decisions, options = {}) {
   }
 }
 
+
+// Returns a checkModels(text, agentDir) for apply(): it asks Pi (`pi --list-models`) to load
+// the candidate models.json from a private folder inside the agent folder (the file can hold
+// keys, which must not go anywhere else), with no credentials in the environment. Resolves
+// to null when Pi accepts it, or to Pi's schema errors (field paths only, never values).
+// `findPiPath` resolves to Pi's executable or null.
+function piModelsCheck(findPiPath, { timeoutMs = 30_000, extraEnv = {} } = {}) {
+  return async (text, agentDir) => {
+    const piPath = await findPiPath();
+    if (!piPath) return 'Pi was not found to check it.';
+    await mkdir(agentDir, { recursive: true, mode: 0o700 });
+    const folder = join(agentDir, `.railyard-check-${randomBytes(6).toString('hex')}`);
+    await mkdir(folder, { mode: 0o700 });
+    try {
+      await writeFile(join(folder, FILES.models), text, { mode: 0o600 });
+      const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: folder, PI_CODING_AGENT_DIR: folder, ...extraEnv };
+      const output = await new Promise((resolveOutput) => {
+        execFile(piPath, ['--list-models'], { env, cwd: folder, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+          resolveOutput({ error, text: `${stdout}\n${stderr}` });
+        });
+      });
+      if (/models\.json error/u.test(output.text)) {
+        const paths = output.text.split('\n').map((line) => /^\s*- ([\w$.[\]-]{1,200}): (must [\w ,=<>-]{1,80})$/u.exec(line)).filter(Boolean).slice(0, 5);
+        return paths.length ? paths.map((match) => `${match[1]} ${match[2]}.`).join(' ') : 'Its schema check failed.';
+      }
+      if (output.error) return 'Pi could not check it.';
+      return null;
+    } finally {
+      await rm(folder, { recursive: true, force: true });
+    }
+  };
+}
+
 module.exports = {
+  piModelsCheck,
   summary, agentDir, exportItems, validateItems, checkImport, apply,
   FILES, SUMMARY_VERSION, ITEMS_VERSION, MAX_IMPORT_BYTES, canonicalJson, envNames, stripJsonComments,
 };

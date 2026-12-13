@@ -8,8 +8,8 @@ const fs = require('node:fs');
 const { join } = require('node:path');
 const { SshHost, HostError, validateAlias, checkRuntime, checkAuthInfo, checkLevels, checkListing } = require('./ssh-host.cjs');
 const { ID_PATTERN, turnFromStarted, settledStatus, settledState } = require('../relay/protocol.cjs');
-const { sessionTitle, validateId } = require('../runner/pi-runner.cjs');
-const { agentDir } = require('../runner/pi-setup.cjs');
+const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-runner.cjs');
+const { agentDir, piModelsCheck } = require('../runner/pi-setup.cjs');
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
 
 const HOSTS_VERSION = 1;
@@ -352,12 +352,20 @@ class HostRegistry {
 
   // direction: 'to_host' (this computer → host) | 'from_host' (host → this computer).
   // Returns a plan with an opaque `token` for applyPiSetupCopy (see electron/pi-setup-copy.cjs).
+  // Checks a merged models.json with this computer's Pi before an import writes it.
+  localModelsCheck() {
+    const server = this.local.server;
+    const env = server?.env ?? this.env;
+    const extraEnv = Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('RAILYARD_FAKE_')));
+    return piModelsCheck(() => findPi(server?.executablePath, buildPath(env.PATH)), { extraEnv });
+  }
+
   async planPiSetupCopy(hostId, direction) {
     const host = this.remote(hostId);
     if (!this.relay) throw new HostError('This copy of Railyard has no relay to install. Rebuild it with npm run build.', 'bundle');
     const { id, label, alias } = host.record;
     const ssh = this.makeSsh({ id, alias, relay: this.relay, env: this.env });
-    return this.copies.plan({ direction, host: { id, label, alias }, ends: { local: localEnd(this.localAgentDir), host: remoteEnd(ssh) } });
+    return this.copies.plan({ direction, host: { id, label, alias }, ends: { local: localEnd(this.localAgentDir, { checkModels: this.localModelsCheck() }), host: remoteEnd(ssh) } });
   }
 
   // choices: { providers: string[], selection?: 'add'|'replace'|'keep'|'skip', confirmedBaseUrls?: string[] }.

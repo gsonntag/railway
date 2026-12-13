@@ -51,6 +51,26 @@ if (args[0] === 'auth' && args[1] === 'check' && process.env.RAILYARD_FAKE_AUTH_
   process.stdout.write(`${JSON.stringify(result)}\n`);
   process.exit(result.status === 'ready' ? 0 : 1);
 }
+// Like Pi's --list-models: a models.json that breaks Pi's schema (here: a model whose
+// contextWindow or maxTokens is not a number above 0, or an empty name) is reported as Pi does.
+if (args[0] === '--list-models') {
+  const dir = process.env.PI_CODING_AGENT_DIR || join(process.env.HOME || '', '.pi', 'agent');
+  const errors = [];
+  try {
+    const config = JSON.parse(require('node:fs').readFileSync(join(dir, 'models.json'), 'utf8'));
+    for (const [id, provider] of Object.entries(config.providers ?? {})) {
+      (provider.models ?? []).forEach((model, index) => {
+        for (const field of ['contextWindow', 'maxTokens']) {
+          if (model[field] !== undefined && !(typeof model[field] === 'number' && model[field] > 0)) errors.push(`  - providers.${id}.models.${index}.${field}: must be number`);
+        }
+        if (model.name === '') errors.push(`  - providers.${id}.models.${index}.name: must NOT have fewer than 1 characters`);
+      });
+    }
+  } catch {}
+  if (errors.length) process.stderr.write(`Warning: models.json error: Invalid models.json schema:\n${errors.join('\n')}\n\nFile: ${join(dir, 'models.json')}\n`);
+  process.stdout.write('provider  model  context  max-out  thinking  images\n');
+  process.exit(0);
+}
 if (args[0] === 'auth' && args[1] === 'check') {
   const status = process.env.RAILYARD_FAKE_AUTH || 'ready';
   const authType = process.env.RAILYARD_FAKE_AUTH_TYPE || 'api_key';

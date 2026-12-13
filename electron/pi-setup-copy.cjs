@@ -112,7 +112,8 @@ function checkApplyReply(value) {
 // ---- The two ends of a copy -----------------------------------------------------------
 
 // This computer's Pi agent folder. An import is checked as untrusted before it is applied.
-function localEnd(dir) {
+// checkModels: piSetup.piModelsCheck(...) for this computer's Pi, or null.
+function localEnd(dir, { checkModels = null } = {}) {
   return {
     kind: 'local',
     summary: (nonce) => piSetup.summary(dir, nonce),
@@ -122,7 +123,7 @@ function localEnd(dir) {
       const checked = await piSetup.checkImport(dir, items);
       if (!checked.ok) throw new CopyError(checked.error, 'refused');
       try {
-        return { result: await piSetup.apply(dir, checked.items, decisions), reloaded: false };
+        return { result: await piSetup.apply(dir, checked.items, decisions, { checkModels }), reloaded: false };
       } catch (error) {
         throw new CopyError(error.message, 'apply_failed');
       }

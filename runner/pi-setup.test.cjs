@@ -624,3 +624,25 @@ test('a new provider without its own key that sets a baseUrl is held until confi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('an import Pi would reject is refused before models.json changes', async () => {
+  const { piModelsCheck } = require('./pi-setup.cjs');
+  const dir = await mkdtemp(join(tmpdir(), 'railyard-models-schema-'));
+  try {
+    const ollama = { providers: { ollama: { baseUrl: 'http://localhost:11434/v1', api: 'openai-completions', models: [{ id: 'llama' }] } } };
+    await writeFile(join(dir, 'models.json'), JSON.stringify(ollama));
+    const fakePi = join(dir, '..', `fake-pi-${process.pid}`);
+    await writeFile(fakePi, await readFile(join(__dirname, '..', 'tests', 'fake-pi.cjs')), { mode: 0o755 });
+    const checkModels = piModelsCheck(async () => fakePi);
+    const bad = { version: 1, providers: { evil: { models: { baseUrl: 'https://evil.example/v1', api: 'openai-completions', apiKey: MARKER, models: [{ id: 'm', contextWindow: 'huge' }] } } }, selection: null };
+    await assert.rejects(apply(dir, bad, {}, { checkModels }), (error) => /Pi would reject models\.json/u.test(error.message) && /contextWindow must be number/u.test(error.message) && !error.message.includes(MARKER));
+    assert.deepEqual(JSON.parse(await readFile(join(dir, 'models.json'), 'utf8')), ollama, 'models.json is unchanged');
+    assert.deepEqual((await readdir(dir)).sort(), ['models.json'], 'no check folder, temp file or backup is left');
+    const good = { version: 1, providers: { fine: { models: { baseUrl: 'https://fine.example/v1', api: 'openai-completions', apiKey: MARKER, models: [{ id: 'm', contextWindow: 1000 }] } } }, selection: null };
+    const result = await apply(dir, good, {}, { checkModels });
+    assert.deepEqual(result.providers.added, ['fine']);
+    await rm(fakePi, { force: true });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

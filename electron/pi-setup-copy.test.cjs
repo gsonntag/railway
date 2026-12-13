@@ -267,7 +267,7 @@ test('S3.4 and S3.5: after an import, this computer shows the imported models wi
 });
 
 test('an import with a changed base URL is held until confirmed, and a !command import is refused', async (t) => {
-  const { fixture, registry, localAgentDir } = await setup(t);
+  const { fixture, registry, localAgentDir } = await setup(t, { local: { pi: FAKE_PI } });
   const alias = 'me@moved';
   writeJson(hostAgentDir(fixture, alias), 'models.json', { providers: { proxy: { baseUrl: 'https://elsewhere.example/v1', api: 'openai-completions', models: [{ id: 'm' }] } } });
   writeJson(localAgentDir, 'models.json', { providers: { proxy: { baseUrl: 'https://mine.example/v1', api: 'openai-completions', apiKey: 'sk-local', models: [{ id: 'm' }] } } });
