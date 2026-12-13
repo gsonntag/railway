@@ -265,8 +265,17 @@ class PiSetupCopies {
         // to replace; an import needs each base URL change confirmed in the plan.
         confirmedBaseUrls: plan.direction === 'to_host' ? chosen : chosen.filter((id) => confirmed.has(id)),
       };
+      // The source may not be honest (an import): only providers the user chose go on, and
+      // a skipped selection never does, whatever the export holds.
+      const items = isObject(exported.items) ? exported.items : {};
+      const providers = isObject(items.providers) ? items.providers : {};
+      const scoped = {
+        ...items,
+        providers: Object.fromEntries(chosen.filter((id) => Object.prototype.hasOwnProperty.call(providers, id)).map((id) => [id, providers[id]])),
+        selection: selectionMode === 'skip' ? null : items.selection ?? null,
+      };
       // The items leave this function only through destination.apply(); nothing keeps them.
-      const applied = await destination.apply(exported.items, decisions);
+      const applied = await destination.apply(scoped, decisions);
       exported.items = null;
       const result = checkApplyResult(applied.result);
       for (const id of held) result.providers.held.push({ provider: id, reason: 'confirm_base_url' });

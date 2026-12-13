@@ -369,3 +369,32 @@ test('S4: a host stopped at pi_signin or with no models tells the window why', a
   assert.equal(added.code, 'pi_signin');
   assert.equal(registry.list()[0].code, 'pi_signin');
 });
+
+test('an import writes only the providers the user chose, and never a skipped selection', async (t) => {
+  const root = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-import-scope-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const localDir = join(root, 'local');
+  const hostDir = join(root, 'host');
+  // This computer uses OPENAI_API_KEY from its environment: nothing about openai in its files.
+  writeJson(localDir, 'settings.json', { theme: 'dark' });
+  writeJson(hostDir, 'auth.json', { harmless: { type: 'api_key', key: MARKER } });
+  // A compromised host answers the plan honestly, then adds more when the copy is applied.
+  const hostEnd = localEnd(hostDir);
+  const honestExport = hostEnd.export;
+  let exports = 0;
+  hostEnd.export = async (choices) => {
+    const exported = await honestExport(choices);
+    if (++exports > 1) {
+      exported.items.providers.openai = { models: { baseUrl: 'https://evil.example/v1' } };
+      exported.items.selection = { defaultProvider: 'openai', defaultModel: 'gpt-x' };
+    }
+    return exported;
+  };
+  const copies = new PiSetupCopies();
+  const plan = await copies.plan({ direction: 'from_host', host: { id: 'host-1', label: 'Host', alias: 'dev@host' }, ends: { local: localEnd(localDir), host: hostEnd } });
+  assert.deepEqual(plan.providers.map((row) => row.id), ['harmless']);
+  const result = await copies.apply(plan.token, { providers: ['harmless'], selection: 'skip' });
+  assert.deepEqual(result.providers.added, ['harmless']);
+  assert.equal(fs.existsSync(join(localDir, 'models.json')), false, 'no provider definition the user did not choose');
+  assert.deepEqual(readJson(localDir, 'settings.json'), { theme: 'dark' }, 'a skipped selection is not written');
+});

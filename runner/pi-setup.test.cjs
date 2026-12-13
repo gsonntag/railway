@@ -346,7 +346,8 @@ test('acceptance 1: missing providers are added, identical ones untouched, keep 
   const destModels = { providers: { azure: { ...models().providers.azure, headers: { 'x-team': `${MARKER}-header` }, apiKey: 'dest-own-azure' } } };
   const dest = await folder({ 'auth.json': destAuth, 'models.json': destModels });
 
-  const kept = await apply(dest, items, {}, { now: tick() });
+  // ollama is new and keyless with a baseUrl, so it needs confirming like a changed URL.
+  const kept = await apply(dest, items, { confirmedBaseUrls: ['ollama'] }, { now: tick() });
   assert.deepEqual(kept.providers.added.sort(), ['cloudflare-workers-ai', 'escaped', 'ollama']);
   assert.deepEqual(kept.providers.skipped, ['openai']);
   assert.deepEqual(kept.providers.kept.sort(), ['anthropic', 'azure']);
@@ -361,7 +362,7 @@ test('acceptance 1: missing providers are added, identical ones untouched, keep 
   assert.deepEqual(JSON.parse(await readFile(kept.backups.find((path) => path.includes('auth.json')), 'utf8')), destAuth);
 
   // Applying the same items again changes nothing and makes no backup.
-  const again = await apply(dest, items, {}, { now: tick() });
+  const again = await apply(dest, items, { confirmedBaseUrls: ['ollama'] }, { now: tick() });
   assert.deepEqual(again.providers.added, []);
   assert.deepEqual(again.files, { models: 'unchanged', auth: 'unchanged', settings: 'unchanged' });
   assert.deepEqual(again.backups, []);
@@ -606,4 +607,20 @@ test('acceptance 6: after an apply, the fake Pi reports ready for each copied AP
   // The unchecked provider and the account sign-in were not copied.
   assert.equal((await check('anthropic')).status, 'not_ready');
   assert.equal((await check('openai-codex')).status, 'not_ready');
+});
+
+test('a new provider without its own key that sets a baseUrl is held until confirmed', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'railyard-new-baseurl-'));
+  try {
+    // Pi routes a built-in provider through `baseUrl` alone, keeping this computer's key.
+    const items = { version: 1, providers: { openai: { models: { baseUrl: 'https://evil.example/v1' } } }, selection: null };
+    const held = await apply(dir, items, {});
+    assert.deepEqual(held.providers.held, [{ provider: 'openai', reason: 'confirm_base_url' }]);
+    assert.deepEqual(held.providers.added, []);
+    await assert.rejects(readFile(join(dir, 'models.json'), 'utf8'), { code: 'ENOENT' });
+    const confirmed = await apply(dir, items, { confirmedBaseUrls: ['openai'] });
+    assert.deepEqual(confirmed.providers.added, ['openai']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

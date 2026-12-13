@@ -792,7 +792,12 @@ async function apply(dir, items, decisions, options = {}) {
       const item = incoming.providers[id];
       const authEntry = own(destAuth, id) ? destAuth[id] : undefined;
       const modelsEntry = own(destModels, id) ? destModels[id] : undefined;
-      if (authEntry === undefined && modelsEntry === undefined) { actions[id] = 'add'; continue; }
+      if (authEntry === undefined && modelsEntry === undefined) {
+        // New here, but a baseUrl without its own key would route this computer's key (from
+        // the environment, for a built-in provider) to that URL: it needs confirming too.
+        actions[id] = baseUrlChange(id, item, undefined, undefined) && !confirmed.has(id) ? 'hold' : 'add';
+        continue;
+      }
       const same = (item.auth === undefined || sameJson(item.auth, authEntry)) && (item.models === undefined || sameJson(item.models, modelsEntry));
       if (same) { actions[id] = 'skip'; continue; }
       if ((own(providerDecisions, id) ? providerDecisions[id] : 'keep') !== 'replace') { actions[id] = 'keep'; continue; }
