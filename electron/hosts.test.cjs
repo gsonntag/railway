@@ -300,3 +300,28 @@ test('a relay log shorter than the saved cursor is rebuilt from the start', asyn
   assert.deepEqual(cached.map((turn) => turn.prompt), ['First turn', 'Third turn']);
   assert.equal(hash(cached), hash(turnsFromEvents(readRelayLog().map((record) => record.event))));
 });
+
+test('a malformed event for a known session is skipped and the cursor keeps moving', async (t) => {
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '50' } });
+  const added = await ctx.registry.add('dev@kilo', 'Kilo');
+  const host = ctx.registry.hosts.get(added.id);
+  const sessionId = 'remote-malformed';
+  fs.mkdirSync(join(ctx.fixture.home('kilo'), 'work'));
+  ctx.registry.openSession(sessionId, added.id);
+  await ctx.registry.startSession({ sessionId, hostId: added.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  await ctx.registry.prompt({ sessionId, turnId: 'turn-1', message: 'Known session', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => ctx.store.get(sessionId)?.state === 'idle');
+  const cursor = ctx.store.remoteCursor(sessionId);
+  const before = JSON.stringify(ctx.store.readTranscript(sessionId).turns);
+  const subscribes = () => ctx.events.filter((event) => event.type === 'synced' && event.sessionId === sessionId).length;
+  const syncedBefore = subscribes();
+  for (const [offset, event] of [[1, null], [2, { type: 'text', turnId: 5, text: 'x' }], [3, { type: 'settled' }], [4, { type: 'activity', turnId: 'turn-1', label: { html: true } }]].entries()) {
+    assert.doesNotThrow(() => host.emit('relay-event', { sessionId, seq: cursor + offset + 1, event: event[1] }));
+  }
+  assert.equal(ctx.store.remoteCursor(sessionId), cursor + 4, 'each skipped event still moves the cursor');
+  host.emit('relay-event', { sessionId, seq: cursor + 5, event: { type: 'state', state: 'idle' } });
+  assert.equal(ctx.store.remoteCursor(sessionId), cursor + 5, 'the next good event is applied, not taken for a gap');
+  assert.equal(JSON.stringify(ctx.store.readTranscript(sessionId).turns), before);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(subscribes(), syncedBefore, 'no resubscribe was needed');
+});

@@ -475,7 +475,7 @@ class HostRegistry {
   }
 
   applyRelayEvent(host, { sessionId, seq, event }) {
-    if (typeof sessionId !== 'string' || !Number.isSafeInteger(seq) || !event || typeof event !== 'object') return;
+    if (typeof sessionId !== 'string' || !Number.isSafeInteger(seq)) return;
     if (this.store?.get(sessionId) ? this.sessionHost(sessionId) !== host : this.sessionHosts.get(sessionId) !== host.id) return;
     const cursor = this.cursor(sessionId);
     if (seq <= cursor) return; // Already applied.
@@ -486,7 +486,7 @@ class HostRegistry {
       return;
     }
     this.cursors.set(sessionId, seq);
-    if (!validEvent(event)) {
+    if (!event || typeof event !== 'object' || !validEvent(event)) {
       // Skip it but keep the cursor moving, so the next event is not taken for a gap.
       try { this.store?.setCursor(sessionId, seq); } catch {}
       return;
