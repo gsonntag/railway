@@ -11,7 +11,7 @@
     "desktop": "npm run build && electron .",
     "typecheck": "tsc --noEmit",
     "test": "npm run test:server && tsx --test tests/state.test.ts",
-    "test:server": "node --test electron/local-server.test.cjs electron/session-store.test.cjs",
+    "test:server": "node --test runner/pi-runner.test.cjs electron/local-server.test.cjs electron/session-store.test.cjs",
     "test:browser": "playwright test",
     "build": "vite build",
     "package": "npm run build && electron-forge package",
