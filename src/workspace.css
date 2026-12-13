@@ -165,8 +165,38 @@ select option { background: #24262b; color: var(--text); }
   :root { --gutter: 19px; }
   .session-header { padding-inline: 15px; }
   .response { max-width: 100%; }
+  .trust-notice, .runtime-banner, .local-banner { padding-inline: 15px; }
+  .credential-status span { max-width: 105px; }
 }
 @media (max-height: 625px) {
   .conversation { padding-bottom: 15px; }
   .assistant-message { margin-top: 16px; }
 }
+
+.local-session-list { margin: 0; padding: 0; border: 0; }
+.local-session-list .session-row { padding-left: 8px; }
+.local-chat .session-header { min-height: 54px; }
+.local-folder { max-width: min(35vw, 340px); }
+.local-folder:disabled { cursor: default; opacity: .8; }
+.trust-notice { display: flex; align-items: center; gap: 7px; min-height: 34px; flex: none; padding: 6px 19px; color: #c4bda9; background: #29271f; border-bottom: 1px solid #39352a; font-size: 11px; line-height: 1.4; }
+.trust-notice svg { width: 14px; height: 14px; color: #d4c49c; }
+.runtime-banner, .local-banner { flex: none; display: flex; align-items: baseline; gap: 8px; padding: 8px 19px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 11px; line-height: 1.45; }
+.runtime-banner strong { color: var(--text); white-space: nowrap; }
+.local-banner { color: #d5c896; background: #29271f; }
+.local-banner.is-error { color: #e3aaa1; background: #302220; }
+.runtime-banner span { overflow-wrap: anywhere; }
+.inline-action { display: inline-flex; align-items: center; gap: 7px; margin-top: 16px; padding: 8px 11px; border: 1px solid #484b52; border-radius: 6px; background: #292b31; }
+.inline-action:hover { background: #33363d; }
+.inline-action svg { width: 14px; height: 14px; }
+.status-dot.is-offline { background: #777b84; }
+.credential-status { display: flex; align-items: center; gap: 4px; min-width: 0; margin-left: 2px; padding: 0; border: 0; background: transparent; color: var(--quiet); font-size: 10px; white-space: nowrap; cursor: pointer; }
+.credential-status:disabled { cursor: default; }
+.credential-status svg { width: 12px; height: 12px; color: #aebba9; }
+.credential-status span { max-width: 138px; overflow: hidden; text-overflow: ellipsis; }
+.send.stop { color: var(--text); border-color: #474a51; background: #33363d; }
+.send.stop:hover { background: #3f4249; }
+.send.stop svg { fill: currentColor; width: 10px; height: 10px; }
+.resume-queue { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding: 3px 7px; border: 1px solid #454850; border-radius: 5px; background: #2a2d33; color: var(--text); font-size: 10px; }
+.resume-queue svg { width: 11px; height: 11px; }
+.status-mark { display: grid; place-items: center; width: 13px; height: 13px; color: #d59a90; font-size: 12px; font-weight: 700; }
+.message-meta .simulated-tag svg { width: 11px; height: 11px; vertical-align: -2px; }

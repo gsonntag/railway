@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState }
 import type { Dispatch, FormEvent } from 'react';
 import { activeTurn, efforts, folderLabel, groupSessions, initialWorkspace, models, primary, reducer, runners } from './state';
 import type { Action, RunnerId, Session, Workspace } from './state';
+import { LocalApp } from './local';
 
 const MIN_SIDEBAR = 188;
 // Leave time to try the queue controls before the simulated turn completes.
@@ -18,6 +19,10 @@ function RailyardMark() {
 }
 
 export function App() {
+  return window.railyard ? <LocalApp /> : <PreviewApp />;
+}
+
+function PreviewApp() {
   const [workspace, dispatch] = useReducer(reducer, undefined, initialWorkspace);
   const session = workspace.sessions.find(({ id }) => id === workspace.selectedId)!;
   const [sidebar, setSidebar] = useState(() => clampSidebar(240));
