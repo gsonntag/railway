@@ -209,6 +209,8 @@ npm test
 npm run test:browser
 ```
 
+npm 11 runs dependencies' install scripts only for packages approved in `package.json`'s `allowScripts`. This repository approves `electron`, `esbuild`, `node-pty` and `fsevents` (pinned to the versions in the lockfile, as `npm install-scripts approve electron esbuild node-pty fsevents` writes them). After upgrading one of them, run that command again; `npm install-scripts ls` lists unapproved ones. npm 10 ignores the field and runs them all. The project's own `postinstall` (`scripts/fix-spawn-helper.cjs`) makes node-pty's prebuilt macOS `spawn-helper` executable, which node-pty 1.1.0 ships without the executable bit.
+
 `npm run dev` starts the browser preview. It is intentionally a mock workspace: it does not start Pi or run commands. `npm run desktop` builds the renderer and launches the local Electron app for development. `npm run package` creates an unpacked desktop app for the current operating system. On macOS, `npm run test:app` runs the packaged Electron smoke tests (local, then remote hosts with a fake `ssh` and fake Pi); on a headless Ubuntu machine with Xvfb installed, use `xvfb-run -a npm run test:app`.
 
 ## Scope and platform checks
