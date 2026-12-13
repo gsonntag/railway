@@ -80,6 +80,9 @@ const PI_SEARCH = [
 // railyardPis=, the ~/.railyard/pi/* folder names.
 const PI_CHECK_SCRIPT = `
 set +f
+# Real paths below come from pwd -P, so compare them with the home folder's real path too
+# (a home reached through a symlink, such as /home on another disk or macOS /var).
+pi_home=$(cd "$HOME" 2>/dev/null && pwd -P) || pi_home=$HOME; echo "piHome=$pi_home"
 pi_found() {
   p=$1; f=$2; r=$p; n=0
   while [ -L "$r" ] && [ "$n" -lt 20 ]; do
@@ -96,7 +99,7 @@ pi_found() {
       [ -w "$pkg" ] && [ -w "\${pkg%/*}" ] && f="\${f}w"
       case $pkg in */lib/node_modules/${PACKAGE}) { [ -f "\${pkg%/${PACKAGE}}/npm/bin/npm-cli.js" ] || [ -f "\${pkg%/lib/node_modules/${PACKAGE}}/bin/npm" ]; } && f="\${f}n" ;; esac
       ;;
-    "$HOME/.pi/agent/bin/pi")
+    "$HOME/.pi/agent/bin/pi"|"$pi_home/.pi/agent/bin/pi")
       m="$HOME/.pi/agent/install"
       if grep -q '"pi-managed-install"' "$m/managed-install.json" 2>/dev/null; then
         IFS= read -r v 2>/dev/null < "$m/current-version"
@@ -124,7 +127,7 @@ r=; for d in "$HOME"/.railyard/pi/*; do [ -d "$d" ] && r="$r \${d##*/}"; done; e
 // The candidates the host check found, checked and parsed, each real path once (the first,
 // which is the SSH PATH's when it is there). kind: managed, npm (a global npm install),
 // railyard, or other (anything else: a local or project install, Homebrew, Nix, Volta, bun…).
-function piCandidates(lines, home = '') {
+function piCandidates(lines, home = '', homeReal = '') {
   const found = [];
   const seen = new Set();
   for (const line of lines ?? []) {
@@ -136,7 +139,7 @@ function piCandidates(lines, home = '') {
     const version = parseVersion(rawVersion.trim());
     const candidate = { path, real, version: version ? version.join('.') : null, onPath: flags.includes('p'), writable: flags.includes('w'), npmNext: flags.includes('n') };
     const npm = NPM_GLOBAL_PATTERN.exec(real);
-    if (real.includes('/.railyard/pi/') && (!home || real.startsWith(`${home}/.railyard/pi/`))) candidate.kind = 'railyard';
+    if (real.includes('/.railyard/pi/') && (!home || [home, homeReal].some((dir) => dir && real.startsWith(`${dir}/.railyard/pi/`)))) candidate.kind = 'railyard';
     else if (flags.includes('m')) candidate.kind = 'managed';
     // A global npm prefix the user owns. Homebrew's Cellar, Nix, Volta and mise's npm backend
     // keep their own records, so npm must not change their files behind their backs.
@@ -154,7 +157,7 @@ const supported = (candidate) => Boolean(candidate.version) && isSupportedVersio
 //   { update }  none is supported, but an old one updates itself (managed, or npm the user owns)
 //   { install } otherwise: Railyard installs its own. `old` is the version found, if any.
 function selectPi(values, recorded = null) {
-  const found = piCandidates(values.piFound, values.home);
+  const found = piCandidates(values.piFound, values.home, validPath(values.piHome) ? values.piHome : '');
   const usable = found.filter(supported);
   if (usable.length) {
     const kept = recorded && usable.find((candidate) => candidate.path === recorded.path);
