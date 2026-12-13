@@ -9,6 +9,7 @@ const { VERSION_PATTERN } = require('../relay/protocol.cjs');
 const { isSupportedVersion } = require('../runner/pi-runner.cjs');
 const { NODE_CHECK_SCRIPT, NODE_INSTALL_SCRIPT, NODE_UPLOAD_COMMAND, NODE_INSTALL_TIMEOUT_MS, nodeRelease, selectNode, nodeInstallPlan, localArchive, relayCommand, validNodePath } = require('./host-node.cjs');
 const { PI_CHECK_SCRIPT, PI_INSTALL_TIMEOUT_MS, PI_BUSY_TIMEOUT_MS, piRelease, selectPi, piHostCommand, piHostInput, piInstallPlan, validPiPath } = require('./host-pi.cjs');
+const hostFixes = require('./host-fixes.cjs');
 
 const ALIAS_PATTERN = /^[A-Za-z0-9._@:-]{1,253}$/u;
 // No agent, X11 or port forwarding, whatever ~/.ssh/config says: the host gets nothing of this computer's.
@@ -108,15 +109,20 @@ const PI_SETUP_OPS = new Set(['summary', 'export', 'apply']);
 const PI_SETUP_TIMEOUT_MS = 60_000;
 const PI_SETUP_MAX_OUTPUT = 4 * 1024 * 1024;
 
-function sshArgs(alias, remoteCommand, configFile) {
-  return [...SSH_OPTIONS, ...(configFile ? ['-F', configFile] : []), '--', validateAlias(alias), remoteCommand];
+// `extra` options come first, so they win over SSH_OPTIONS and ssh_config (H4's host key check).
+function sshArgs(alias, remoteCommand, configFile, extra = []) {
+  return [...extra, ...SSH_OPTIONS, ...(configFile ? ['-F', configFile] : []), '--', validateAlias(alias), remoteCommand];
 }
+
+const hostKeyChanged = (alias) => new HostError(`WARNING: ${alias}'s host key has CHANGED since this computer last connected. This can mean someone is intercepting the connection (an attack). It can also mean ${alias} was reinstalled or its key was replaced. Railyard never accepts a changed host key. Only if you know why it changed, remove the old key with ssh-keygen -R, then check again to compare the new key's fingerprint.`, 'host_key_changed');
 
 // Turns an ssh failure into a message that says what to run. Raw ssh output is never shown.
 function sshFailure(alias, stderr) {
   const text = String(stderr);
-  if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|No (?:ED25519|RSA|ECDSA)? ?host key is known/iu.test(text)) {
-    return new HostError(`${alias}'s host key is not trusted on this computer yet. Run "ssh ${alias}" once in a terminal to check and accept it, then retry.`, 'host_key');
+  const keyProblem = hostFixes.hostKeyProblem(text);
+  if (keyProblem === 'changed') return hostKeyChanged(alias);
+  if (keyProblem === 'unknown') {
+    return new HostError(`${alias}'s host key is not trusted on this computer yet. Check its fingerprint and trust it, or run "ssh ${alias}" once in a terminal to check and accept it, then retry.`, 'host_key');
   }
   if (/Permission denied|Too many authentication failures|no matching host key type/iu.test(text)) {
     return new HostError(`${alias} did not accept Railyard's SSH sign-in. Railyard uses your SSH keys and agent only, without passwords or two-factor prompts. Run "ssh ${alias}" in a terminal and set up key access, then retry.`, 'auth');
@@ -177,12 +183,13 @@ class SshHost extends EventEmitter {
   // there. nodeCacheDir: where this computer keeps the pinned Node.js archive it uploads.
   // recordedPi: the Pi hosts.json recorded for this host, preferred while it is still there
   // and supported.
-  constructor({ id, alias, relay, sshPath = 'ssh', configFile = process.env.RAILYARD_SSH_CONFIG || undefined, env = process.env, recordedNode = null, nodeCacheDir = null, recordedPi = null }) {
+  constructor({ id, alias, relay, sshPath = 'ssh', keyscanPath = 'ssh-keyscan', configFile = process.env.RAILYARD_SSH_CONFIG || undefined, env = process.env, recordedNode = null, nodeCacheDir = null, recordedPi = null }) {
     super();
     this.id = id;
     this.alias = validateAlias(alias);
     this.relay = relay;
     this.sshPath = sshPath;
+    this.keyscanPath = keyscanPath;
     this.configFile = configFile;
     this.env = env;
     this.client = null;
@@ -406,6 +413,116 @@ class SshHost extends EventEmitter {
     if (result !== 'ok') throw new HostError(`Railyard could not install its relay on ${this.alias}. Check that your home folder there is writable, then retry.`, 'install');
     this.facts = { ...this.facts, relay: version };
     return { uploaded: true };
+  }
+
+  // ---- One-click fixes (H4, electron/host-fixes.cjs) ---------------------------------
+
+  // Runs a local program with an argument array and returns { code, stdout, stderr }.
+  // ssh's output here is only parsed, never shown or logged.
+  runLocal(command, args, timeout = CHECK_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], env: sshEnv(this.env), windowsHide: true });
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new HostError(`${this.alias} did not answer in time. Check that "ssh ${this.alias}" works in a terminal, then retry.`, 'timeout')); }, timeout);
+      child.stdout.on('data', (chunk) => { if (stdout.length < 262_144) stdout += chunk; });
+      child.stderr.on('data', (chunk) => { if (stderr.length < 262_144) stderr += chunk; });
+      child.on('error', () => { clearTimeout(timer); reject(new HostError(`Railyard could not run ${command}. Install OpenSSH on this computer, then retry.`, 'no_ssh')); });
+      child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    });
+  }
+
+  // Connects once and runs `true`, with `extra` ssh options first.
+  sshOnce(extra) {
+    return this.runLocal(this.sshPath, sshArgs(this.alias, 'true', this.configFile, extra));
+  }
+
+  // What ssh's configuration says about this alias: host name, port, known_hosts files, proxy.
+  async sshConfig() {
+    const { code, stdout } = await this.runLocal(this.sshPath, ['-G', ...(this.configFile ? ['-F', this.configFile] : []), '--', this.alias]);
+    const config = hostFixes.parseSshConfig(stdout);
+    if (code !== 0 || !hostFixes.HOSTNAME_PATTERN.test(config.hostname) || !config.port) {
+      throw new HostError(`Railyard could not read the SSH settings for ${this.alias}. Check that "ssh ${this.alias}" works in a terminal, then retry.`, 'host_key_scan');
+    }
+    return config;
+  }
+
+  // 'trusted' (ssh accepted the host key; sign-in may still fail), 'unknown' or 'changed'.
+  // Throws the usual failure when the host can't be reached.
+  async hostKeyState() {
+    const { code, stderr } = await this.sshOnce([]);
+    if (code !== 255) return 'trusted';
+    const problem = hostFixes.hostKeyProblem(stderr);
+    if (problem) return problem;
+    const failure = sshFailure(this.alias, stderr);
+    if (failure.code === 'auth') return 'trusted';
+    throw failure;
+  }
+
+  // Fetches an UNKNOWN host key with ssh-keyscan, for the user to compare. Returns
+  // { trusted: true } when ssh already trusts it, else { hostname, port, keys } where each key
+  // has { type, name, key, fingerprint }. A changed key is refused.
+  async scanHostKey() {
+    const state = await this.hostKeyState();
+    if (state === 'trusted') return { trusted: true };
+    if (state === 'changed') throw hostKeyChanged(this.alias);
+    const config = await this.sshConfig();
+    if (config.proxy) {
+      throw new HostError(`Railyard can't fetch ${this.alias}'s host key itself: ssh reaches it through a jump host or proxy. Run "ssh ${this.alias}" once in a terminal to check and accept the key, then retry.`, 'host_key_proxy');
+    }
+    const { stdout } = await this.runLocal(this.keyscanPath, ['-T', String(hostFixes.SCAN_TIMEOUT_S), '-p', String(config.port), '--', config.hostname], (hostFixes.SCAN_TIMEOUT_S + 5) * 1000);
+    const keys = hostFixes.parseKeyscan(stdout);
+    if (!keys.length) throw new HostError(`Railyard could not fetch ${this.alias}'s host key from ${config.hostname} port ${config.port}. Check the host name and your network, then retry.`, 'host_key_scan');
+    return { hostname: config.hostname, port: config.port, keys };
+  }
+
+  // Trusts a host key the user accepted after seeing `scan`'s fingerprints. First, with a
+  // temporary known_hosts file holding exactly those keys, checks that the host still presents
+  // one of them; then connects once with StrictHostKeyChecking=accept-new, so ssh writes its
+  // own known_hosts file, and checks the key it accepted was one of them. Returns the accepted
+  // { type, fingerprint }.
+  async acceptHostKey(scan) {
+    const shown = new Set(scan.keys.map((key) => key.fingerprint));
+    const state = await this.hostKeyState();
+    if (state === 'changed') throw hostKeyChanged(this.alias);
+    if (state === 'trusted') return { already: true };
+    const mismatch = () => new HostError(`${this.alias} now presents a host key that is not the one Railyard showed you, so nothing was trusted. This can mean someone is intercepting the connection. Check again to fetch and compare its key.`, 'host_key_mismatch');
+    const check = hostFixes.checkKnownHosts(scan.keys);
+    try {
+      const { code, stderr } = await this.sshOnce(['-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${check.file}`, '-o', 'GlobalKnownHostsFile=/dev/null',
+        '-o', `HostKeyAlias=${hostFixes.CHECK_ALIAS}`, '-o', 'CheckHostIP=no', '-o', 'UpdateHostKeys=no']);
+      if (code === 255 && hostFixes.hostKeyProblem(stderr)) throw mismatch();
+      if (code === 255 && sshFailure(this.alias, stderr).code !== 'auth') throw sshFailure(this.alias, stderr);
+    } finally {
+      check.remove();
+    }
+    const { code, stderr } = await this.sshOnce(['-v', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UpdateHostKeys=no', '-o', 'CheckHostIP=no']);
+    const problem = code === 255 ? hostFixes.hostKeyProblem(stderr) : null;
+    if (problem === 'changed') throw hostKeyChanged(this.alias);
+    const accepted = hostFixes.serverKeyFingerprint(stderr);
+    if (!accepted) throw code === 255 ? sshFailure(this.alias, stderr) : mismatch();
+    if (!shown.has(accepted.fingerprint)) {
+      const command = await this.hostKeyRemoval();
+      throw new HostError(`The host key ${this.alias} presented did not match the fingerprint Railyard showed you. If ssh saved it, remove it${command ? ` with "${command}"` : ' with ssh-keygen -R'}, then check again.`, 'host_key_mismatch');
+    }
+    if (code === 255 && (problem || sshFailure(this.alias, stderr).code !== 'auth')) throw sshFailure(this.alias, stderr);
+    return accepted;
+  }
+
+  // The assisted command for a changed host key: ssh-keygen -R for the file ssh uses.
+  async hostKeyRemoval() {
+    const config = await this.sshConfig().catch(() => null);
+    return config ? hostFixes.removeKeyCommand(config, this.env?.HOME || undefined) : null;
+  }
+
+  // Asks logind on the host to keep the user's processes after logout, without sudo or a
+  // password. Returns { enabled: true }, or { enabled: false, command } with the assisted sudo
+  // command (null when the user name can't be shown safely).
+  async enableLinger() {
+    const { stdout } = await this.run('sh -s', hostFixes.LINGER_SCRIPT);
+    const values = parseKeyValues(stdout);
+    if (values.linger === 'yes') return { enabled: true };
+    return { enabled: false, command: hostFixes.sudoLingerCommand(values) };
   }
 
   // Checks the host and installs the relay once per SshHost, without opening the relay

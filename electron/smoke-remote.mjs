@@ -24,6 +24,9 @@ const localPi = join(root, 'pi');
 await Promise.all([mkdir(profile), mkdir(bin)]);
 await copyFile(join(repo, 'tests', 'fake-ssh.cjs'), join(bin, 'ssh'));
 await chmod(join(bin, 'ssh'), 0o755);
+// H4: the same script answers as ssh-keyscan with the fake hosts' keys.
+await copyFile(join(repo, 'tests', 'fake-ssh.cjs'), join(bin, 'ssh-keyscan'));
+await chmod(join(bin, 'ssh-keyscan'), 0o755);
 await copyFile(join(repo, 'tests', 'fake-pi.cjs'), localPi);
 await chmod(localPi, 0o755);
 const hostHome = join(root, 'hosts', 'remote-one', 'home');
@@ -620,9 +623,38 @@ try {
   assert.ok((await readFile(sshLog, 'utf8')).includes(`'${installedPi}' connect`), 'the relay runs Railyard\'s Pi');
   await hostsRegion.getByText('10 checks passed').click();
   await expect(hostsRegion.getByText('Installed Pi 1.99.0 in ~/.railyard/pi.', { exact: false })).toBeVisible();
+
+  // H4: one-click fixes through the real bridge. An unknown host key: the fingerprint is shown,
+  // and only Trust and connect makes ssh add it to known_hosts (the fixture's temporary file).
+  const knownHosts = join(root, 'known_hosts');
+  const newKeyRow = hostsRegion.getByRole('button', { name: /New key box/u });
+  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByLabel('SSH host').fill('dev@hostkey-new-app');
+  await page.getByLabel('Host label').fill('New key box');
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(newKeyRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 30_000 });
+  await hostsRegion.getByRole('button', { name: 'Check and trust the host key…' }).click();
+  const keyGroup = hostsRegion.getByRole('group', { name: 'Host key fingerprint' });
+  await expect(keyGroup.getByText(/^SHA256:[A-Za-z0-9+/]{43}$/u)).toBeVisible();
+  assert.equal(await readFile(knownHosts, 'utf8').catch(() => ''), '', 'nothing trusted before the click');
+  await keyGroup.getByRole('button', { name: 'Trust and connect' }).click();
+  // Past the host key, the run goes on to the last step: this launch's Pi has no sign-in there.
+  await expect(hostsRegion.getByText('Pi on dev@hostkey-new-app is not signed in.', { exact: false })).toBeVisible({ timeout: 30_000 });
+  assert.match(await readFile(knownHosts, 'utf8'), /^hostkey-new-app ssh-ed25519 \S+\n$/u);
+
+  // Linger: one click runs loginctl enable-linger there, and the run goes on past it.
+  const lingerRow = hostsRegion.getByRole('button', { name: /Linger box/u });
+  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByLabel('SSH host').fill('dev@lingerfix-app');
+  await page.getByLabel('Host label').fill('Linger box');
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(lingerRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 30_000 });
+  await hostsRegion.getByRole('button', { name: 'Keep work running after you log out of dev@lingerfix-app' }).click();
+  await expect(hostsRegion.getByText('Pi on dev@lingerfix-app is not signed in.', { exact: false })).toBeVisible({ timeout: 30_000 });
+  await access(join(root, 'hosts', 'lingerfix-app', 'home', '.linger-enabled'));
   await quit();
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3).`);
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4).`);
 } finally {
   const child = app?.process();
   try {
@@ -630,7 +662,7 @@ try {
   } catch {}
   try { child?.kill('SIGKILL'); } catch {}
   {
-    for (const pidFile of [join(relayDir, 'relay.pid'), ...['nosignin-pi', 'nodl-app', 'nopi-app'].map((name) => join(root, 'hosts', name, 'home', '.railyard', 'relay', 'relay.pid'))]) {
+    for (const pidFile of [join(relayDir, 'relay.pid'), ...['nosignin-pi', 'nodl-app', 'nopi-app', 'hostkey-new-app', 'lingerfix-app'].map((name) => join(root, 'hosts', name, 'home', '.railyard', 'relay', 'relay.pid'))]) {
       try { process.kill(Number(await readFile(pidFile, 'utf8')), 'SIGKILL'); } catch {}
     }
     if (process.env.RAILYARD_SMOKE_KEEP) console.log(`Kept ${root}`);

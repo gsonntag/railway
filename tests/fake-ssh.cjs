@@ -5,10 +5,23 @@
 //
 // The alias prefix picks a host's behaviour:
 //   unreachable*  could not resolve the host      refused*   key not accepted
-//   hostkey*      unknown host key                nonode*    no Node.js on PATH
+//   hostkey*      unknown host key (H4: a fake ED25519 key, checked against known_hosts)
+//                                                 nonode*    no Node.js on PATH
 //   oldnode*      Node.js 20 on PATH, nothing else nopi*      no Pi on PATH
 //   oldpi*        Pi 1.8.0                        nosignin*  Pi not signed in
-//   linger*       logind KillUserProcesses=yes and no linger
+//   linger*       logind KillUserProcesses=yes and no linger; enable-linger does nothing
+//   lingerfix*    the same, and "loginctl enable-linger" (no sudo) turns linger on
+//   linger-refused* the same, and "loginctl enable-linger" is refused (Access denied)
+// Host keys (H4). The host's key is checked against the known_hosts file ssh would use:
+// -o UserKnownHostsFile, else the -F config's UserKnownHostsFile, else
+// $RAILYARD_FAKE_SSH_ROOT/known_hosts. StrictHostKeyChecking=accept-new adds an unknown key
+// there, as ssh does; -v prints "Server host key:"; -G prints the config; run as ssh-keyscan
+// (a copy named so) it prints the host's key.
+//   hostkey-new*  a key this computer doesn't know yet
+//   hostkey-changed* this computer knew another key for the host: the first connection seeds
+//                 the default known_hosts with that old key (once)
+//   A file $RAILYARD_FAKE_SSH_ROOT/rekey-<name> gives the host yet another key (a key
+//   replaced between ssh-keyscan and the accept).
 //   insecure*     ~/.railyard/relay exists and others can read it (mode 0755)
 //   nvmnode*      the `dev` case: a Node.js v18 first on PATH, nvm's v20.11.0 and v22.22.2 and
 //                 fnm's v22.14.0 in the home folder
@@ -30,26 +43,81 @@ const { join } = require('node:path');
 const args = process.argv.slice(2);
 const root = process.env.RAILYARD_FAKE_SSH_ROOT;
 if (!root) { process.stderr.write('fake ssh: RAILYARD_FAKE_SSH_ROOT is not set\n'); process.exit(255); }
-fs.appendFileSync(join(root, 'ssh-args.log'), `${JSON.stringify({ pid: process.pid, args, envNames: Object.keys(process.env).sort() })}\n`);
+const keyscan = require('node:path').basename(process.argv[1]) === 'ssh-keyscan';
+fs.appendFileSync(join(root, keyscan ? 'ssh-keyscan-args.log' : 'ssh-args.log'), `${JSON.stringify({ pid: process.pid, args, envNames: Object.keys(process.env).sort() })}\n`);
+
+// A host's fake ED25519 public key: the SSH wire format of "ssh-ed25519" and 32 bytes.
+const { createHash } = require('node:crypto');
+const wireString = (buffer) => { const length = Buffer.alloc(4); length.writeUInt32BE(buffer.length); return Buffer.concat([length, buffer]); };
+const keyFor = (seed) => Buffer.concat([wireString(Buffer.from('ssh-ed25519')), wireString(createHash('sha256').update(`railyard-fake-host-key:${seed}`).digest())]).toString('base64');
+const fingerprintOf = (key) => `SHA256:${createHash('sha256').update(Buffer.from(key, 'base64')).digest('base64').replace(/=+$/u, '')}`;
+const hostKeyOf = (host) => keyFor(fs.existsSync(join(root, `rekey-${host}`)) ? `${host}:rekeyed` : host.startsWith('hostkey-changed') ? `${host}:new` : host);
+
+if (keyscan) {
+  // ssh-keyscan [-T s] [-p port] [--] host
+  const host = args.filter((arg, i) => !arg.startsWith('-') && !['-T', '-p', '-t'].includes(args[i - 1])).at(-1) ?? '';
+  if (!host || host.startsWith('unreachable')) process.exit(0);
+  process.stderr.write(`# ${host}:22 SSH-2.0-OpenSSH_9.6 fake\n`);
+  process.stdout.write(`${host} ssh-ed25519 ${hostKeyOf(host)}\n`);
+  process.exit(0);
+}
 
 const WITH_VALUE = new Set(['-o', '-F', '-p', '-i', '-l', '-J', '-E', '-b', '-c', '-m', '-L', '-R', '-D', '-W']);
+const options = {}; // -o options, first value wins as in ssh
+let configFile = null;
+let verbose = false;
+let printConfig = false;
 let index = 0;
 while (index < args.length) {
   const arg = args[index];
   if (arg === '--') { index++; break; }
   if (!arg.startsWith('-')) break;
+  if (arg === '-o') { const [key, ...value] = String(args[index + 1]).split('='); options[key.toLowerCase()] ??= value.join('='); }
+  if (arg === '-F') configFile = args[index + 1];
+  if (arg === '-v') verbose = true;
+  if (arg === '-G') printConfig = true;
   index += WITH_VALUE.has(arg) ? 2 : 1;
 }
 const alias = args[index];
 const command = args.slice(index + 1).join(' ');
+const name = (alias ?? '').replace(/^[^@]*@/u, '');
+const defaultKnownHosts = join(root, 'known_hosts');
+const configKnownHosts = (() => { try { return /^\s*UserKnownHostsFile\s+(\S+)/imu.exec(fs.readFileSync(configFile, 'utf8'))?.[1] ?? null; } catch { return null; } })();
+const knownHostsFile = options.userknownhostsfile || configKnownHosts || defaultKnownHosts;
+if (printConfig && alias) {
+  process.stdout.write(`user me\nhostname ${name}\nport 22\n${options.hostkeyalias ? `hostkeyalias ${options.hostkeyalias}\n` : ''}userknownhostsfile ${knownHostsFile}\nproxycommand none\n`);
+  process.exit(0);
+}
 if (!alias || !command) { process.stderr.write('fake ssh: a host and a remote command are required\n'); process.exit(255); }
-const name = alias.replace(/^[^@]*@/u, '');
 const fail = (message) => { process.stderr.write(`${message}\r\n`); process.exit(255); };
 if (name.startsWith('unreachable') || (process.env.RAILYARD_FAKE_SSH_DOWN ?? '').split(',').includes(name) || fs.existsSync(join(root, `down-${name}`))) fail(`ssh: Could not resolve hostname ${name}: Name or service not known`);
 // A file $RAILYARD_FAKE_SSH_ROOT/slow-<name> makes each connection to that host take 1.5 s to start.
 if (fs.existsSync(join(root, `slow-${name}`))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_500);
+if (name.startsWith('hostkey')) {
+  const known = () => { try { return fs.readFileSync(knownHostsFile, 'utf8'); } catch { return ''; } };
+  // Once: a later removal (ssh-keygen -R) makes the key merely unknown.
+  if (name.startsWith('hostkey-changed') && knownHostsFile === defaultKnownHosts && !fs.existsSync(join(root, `seeded-${name}`))) {
+    fs.writeFileSync(join(root, `seeded-${name}`), '');
+    fs.appendFileSync(defaultKnownHosts, `${name} ssh-ed25519 ${keyFor(name)}\n`);
+  }
+  const lookup = options.hostkeyalias || name;
+  const current = hostKeyOf(name);
+  const entries = known().split('\n').map((line) => line.trim().split(/\s+/u)).filter((fields) => fields.length >= 3 && fields[0].split(',').includes(lookup));
+  if (verbose) process.stderr.write(`debug1: Server host key: ssh-ed25519 ${fingerprintOf(current)}\r\n`);
+  if (entries.some((fields) => fields[2] === current)) {
+    // Known: carry on as any host.
+  } else if (entries.length) {
+    fail(['@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@', '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @', '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@',
+      'IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!', `The fingerprint for the ED25519 key sent by the remote host is\r\n${fingerprintOf(current)}.`,
+      `Offending ED25519 key in ${knownHostsFile}:1`, `Host key for ${lookup} has changed and you have requested strict checking.`, 'Host key verification failed.'].join('\r\n'));
+  } else if (options.stricthostkeychecking === 'accept-new') {
+    fs.appendFileSync(knownHostsFile, `${lookup} ssh-ed25519 ${current}\n`);
+    process.stderr.write(`Warning: Permanently added '${lookup}' (ED25519) to the list of known hosts.\r\n`);
+  } else {
+    fail(`No ED25519 host key is known for ${lookup} and you have requested strict checking.\r\nHost key verification failed.`);
+  }
+}
 if (name.startsWith('refused')) fail(`${alias}: Permission denied (publickey).`);
-if (name.startsWith('hostkey')) fail(`No ED25519 host key is known for ${name} and you have requested strict checking.\r\nHost key verification failed.`);
 
 const hostDir = join(root, 'hosts', name.replace(/[^\w.-]/gu, '_'));
 const home = join(hostDir, 'home');
@@ -144,7 +212,10 @@ if (!name.startsWith('nopi') && !piElsewhere && !fs.existsSync(join(bin, 'pi')))
 }
 if (name.startsWith('linger')) {
   if (!fs.existsSync(join(bin, 'busctl'))) fs.writeFileSync(join(bin, 'busctl'), '#!/bin/sh\necho "b true"\n', { mode: 0o755 });
-  if (!fs.existsSync(join(bin, 'loginctl'))) fs.writeFileSync(join(bin, 'loginctl'), '#!/bin/sh\necho no\n', { mode: 0o755 });
+  const loginctl = name.startsWith('lingerfix') ? 'case "$*" in *enable-linger*) : > "$HOME/.linger-enabled"; exit 0;; esac\nif [ -e "$HOME/.linger-enabled" ]; then echo yes; else echo no; fi\n'
+    : name.startsWith('linger-refused') ? 'case "$*" in *enable-linger*) echo "Could not enable linger: Access denied" >&2; exit 1;; esac\necho no\n'
+      : 'echo no\n';
+  if (!fs.existsSync(join(bin, 'loginctl'))) fs.writeFileSync(join(bin, 'loginctl'), `#!/bin/sh\n${loginctl}`, { mode: 0o755 });
 }
 
 const env = {

@@ -4,7 +4,9 @@
 //               automatic fix exists and has not run yet.
 //   fix(ctx)    automatic only. Runs only in a full run, after which the check runs again.
 //   action      for one-click and assisted fixes: what the window offers. `available: false`
-//               marks the ones a later goal adds; until then the window offers Retry.
+//               marks the ones a later goal adds; until then the window offers Retry. It may
+//               be a function of (alias, error), when the fix depends on the failure. Each
+//               available one has a `description` of what will happen.
 // The runner reports each step's progress, so the host row can show a checklist.
 //
 // Everything a step runs on the host is one of SshHost's fixed scripts or commands, sent over
@@ -20,7 +22,7 @@ const NEEDS_RELAY = Symbol('needs relay');
 
 // Probe failures that belong to the host key and sign-in steps; any other (unreachable,
 // timeout, no ssh) is the reach step's.
-const LATER_PROBE_CODES = new Set(['host_key', 'auth']);
+const LATER_PROBE_CODES = new Set(['host_key', 'host_key_changed', 'auth']);
 
 // ctx.probe() runs the host check once per run; its failure is kept so each of the first
 // three steps can tell whether the failure is its own.
@@ -45,10 +47,22 @@ const STEPS = [
   },
   {
     id: 'host_key', label: 'Host key', resolution: 'one-click',
-    action: { id: 'accept_host_key', kind: 'one-click', label: 'Check and trust the host key…', available: false },
+    // H4: an unknown key can be trusted with one click, after the user compares its
+    // fingerprint. A CHANGED key never can: only the assisted removal of the old key is offered.
+    action: (alias, error) => error?.code === 'host_key_changed'
+      ? { id: 'remove_host_key', kind: 'assisted', label: 'Remove the old host key', available: true, ...(error.command ? { command: error.command } : {}),
+        description: `Only if you know ${alias} was reinstalled or its key was replaced: run this command in a terminal to remove the old key from this computer's known_hosts, then check again. Railyard then shows the new key's fingerprint for you to compare.` }
+      : { id: 'accept_host_key', kind: 'one-click', label: 'Check and trust the host key…', available: true,
+        description: `Railyard fetches ${alias}'s host key and shows its fingerprint. Nothing is trusted until you compare it with the host's and accept it; then ssh adds it to your known_hosts file.` },
     async check(ctx) {
       const error = await probeError(ctx);
       if (error?.code === 'host_key') throw error;
+      if (error?.code === 'host_key_changed') {
+        // Reads ssh's configuration only (ssh -G), to show the exact command.
+        const failure = new HostError(error.message, error.code);
+        failure.command = await ctx.ssh.hostKeyRemoval?.();
+        throw failure;
+      }
     },
   },
   {
@@ -102,7 +116,8 @@ const STEPS = [
   },
   {
     id: 'linger', label: 'Keep work running after logout', resolution: 'one-click',
-    action: { id: 'enable_linger', kind: 'one-click', label: 'Keep work running after logout', available: false },
+    action: (alias) => ({ id: 'enable_linger', kind: 'one-click', label: `Keep work running after you log out of ${alias}`, available: true,
+      description: `Runs "loginctl enable-linger" on ${alias}, without sudo, so the relay and Pi keep running after you log out or Railyard disconnects. "loginctl disable-linger" there undoes it.` }),
     async check(ctx) { checkLinger(ctx.alias, await ctx.probe()); },
   },
   {
@@ -133,7 +148,8 @@ const STEPS = [
     // Needs the relay connection: Pi is asked over it which models it has and whether it is
     // signed in. That is why it runs after the relay starts.
     id: 'pi_signin', label: 'Pi sign-in', resolution: 'one-click',
-    action: { id: 'copy_pi_setup', kind: 'one-click', label: 'Copy Pi setup from this computer…', available: true },
+    action: (alias) => ({ id: 'copy_pi_setup', kind: 'one-click', label: 'Copy Pi setup from this computer…', available: true,
+      description: `Shows which of this computer's Pi providers and models can be copied to ${alias}. Nothing is copied until you choose; then Railyard checks Pi there again.` }),
     async check(ctx) {
       if (!ctx.ssh.connected) return NEEDS_RELAY;
       ctx.runtime = await ctx.ssh.verifyPi();
@@ -145,13 +161,13 @@ const STEPS = [
 const STEP_IDS = STEPS.map(({ id }) => id);
 
 // The window's view of a step. Messages are the HostErrors' own, which never hold raw ssh output.
-function stepView(step, status, error) {
+function stepView(step, status, error, alias) {
   const view = { id: step.id, label: step.label, status };
   if (error) {
     view.code = error.code ?? 'failed';
     view.message = error.message;
   }
-  if (status === 'action' && step.action) view.action = { ...step.action };
+  if (status === 'action' && step.action) view.action = { ...(typeof step.action === 'function' ? step.action(alias, error) : step.action) };
   return view;
 }
 
@@ -193,7 +209,7 @@ async function runSetup(ssh, { checksOnly = false, onProgress = () => {}, stopIf
     } catch (error) {
       if (error?.code === 'cancelled') throw error;
       const failure = error instanceof HostError ? error : new HostError(`Railyard could not check ${step.label.toLowerCase()} on ${ssh.alias}. Retry to check again.`, 'failed');
-      views[index] = stepView(step, step.action ? 'action' : 'failed', failure);
+      views[index] = stepView(step, step.action ? 'action' : 'failed', failure, ssh.alias);
       report();
       if (checksOnly) return { ok: false, steps: views.map((view) => ({ ...view })) };
       throw failure;

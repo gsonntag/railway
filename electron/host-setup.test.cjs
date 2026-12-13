@@ -128,7 +128,7 @@ function hashTree(dir) {
 test('H1.3: running only the checks leaves every fixture host\'s files byte-identical', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
-  const names = ['fresh', 'installed', 'nonode', 'oldnode', 'nvmnode', 'nodl', 'nospace', 'nopi', 'oldpi', 'linger', 'insecure', 'nosignin', 'hostkey-new', 'refused-key', 'unreachable'];
+  const names = ['fresh', 'installed', 'nonode', 'oldnode', 'nvmnode', 'nodl', 'nospace', 'nopi', 'oldpi', 'linger', 'lingerfix', 'linger-refused', 'insecure', 'nosignin', 'hostkey-new', 'hostkey-changed', 'refused-key', 'unreachable'];
   const expected = {
     fresh: { relay_files: 'ok', relay_install: 'unchecked', relay_start: 'unchecked', pi_signin: 'unchecked' },
     installed: { relay_install: 'ok', relay_start: 'unchecked', pi_signin: 'unchecked' },
@@ -144,6 +144,10 @@ test('H1.3: running only the checks leaves every fixture host\'s files byte-iden
     linger: { linger: 'action' },
     insecure: { relay_files: 'failed', relay_install: 'pending' },
     'hostkey-new': { reach: 'ok', host_key: 'action' },
+    lingerfix: { linger: 'action' },
+    'linger-refused': { linger: 'action' },
+    // H4: a changed key's step reads ssh's own configuration (ssh -G, on this computer) for the command it shows.
+    'hostkey-changed': { reach: 'ok', host_key: 'action' },
     'refused-key': { host_key: 'ok', sign_in: 'action' },
     unreachable: { reach: 'failed', host_key: 'pending' },
   };
@@ -168,7 +172,7 @@ test('H1.3: running only the checks leaves every fixture host\'s files byte-iden
     assert.equal(fs.existsSync(join(home, '.railyard', 'relay', 'relay.sock')), false, `${name}: no relay was started`);
     assert.deepEqual(result.steps, reports.at(-1));
     // Only the read-only host check ran: no upload, no relay command.
-    assert.deepEqual(fixture.sshCalls().slice(callsBefore).map((args) => args.at(-1)), ['sh -s'], name);
+    assert.deepEqual(fixture.sshCalls().slice(callsBefore).filter((args) => !args.includes('-G')).map((args) => args.at(-1)), ['sh -s'], name);
     const got = statuses(result.steps);
     for (const [step, status] of Object.entries(expected[name] ?? {})) assert.equal(got[step], status, `${name}: ${step}`);
     assert.equal(result.ok, !result.steps.some((step) => step.status === 'failed' || step.status === 'action'), name);

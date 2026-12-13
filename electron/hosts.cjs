@@ -17,6 +17,8 @@ const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
 const HOSTS_VERSION = 1;
 const HOST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const LOCAL = 'local';
+// How long a shown host key can be accepted.
+const HOST_KEY_SCAN_MS = 10 * 60_000;
 const envMs = (name, fallback) => {
   const value = Number(process.env[name]);
   return Number.isFinite(value) && value > 0 ? value : fallback;
@@ -258,6 +260,7 @@ class HostRegistry {
     // This computer's Pi agent folder, for Pi setup copies.
     this.localAgentDir = localAgentDir ?? agentDir(env);
     this.copies = new PiSetupCopies();
+    this.hostKeyScans = new Map(); // hostId → the host key scan last shown (H4)
     // The side panel's remote terminals (electron/remote-terminals.cjs) listen here for terminal
     // output and for hosts connecting and dropping.
     this.panel = new EventEmitter();
@@ -351,6 +354,7 @@ class HostRegistry {
     host.removeAllListeners();
     this.hosts.delete(hostId);
     this.held.delete(hostId);
+    this.hostKeyScans.delete(hostId);
     this.save();
     return { removed: true };
   }
@@ -402,6 +406,51 @@ class HostRegistry {
   async thinkingLevels(hostId, modelId) {
     const host = this.host(hostId);
     return host === this.local ? host.thinkingLevels(modelId) : checkLevels(await host.request('thinking_levels', { modelId }));
+  }
+
+  // ---- One-click fixes (H4) --------------------------------------------------------
+  // Each is started by the user from the host's checklist, by host ID only.
+
+  // Fetches the host's unknown key for the user to compare. The keys stay here; the window
+  // gets only their types and fingerprints. A changed key is refused (electron/ssh-host.cjs).
+  async scanHostKey(hostId) {
+    const host = this.remote(hostId);
+    this.hostKeyScans.delete(hostId);
+    const scan = await this.makeSsh(host.sshOptions()).scanHostKey();
+    if (scan.trusted) return { trusted: true };
+    this.hostKeyScans.set(hostId, { ...scan, at: Date.now() });
+    return { alias: host.record.alias, hostname: scan.hostname, port: scan.port, keys: scan.keys.map(({ type, name, fingerprint }) => ({ type, name, fingerprint })) };
+  }
+
+  // Trusts the key last shown for this host (ssh writes its own known_hosts), then connects.
+  async acceptHostKey(hostId) {
+    const host = this.remote(hostId);
+    const scan = this.hostKeyScans.get(hostId);
+    this.hostKeyScans.delete(hostId);
+    if (!scan || Date.now() - scan.at > HOST_KEY_SCAN_MS) {
+      throw new HostError(`Railyard no longer has the key it showed for ${host.record.label}. Check and trust the host key again.`, 'host_key_expired');
+    }
+    const accepted = await this.makeSsh(host.sshOptions()).acceptHostKey(scan);
+    await host.connect().catch(() => {});
+    this.scheduleIdle(host);
+    return { ...(accepted.fingerprint ? { fingerprint: accepted.fingerprint } : {}), host: host.info() };
+  }
+
+  // Declining: forget the shown key. Nothing was written anywhere.
+  cancelHostKey(hostId) {
+    this.remote(hostId);
+    return { cancelled: this.hostKeyScans.delete(hostId) };
+  }
+
+  // "Keep work running after you log out": loginctl enable-linger on the host, no sudo. When
+  // the host refuses, returns the assisted sudo command for the user to run.
+  async enableLinger(hostId) {
+    const host = this.remote(hostId);
+    const result = await this.makeSsh(host.sshOptions()).enableLinger();
+    if (!result.enabled) return { enabled: false, command: result.command };
+    await host.connect().catch(() => {});
+    this.scheduleIdle(host);
+    return { enabled: true, host: host.info() };
   }
 
   // ---- Copying a Pi setup ------------------------------------------------------

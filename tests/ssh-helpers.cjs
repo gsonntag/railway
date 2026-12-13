@@ -68,6 +68,9 @@ async function makeSshFixture(extraEnv = {}) {
   fs.mkdirSync(bin);
   fs.copyFileSync(join(__dirname, 'fake-ssh.cjs'), join(bin, 'ssh'));
   fs.chmodSync(join(bin, 'ssh'), 0o755);
+  // The same script answers as ssh-keyscan (H4), with the fake hosts' keys.
+  fs.copyFileSync(join(__dirname, 'fake-ssh.cjs'), join(bin, 'ssh-keyscan'));
+  fs.chmodSync(join(bin, 'ssh-keyscan'), 0o755);
   // Never the real nodejs.org: a host that needs Node.js gets the fixture archive.
   const nodeDist = makeNodeDist(join(root, 'node-dist'));
   // Never the real npm registry: a host that needs Pi gets the fixture package.
@@ -76,6 +79,7 @@ async function makeSshFixture(extraEnv = {}) {
   const relay = buildRelay();
   return {
     root, bin, env, relay, nodeDist, piDist,
+    knownHosts: join(root, 'known_hosts'),
     home: (alias) => join(root, 'hosts', alias.replace(/^[^@]*@/u, ''), 'home'),
     relayDir: (alias) => join(root, 'hosts', alias.replace(/^[^@]*@/u, ''), 'home', '.railyard', 'relay'),
     sshCalls() {

@@ -1,0 +1,152 @@
+// One-click fixes (docs/host-setup-plan.md, H4): trusting an unknown host key and keeping a
+// host's processes running after logout. Nothing here runs on its own: each is started by a
+// click in the host's checklist.
+//
+// Host keys. ssh's own output says whether a host's key is unknown or CHANGED. Only an
+// unknown key can be trusted here: Railyard fetches it with ssh-keyscan (host and port from
+// `ssh -G`), shows its SHA256 fingerprints, and on accept connects once with
+// StrictHostKeyChecking=accept-new, so ssh itself writes the known_hosts file it is configured
+// to use. Railyard never writes a known_hosts file of the user's. Before that, it checks with
+// a private, temporary known_hosts file holding exactly the keys it showed that the host still
+// presents one of them, and afterwards that the key ssh accepted is one of them. A changed key
+// is never accepted by Railyard: the window shows a warning and the ssh-keygen -R command.
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const { isAbsolute, join } = require('node:path');
+
+const KEY_TYPES = new Set(['ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'ssh-rsa',
+  'sk-ssh-ed25519@openssh.com', 'sk-ecdsa-sha2-nistp256@openssh.com']);
+const KEY_NAMES = { 'ssh-ed25519': 'ED25519', 'ecdsa-sha2-nistp256': 'ECDSA', 'ecdsa-sha2-nistp384': 'ECDSA', 'ecdsa-sha2-nistp521': 'ECDSA', 'ssh-rsa': 'RSA',
+  'sk-ssh-ed25519@openssh.com': 'ED25519-SK', 'sk-ecdsa-sha2-nistp256@openssh.com': 'ECDSA-SK' };
+// A host name or IP address as `ssh -G` prints it. ssh-keyscan gets it after "--".
+const HOSTNAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9._:-]{0,252}$/u;
+const FINGERPRINT_PATTERN = /^SHA256:[A-Za-z0-9+/]{43}$/u;
+// The name the check's temporary known_hosts file lists the shown keys under.
+const CHECK_ALIAS = 'railyard-host-key-check';
+const SCAN_TIMEOUT_S = 10;
+const MAX_KEYS = 8;
+
+// The SHA256 fingerprint of a public key blob, as `ssh-keygen -lf` prints it.
+function fingerprint(blob) {
+  return `SHA256:${createHash('sha256').update(blob).digest('base64').replace(/=+$/u, '')}`;
+}
+
+// A public key from a known_hosts or ssh-keyscan line, checked: a known type, base64 whose
+// blob starts with that same type. Returns { type, key, blob } or null.
+function parseKey(type, key) {
+  if (!KEY_TYPES.has(type) || typeof key !== 'string' || key.length > 16_384 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(key)) return null;
+  const blob = Buffer.from(key, 'base64');
+  if (blob.length < 4) return null;
+  const length = blob.readUInt32BE(0);
+  if (length !== Buffer.byteLength(type) || blob.subarray(4, 4 + length).toString('latin1') !== type || blob.length <= 4 + length) return null;
+  return { type, key, blob };
+}
+
+// ssh-keyscan's output: "<host> <type> <base64>" lines, comments start with "#". Returns the
+// distinct valid keys, each with its fingerprint.
+function parseKeyscan(text) {
+  const keys = [];
+  for (const line of String(text).split('\n')) {
+    const fields = line.trim().split(/\s+/u);
+    if (!line.trim() || line.trim().startsWith('#') || fields.length < 3) continue;
+    const parsed = parseKey(fields[1], fields[2]);
+    if (!parsed || keys.some((key) => key.key === parsed.key)) continue;
+    keys.push({ type: parsed.type, name: KEY_NAMES[parsed.type], key: parsed.key, fingerprint: fingerprint(parsed.blob) });
+    if (keys.length >= MAX_KEYS) break;
+  }
+  // ED25519 first: the key ssh prefers, and the one users usually compare.
+  const order = [...KEY_TYPES];
+  return keys.sort((a, b) => order.indexOf(a.type) - order.indexOf(b.type));
+}
+
+// `ssh -G <alias>`'s output: the configuration ssh would use for that alias.
+function parseSshConfig(text) {
+  const values = {};
+  for (const line of String(text).split('\n')) {
+    const match = /^([a-z0-9]{1,40}) (.{1,4096})$/u.exec(line.trim());
+    if (match && !(match[1] in values)) values[match[1]] = match[2];
+  }
+  const port = Number(values.port ?? 22);
+  const files = (value) => (value ?? '').split(/\s+/u).filter(Boolean);
+  return {
+    hostname: values.hostname ?? '',
+    port: Number.isInteger(port) && port > 0 && port < 65_536 ? port : null,
+    hostKeyAlias: values.hostkeyalias && values.hostkeyalias !== 'none' ? values.hostkeyalias : null,
+    knownHostsFiles: files(values.userknownhostsfile),
+    proxy: Boolean((values.proxyjump && values.proxyjump !== 'none') || (values.proxycommand && values.proxycommand !== 'none')),
+  };
+}
+
+// The name ssh looks the host up by in known_hosts.
+function knownHostsName(config) {
+  if (config.hostKeyAlias) return config.hostKeyAlias;
+  return config.port === 22 ? config.hostname : `[${config.hostname}]:${config.port}`;
+}
+
+// What ssh's error output says about the host key: 'changed', 'unknown' or null.
+function hostKeyProblem(stderr) {
+  const text = String(stderr);
+  if (/REMOTE HOST IDENTIFICATION HAS CHANGED|Host key for .{1,300} has changed|Offending \S+ key in|POSSIBLE DNS SPOOFING/iu.test(text)) return 'changed';
+  if (/Host key verification failed|No (?:ED25519|RSA|ECDSA|DSA)?[- ]?(?:SK )?host key is known/iu.test(text)) return 'unknown';
+  return null;
+}
+
+// The fingerprint of the key the host sent, from `ssh -v`'s "Server host key:" line.
+function serverKeyFingerprint(stderr) {
+  const match = /Server host key: (\S{1,60}) (SHA256:[A-Za-z0-9+/]{43})\b/u.exec(String(stderr));
+  return match ? { type: match[1], fingerprint: match[2] } : null;
+}
+
+// A word for a command shown to the user: as is when it needs no quoting, else in single quotes.
+function shellWord(value) {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/u.test(value)) return value;
+  return value.includes("'") ? null : `'${value}'`;
+}
+
+// The assisted command that removes a changed key from the known_hosts file ssh uses for this
+// host, as ssh itself suggests it. Railyard only shows it; the user runs it.
+function removeKeyCommand(config, home = os.homedir()) {
+  const name = shellWord(knownHostsName(config));
+  if (!name) return null;
+  let file = config.knownHostsFiles[0] ?? '~/.ssh/known_hosts';
+  if (file.startsWith('~/')) file = join(home, file.slice(2));
+  if (file === join(home, '.ssh', 'known_hosts')) return `ssh-keygen -R ${name}`;
+  const quoted = isAbsolute(file) && !/[\0-\x1f]/u.test(file) ? shellWord(file) : null;
+  return quoted ? `ssh-keygen -f ${quoted} -R ${name}` : null;
+}
+
+// A private temporary known_hosts file listing `keys` under CHECK_ALIAS, for the check before
+// accepting. Returns { file, remove }.
+function checkKnownHosts(keys) {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'railyard-host-key-'));
+  const file = join(dir, 'known_hosts');
+  const remove = () => fs.rmSync(dir, { recursive: true, force: true });
+  if (/\s|"/u.test(file)) { remove(); throw new Error('The temporary folder path has spaces.'); }
+  fs.writeFileSync(file, keys.map(({ type, key }) => `${CHECK_ALIAS} ${type} ${key}\n`).join(''), { mode: 0o600 });
+  return { file, remove };
+}
+
+// ---- Linger -----------------------------------------------------------------------------
+// Sent on stdin to `sh -s`. Asks logind, without a password prompt, to keep the user's
+// processes after logout, then reads whether it now does. Prints key=value lines only.
+const LINGER_SCRIPT = `
+echo "user=$(id -un 2>/dev/null)"
+echo "uid=$(id -u 2>/dev/null)"
+loginctl --no-ask-password enable-linger </dev/null >/dev/null 2>&1; echo "code=$?"
+echo "linger=$(loginctl show-user "$(id -u)" --property=Linger --value 2>/dev/null)"
+`;
+const USER_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]{0,31}$/u;
+
+// The assisted command for a host that refused: by user name when it is a plain one, else by
+// user ID. null when neither is valid.
+function sudoLingerCommand(values) {
+  if (USER_PATTERN.test(values.user ?? '')) return `sudo loginctl enable-linger ${values.user}`;
+  if (/^\d{1,10}$/u.test(values.uid ?? '')) return `sudo loginctl enable-linger ${values.uid}`;
+  return null;
+}
+
+module.exports = {
+  fingerprint, parseKey, parseKeyscan, parseSshConfig, knownHostsName, hostKeyProblem, serverKeyFingerprint, removeKeyCommand, checkKnownHosts,
+  LINGER_SCRIPT, sudoLingerCommand, HOSTNAME_PATTERN, FINGERPRINT_PATTERN, CHECK_ALIAS, SCAN_TIMEOUT_S,
+};

@@ -708,7 +708,7 @@ export function LocalApp() {
               <p className="host-alias">{host.alias}</p>
               {host.steps && <HostChecklist host={host} steps={host.steps}
                 onCopyPiSetup={window.railyard?.hosts.planPiSetupCopy ? () => setCopySetup({ hostId: host.id, direction: 'to_host' }) : undefined}
-                onRetry={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})} />}
+                onRetry={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})} onHost={updateHost} />}
               {host.message && !blockingStep(host) && <p className={host.status === 'attention' ? 'host-error' : 'host-message'}>{host.message}</p>}
               {offersCopy(host) && !blockingStep(host) && window.railyard?.hosts.planPiSetupCopy && <div className="host-actions">
                 <button type="button" className="primary" onClick={() => setCopySetup({ hostId: host.id, direction: 'to_host' })}>Copy Pi setup from this computer…</button>
@@ -915,19 +915,15 @@ function StepIcon({ status }: { status: HostSetupStepStatus }) {
 }
 
 /** The host's setup checklist: ✓ done, a spinner while checking, ⚠ with its fix, ✕ with its message. */
-function HostChecklist({ host, steps, onCopyPiSetup, onRetry }: { host: RailyardHost; steps: HostSetupStep[]; onCopyPiSetup?: () => void; onRetry: () => void }) {
+function HostChecklist({ host, steps, onCopyPiSetup, onRetry, onHost }: { host: RailyardHost; steps: HostSetupStep[]; onCopyPiSetup?: () => void; onRetry: () => void; onHost: (host: RailyardHost) => void }) {
   const blocking = blockingStep(host);
   const done = steps.filter((step) => step.status === 'ok').length;
   const list = (shown: HostSetupStep[], name = 'Setup checks') => <ol className="setup-steps" aria-label={name}>
     {shown.map((step) => <li key={step.id} className={`setup-step is-${step.status}`}>
       <div className="setup-step-row"><StepIcon status={step.status} /><span title={step.status === 'ok' || step.status === 'running' ? step.note : undefined}>{step.label}{(step.status === 'ok' || step.status === 'running') && step.note && <span className="setup-step-note"> · {step.note}</span>}</span></div>
       {step === blocking && <div className="setup-step-detail">
-        {step.message && <p className={step.status === 'failed' ? 'host-error' : 'host-message'}>{step.message}</p>}
-        <div className="host-actions">
-          {step.action?.id === 'copy_pi_setup' && step.action.available && onCopyPiSetup
-            ? <button type="button" className="primary" onClick={onCopyPiSetup}>{step.action.label}</button>
-            : <button type="button" className={step.status === 'action' ? 'primary' : undefined} onClick={onRetry}><RotateCw /> Check again</button>}
-        </div>
+        {step.message && <p className={step.status === 'failed' || step.code === 'host_key_changed' ? 'host-error' : 'host-message'}>{step.message}</p>}
+        <StepFix key={`${step.id}:${step.code ?? ''}:${step.action?.id ?? ''}`} host={host} step={step} onCopyPiSetup={onCopyPiSetup} onRetry={onRetry} onHost={onHost} />
       </div>}
     </li>)}
   </ol>;
@@ -948,6 +944,119 @@ function HostChecklist({ host, steps, onCopyPiSetup, onRetry }: { host: Railyard
     </details>}
     {list([blocking])}
     {later.length > 0 && <p className="setup-later">Not checked yet: {later.map((step) => step.label).join(', ')}</p>}
+  </>;
+}
+
+const retryButton = (onRetry: () => void, primary = false) => <button type="button" className={primary ? 'primary' : undefined} onClick={onRetry}><RotateCw /> Check again</button>;
+
+/** An assisted fix's exact command with a copy button. H5 opens it in a terminal tab. */
+function CommandLine({ command, what }: { command: string; what: string }) {
+  const [copied, setCopied] = useState(false);
+  return <div className="pi-setup-command"><code>{command}</code>
+    <button type="button" aria-label={`Copy the command to ${what}`} onClick={() => void copyText(command).then(setCopied)}>{copied ? <><Check /> Copied</> : 'Copy'}</button></div>;
+}
+
+/** A blocking step's fix: its one-click button with what will happen, or its assisted command, or Check again. */
+function StepFix({ host, step, onCopyPiSetup, onRetry, onHost }: { host: RailyardHost; step: HostSetupStep; onCopyPiSetup?: () => void; onRetry: () => void; onHost: (host: RailyardHost) => void }) {
+  const action = step.action?.available ? step.action : undefined;
+  const api = window.railyard?.hosts;
+  const description = action?.description ? <p className="setup-fix-description">{action.description}</p> : null;
+  if (action?.id === 'copy_pi_setup' && onCopyPiSetup) {
+    return <>{description}<div className="host-actions"><button type="button" className="primary" onClick={onCopyPiSetup}>{action.label}</button></div></>;
+  }
+  if (action?.id === 'accept_host_key' && api?.scanHostKey) return <HostKeyFix host={host} action={action} onRetry={onRetry} onHost={onHost} />;
+  if (action?.id === 'enable_linger' && api?.enableLinger) return <LingerFix host={host} action={action} onRetry={onRetry} onHost={onHost} />;
+  if (action?.id === 'remove_host_key') {
+    // A changed key: no button accepts it. Only the command to remove the old key, run by the user.
+    return <>{description}
+      {action.command ? <CommandLine command={action.command} what="remove the old host key" /> : <p className="host-message">Remove the old key with ssh-keygen -R for this host, then check again.</p>}
+      <div className="host-actions">{retryButton(onRetry)}</div></>;
+  }
+  return <div className="host-actions">{retryButton(onRetry, step.status === 'action')}</div>;
+}
+
+/** Unknown host key: fetch it, show its fingerprints to compare, and trust it only on accept. */
+function HostKeyFix({ host, action, onRetry, onHost }: { host: RailyardHost; action: HostSetupAction; onRetry: () => void; onHost: (host: RailyardHost) => void }) {
+  const [scan, setScan] = useState<Extract<HostKeyScan, { keys: unknown }> | null>(null);
+  const [busy, setBusy] = useState<'' | 'scanning' | 'accepting'>('');
+  const [error, setError] = useState('');
+  const api = window.railyard!.hosts;
+  async function fetchKey() {
+    setBusy('scanning');
+    setError('');
+    try {
+      const result = await api.scanHostKey!(host.id);
+      if (result.trusted) onRetry();
+      else setScan(result);
+    } catch (failure) { setError(errorMessage(failure)); }
+    setBusy('');
+  }
+  async function accept() {
+    setBusy('accepting');
+    setError('');
+    try {
+      const result = await api.acceptHostKey!(host.id);
+      setScan(null);
+      onHost(result.host);
+    } catch (failure) {
+      setScan(null);
+      setError(errorMessage(failure));
+    }
+    setBusy('');
+  }
+  function decline() {
+    setScan(null);
+    void api.cancelHostKey?.(host.id).catch(() => {});
+  }
+  if (scan) {
+    return <div className="host-key-check" role="group" aria-label="Host key fingerprint">
+      <p className="host-message">{scan.alias} ({scan.hostname}{scan.port === 22 ? '' : ` port ${scan.port}`}) presents {scan.keys.length === 1 ? 'this host key' : 'these host keys'}. Compare the fingerprint with the host's before you trust it: on the host, <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code> prints it.</p>
+      <ul className="host-key-list">{scan.keys.map((key) => <li key={key.fingerprint}><span>{key.name}</span> <code>{key.fingerprint}</code></li>)}</ul>
+      <div className="host-actions">
+        <button type="button" className="primary" disabled={Boolean(busy)} onClick={() => void accept()}>{busy === 'accepting' ? 'Trusting…' : 'Trust and connect'}</button>
+        <button type="button" disabled={Boolean(busy)} onClick={decline}>Don’t trust</button>
+      </div>
+    </div>;
+  }
+  return <>
+    {action.description && <p className="setup-fix-description">{action.description}</p>}
+    {error && <p className="host-error" role="alert">{error}</p>}
+    <div className="host-actions">
+      <button type="button" className="primary" disabled={Boolean(busy)} onClick={() => void fetchKey()}>{busy === 'scanning' ? 'Fetching the host key…' : action.label}</button>
+      {retryButton(onRetry)}
+    </div>
+  </>;
+}
+
+/** Linger: enable it without sudo; when the host refuses, show the sudo command to run there. */
+function LingerFix({ host, action, onRetry, onHost }: { host: RailyardHost; action: HostSetupAction; onRetry: () => void; onHost: (host: RailyardHost) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [refused, setRefused] = useState<{ command: string | null } | null>(null);
+  const [error, setError] = useState('');
+  async function enable() {
+    setBusy(true);
+    setError('');
+    try {
+      const result = await window.railyard!.hosts.enableLinger!(host.id);
+      if (result.enabled) onHost(result.host);
+      else setRefused({ command: result.command });
+    } catch (failure) { setError(errorMessage(failure)); }
+    setBusy(false);
+  }
+  if (refused) {
+    return <>
+      <p className="host-message">{host.alias} did not allow this without an administrator. Run this command on {host.alias} in a terminal (it asks for your password there), then check again.</p>
+      {refused.command ? <CommandLine command={refused.command} what="keep work running after logout" /> : <p className="host-message">Ask an administrator of {host.alias} to run “sudo loginctl enable-linger” for your user.</p>}
+      <div className="host-actions">{retryButton(onRetry, true)}</div>
+    </>;
+  }
+  return <>
+    {action.description && <p className="setup-fix-description">{action.description}</p>}
+    {error && <p className="host-error" role="alert">{error}</p>}
+    <div className="host-actions">
+      <button type="button" className="primary" disabled={busy} onClick={() => void enable()}>{busy ? 'Turning it on…' : action.label}</button>
+      {retryButton(onRetry)}
+    </div>
   </>;
 }
 

@@ -137,8 +137,8 @@ test('hosts.json, remove confirmation, and input validation', async (t) => {
   const ctx = await setup(t, { hosts: [{ id: HOST_A, kind: 'ssh', label: 'Alpha', alias: 'alpha', autoReconnect: false }], sessions: [remoteEntry('busy-remote', HOST_A, 'working')] });
   const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
   assert.deepEqual(Object.keys(handlers).filter((name) => name.startsWith('hosts:')).sort(), [
-    'hosts:add', 'hosts:apply-pi-setup-copy', 'hosts:cancel-pi-setup-copy', 'hosts:close-terminal', 'hosts:connect', 'hosts:disconnect', 'hosts:list', 'hosts:list-directories',
-    'hosts:plan-pi-setup-copy', 'hosts:remove', 'hosts:set-auto-reconnect', 'hosts:terminals',
+    'hosts:accept-host-key', 'hosts:add', 'hosts:apply-pi-setup-copy', 'hosts:cancel-host-key', 'hosts:cancel-pi-setup-copy', 'hosts:close-terminal', 'hosts:connect', 'hosts:disconnect', 'hosts:enable-linger', 'hosts:list', 'hosts:list-directories',
+    'hosts:plan-pi-setup-copy', 'hosts:remove', 'hosts:scan-host-key', 'hosts:set-auto-reconnect', 'hosts:terminals',
   ]);
   await assert.rejects(handlers['hosts:add']('a;rm -rf ~'), (error) => error.code === 'invalid_alias');
   await assert.rejects(handlers['hosts:add']('ok-host', 'x'.repeat(61)), /label/u);

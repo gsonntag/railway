@@ -91,6 +91,11 @@ function createHostHandlers({ hosts, store, chooseFolder }) {
       if (!COPY_DIRECTIONS.has(direction)) throw new Error('Invalid copy direction.');
       return hosts.planPiSetupCopy(hostId, direction);
     },
+    // One-click fixes (H4): by host ID only. The host key accepted is the one main showed.
+    'hosts:scan-host-key': async (hostId) => hosts.scanHostKey(validateHostId(hostId)),
+    'hosts:accept-host-key': async (hostId) => hosts.acceptHostKey(validateHostId(hostId)),
+    'hosts:cancel-host-key': async (hostId) => hosts.cancelHostKey(validateHostId(hostId)),
+    'hosts:enable-linger': async (hostId) => hosts.enableLinger(validateHostId(hostId)),
     'hosts:apply-pi-setup-copy': async (token, choices) => hosts.applyPiSetupCopy(validateCopyToken(token), validateCopyChoices(choices)),
     'hosts:cancel-pi-setup-copy': async (token) => hosts.cancelPiSetupCopy(validateCopyToken(token)),
   };

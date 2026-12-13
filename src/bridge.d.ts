@@ -43,11 +43,17 @@ declare global {
   type HostSetupStepStatus = 'pending' | 'running' | 'ok' | 'action' | 'failed' | 'unchecked';
   /** A one-click or assisted fix. `available: false` until a later goal adds it; the window offers Retry. */
   interface HostSetupAction {
-    id: 'accept_host_key' | 'copy_ssh_key' | 'enable_linger' | 'copy_pi_setup';
+    id: 'accept_host_key' | 'remove_host_key' | 'copy_ssh_key' | 'enable_linger' | 'copy_pi_setup';
     kind: 'one-click' | 'assisted';
     label: string;
     available: boolean;
+    /** What will happen, in plain words. */
+    description?: string;
+    /** An assisted fix's exact command, for the user to run. */
+    command?: string;
   }
+  /** An unknown host key, fetched for the user to compare. Only types and fingerprints. */
+  type HostKeyScan = { trusted: true } | { trusted?: undefined; alias: string; hostname: string; port: number; keys: { type: string; name: string; fingerprint: string }[] };
   interface HostSetupStep {
     id: 'reach' | 'host_key' | 'sign_in' | 'platform' | 'node' | 'pi' | 'linger' | 'relay_files' | 'relay_install' | 'relay_start' | 'pi_signin';
     label: string;
@@ -308,6 +314,14 @@ declare global {
         /** Copies the checked providers. A checked "different" provider is replaced. */
         applyPiSetupCopy(token: string, choices: { providers: string[]; selection?: PiSetupSelectionMode; confirmedBaseUrls?: string[] }): Promise<PiSetupResult>;
         cancelPiSetupCopy(token: string): Promise<{ cancelled: boolean }>;
+        /** H4: fetches an unknown host key; a changed one is refused. Nothing is trusted yet. */
+        scanHostKey?(hostId: string): Promise<HostKeyScan>;
+        /** Trusts the key last shown for this host (ssh writes known_hosts), then connects. */
+        acceptHostKey?(hostId: string): Promise<{ fingerprint?: string; host: RailyardHost }>;
+        /** Declines the shown key: nothing is written. */
+        cancelHostKey?(hostId: string): Promise<{ cancelled: boolean }>;
+        /** loginctl enable-linger on the host, without sudo; when refused, the sudo command to run. */
+        enableLinger?(hostId: string): Promise<{ enabled: true; host: RailyardHost } | { enabled: false; command: string | null }>;
         /** Terminals still open on a host (none known while it is disconnected). */
         terminals(hostId: string): Promise<{ connected: boolean; terminals: HostTerminalInfo[] }>;
         closeTerminal(hostId: string, terminalId: string): Promise<{ closed: boolean }>;

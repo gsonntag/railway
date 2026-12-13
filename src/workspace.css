@@ -455,6 +455,14 @@ select option { background: #24262b; color: var(--text); }
 .setup-step-icon svg.is-spinning { animation: diff-spin 0.9s linear infinite; }
 @media (prefers-reduced-motion: reduce) { .setup-step-icon svg.is-spinning { animation: none; } }
 .setup-step-detail { display: grid; gap: 5px; margin: 3px 0 4px 19px; }
+.setup-step-detail .pi-setup-command { grid-column: auto; margin-top: 0; }
+.setup-fix-description { margin: 0; color: var(--quiet); line-height: 1.35; overflow-wrap: anywhere; }
+.host-key-check { display: grid; gap: 5px; }
+.host-key-check p code { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.host-key-list { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; }
+.host-key-list li { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+.host-key-list span { flex: none; min-width: 54px; color: var(--muted); }
+.host-key-list code { min-width: 0; padding: 2px 6px; border-radius: 4px; background: #26282d; color: var(--body); font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
 .setup-later { margin: 0; color: var(--quiet); line-height: 1.35; }
 .setup-summary summary { color: var(--muted); cursor: pointer; }
 .setup-summary summary:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }

@@ -11,10 +11,13 @@ const STEPS: [string, string][] = [
 ];
 const PI_SIGNIN = 'Pi on dev-box is not signed in. Run "ssh dev-box", start pi and sign in with /login (or add an API key), then retry.';
 
-type Scenario = 'signin' | 'hostkey' | 'unreachable' | 'connected';
+type Scenario = 'signin' | 'hostkey' | 'unreachable' | 'connected' | 'hostkey-new' | 'hostkey-changed' | 'linger' | 'linger-refused';
+const FINGERPRINT = 'SHA256:9zVG9y87eYQp1hX9Xv+kzBDofnZdXemfDh3eD2gljhw';
+const CHANGED = "WARNING: dev-box's host key has CHANGED since this computer last connected. This can mean someone is intercepting the connection (an attack). It can also mean dev-box was reinstalled or its key was replaced. Railyard never accepts a changed host key. Only if you know why it changed, remove the old key with ssh-keygen -R, then check again to compare the new key's fingerprint.";
+const LINGER = 'dev-box stops your processes when you log out, so remote work would stop whenever Railyard disconnects. Run "loginctl enable-linger" on dev-box, then retry.';
 
 async function openApp(page: Page, scenario: Scenario) {
-  await page.addInitScript(({ hostId, newId, steps, scenario, piSignin }) => {
+  await page.addInitScript(({ hostId, newId, steps, scenario, piSignin, fingerprint, changed, linger }) => {
     const calls: unknown[][] = [];
     const win = window as unknown as { __calls: unknown[][]; __emit: (event: unknown) => void; __next: (() => void) | null; railyard: unknown };
     win.__calls = calls;
@@ -31,7 +34,17 @@ async function openApp(page: Page, scenario: Scenario) {
       unreachable: { host: { status: 'disconnected', code: 'unreachable', message: 'Railyard could not reach dev-box. Check the host name and your network, and that "ssh dev-box" works in a terminal, then retry.',
         steps: view(0, 'failed', { code: 'unreachable', message: 'Railyard could not reach dev-box. Check the host name and your network, and that "ssh dev-box" works in a terminal, then retry.' }) } },
       connected: { host: { status: 'connected', steps: view(11, 'ok') } },
+      'hostkey-new': { host: { status: 'attention', code: 'host_key', message: 'dev-box\'s host key is not trusted on this computer yet.',
+        steps: view(1, 'action', { code: 'host_key', message: 'dev-box\'s host key is not trusted on this computer yet.', action: { id: 'accept_host_key', kind: 'one-click', label: 'Check and trust the host key…', available: true,
+          description: 'Railyard fetches dev-box\'s host key and shows its fingerprint. Nothing is trusted until you compare it with the host\'s and accept it; then ssh adds it to your known_hosts file.' } }) } },
+      'hostkey-changed': { host: { status: 'attention', code: 'host_key_changed', message: changed,
+        steps: view(1, 'action', { code: 'host_key_changed', message: changed, action: { id: 'remove_host_key', kind: 'assisted', label: 'Remove the old host key', available: true, command: 'ssh-keygen -R dev-box',
+          description: 'Only if you know dev-box was reinstalled or its key was replaced: run this command in a terminal to remove the old key from this computer\'s known_hosts, then check again.' } }) } },
+      linger: { host: { status: 'attention', code: 'linger', message: linger,
+        steps: view(6, 'action', { code: 'linger', message: linger, action: { id: 'enable_linger', kind: 'one-click', label: 'Keep work running after you log out of dev-box', available: true,
+          description: 'Runs "loginctl enable-linger" on dev-box, without sudo, so the relay and Pi keep running after you log out or Railyard disconnects.' } }) } },
     };
+    failures['linger-refused'] = failures.linger;
     const host = { id: hostId, kind: 'ssh', label: 'Dev box', alias: 'dev-box', autoReconnect: false, ...failures[scenario].host };
     const fresh = (extra: Record<string, unknown>) => ({ id: newId, kind: 'ssh', label: 'Fresh box', alias: 'me@fresh-box', autoReconnect: false, ...extra });
     // Adding a host ticks through every step, as main reports it, then ends connected. The
@@ -82,9 +95,28 @@ async function openApp(page: Page, scenario: Scenario) {
           };
         },
         cancelPiSetupCopy: async () => ({ cancelled: true }),
+        // H4: main's one-click fixes, as the window sees them.
+        scanHostKey: async (id: string) => {
+          calls.push(['scan', id]);
+          return { alias: 'dev-box', hostname: '10.0.0.5', port: 22, keys: [{ type: 'ssh-ed25519', name: 'ED25519', fingerprint }] };
+        },
+        acceptHostKey: async (id: string) => {
+          calls.push(['accept', id]);
+          const done = { ...host, status: 'connected', code: undefined, message: undefined, steps: view(11, 'ok') };
+          listener({ type: 'host', host: done });
+          return { fingerprint, host: done };
+        },
+        cancelHostKey: async (id: string) => { calls.push(['cancel', id]); return { cancelled: true }; },
+        enableLinger: async (id: string) => {
+          calls.push(['linger', id]);
+          if (scenario === 'linger-refused') return { enabled: false, command: 'sudo loginctl enable-linger me' };
+          const done = { ...host, status: 'connected', code: undefined, message: undefined, steps: view(11, 'ok') };
+          listener({ type: 'host', host: done });
+          return { enabled: true, host: done };
+        },
       },
     };
-  }, { hostId: HOST_ID, newId: NEW_ID, steps: STEPS, scenario, piSignin: PI_SIGNIN });
+  }, { hostId: HOST_ID, newId: NEW_ID, steps: STEPS, scenario, piSignin: PI_SIGNIN, fingerprint: FINGERPRINT, changed: CHANGED, linger: LINGER });
   await page.goto('/');
   await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
 }
@@ -221,4 +253,106 @@ test('an unreachable host shows ✕ on the reach step with its message', async (
   await expect(step(page, 'Reach the host').getByText('Railyard could not reach dev-box.', { exact: false })).toBeVisible();
   await expect(hostsRegion(page).getByText('Railyard could not reach dev-box.', { exact: false })).toHaveCount(1);
   await expect(step(page, 'Reach the host').getByRole('button', { name: 'Check again' })).toBeVisible();
+});
+
+// ---- H4: one-click fixes -----------------------------------------------------------
+
+const openHost = async (page: Page) => {
+  const row = hostsRegion(page).getByRole('button', { name: /Dev box/u });
+  await row.focus();
+  await page.keyboard.press('Enter');
+  return row;
+};
+const fitsOnScreen = async (page: Page, targets: import('@playwright/test').Locator[]) => {
+  const region = hostsRegion(page);
+  expect(await region.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  for (const target of targets) {
+    const box = await target.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(850);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(560);
+  }
+};
+
+test('an unknown host key: the button says what happens, shows the fingerprint to compare, and declining trusts nothing', async ({ page }) => {
+  await page.setViewportSize({ width: 850, height: 560 });
+  await openApp(page, 'hostkey-new');
+  await openHost(page);
+  await expect(mark(page, 'Host key')).toHaveAccessibleName('Needs your action');
+  await expect(step(page, 'Host key').getByText('Nothing is trusted until you compare it', { exact: false })).toBeVisible();
+  const check = step(page, 'Host key').getByRole('button', { name: 'Check and trust the host key…' });
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await expect(check).toBeFocused();
+  await page.keyboard.press('Enter');
+
+  const group = hostsRegion(page).getByRole('group', { name: 'Host key fingerprint' });
+  await expect(group.getByText(FINGERPRINT, { exact: true })).toBeVisible();
+  await expect(group.getByText('ED25519', { exact: true })).toBeVisible();
+  await expect(group.getByText('Compare the fingerprint with the host\'s', { exact: false })).toBeVisible();
+  const trust = group.getByRole('button', { name: 'Trust and connect' });
+  const decline = group.getByRole('button', { name: 'Don’t trust' });
+  await fitsOnScreen(page, [group.getByText(FINGERPRINT, { exact: true }), trust, decline]);
+  await page.screenshot({ path: 'review/host-key-850x560-linux.png', caret: 'hide' });
+
+  await decline.click();
+  await expect(group).toBeHidden();
+  await expect(check).toBeVisible();
+  expect(await calls(page)).toEqual([['scan', HOST_ID], ['cancel', HOST_ID]]);
+
+  // Accepting: the host connects.
+  await check.click();
+  await hostsRegion(page).getByRole('group', { name: 'Host key fingerprint' }).getByRole('button', { name: 'Trust and connect' }).click();
+  await expect(hostsRegion(page).getByRole('button', { name: /Dev box/u }).getByRole('img', { name: 'Connected' })).toBeVisible();
+  expect(await calls(page)).toEqual([['scan', HOST_ID], ['cancel', HOST_ID], ['scan', HOST_ID], ['accept', HOST_ID]]);
+});
+
+test('a changed host key shows the warning and only the command to remove the old key; no button accepts it', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.setViewportSize({ width: 850, height: 560 });
+  await openApp(page, 'hostkey-changed');
+  await openHost(page);
+  await expect(mark(page, 'Host key')).toHaveAccessibleName('Needs your action');
+  const warning = step(page, 'Host key').getByText(CHANGED);
+  await expect(warning).toBeVisible();
+  await expect(warning).toHaveClass(/host-error/u);
+  await expect(step(page, 'Host key').getByText('ssh-keygen -R dev-box', { exact: true })).toBeVisible();
+  // Nothing in the host panel trusts, accepts or fetches a key.
+  await expect(hostsRegion(page).getByRole('button', { name: /trust|accept/iu })).toHaveCount(0);
+  const copy = step(page, 'Host key').getByRole('button', { name: 'Copy the command to remove the old host key' });
+  await copy.click();
+  await expect(copy).toHaveText('Copied');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('ssh-keygen -R dev-box');
+  await fitsOnScreen(page, [warning, copy, step(page, 'Host key').getByRole('button', { name: 'Check again' })]);
+  await step(page, 'Host key').getByRole('button', { name: 'Check again' }).click();
+  await expect.poll(() => calls(page)).toEqual([['connect', HOST_ID]]);
+});
+
+test('linger: one click keeps work running after logout and the host connects', async ({ page }) => {
+  await page.setViewportSize({ width: 850, height: 560 });
+  await openApp(page, 'linger');
+  await openHost(page);
+  await expect(step(page, 'Keep work running after logout').getByText('Runs "loginctl enable-linger" on dev-box, without sudo', { exact: false })).toBeVisible();
+  const enable = step(page, 'Keep work running after logout').getByRole('button', { name: 'Keep work running after you log out of dev-box' });
+  await fitsOnScreen(page, [enable]);
+  await enable.click();
+  await expect(hostsRegion(page).getByRole('button', { name: /Dev box/u }).getByRole('img', { name: 'Connected' })).toBeVisible();
+  expect(await calls(page)).toEqual([['linger', HOST_ID]]);
+});
+
+test('linger refused: the assisted sudo command is shown with a copy button', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.setViewportSize({ width: 850, height: 560 });
+  await openApp(page, 'linger-refused');
+  await openHost(page);
+  await step(page, 'Keep work running after logout').getByRole('button', { name: 'Keep work running after you log out of dev-box' }).click();
+  await expect(step(page, 'Keep work running after logout').getByText('dev-box did not allow this without an administrator.', { exact: false })).toBeVisible();
+  await expect(step(page, 'Keep work running after logout').getByText('sudo loginctl enable-linger me', { exact: true })).toBeVisible();
+  const copy = step(page, 'Keep work running after logout').getByRole('button', { name: 'Copy the command to keep work running after logout' });
+  await copy.click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('sudo loginctl enable-linger me');
+  await expect(step(page, 'Keep work running after logout').getByRole('button', { name: 'Keep work running after you log out of dev-box' })).toHaveCount(0);
+  await fitsOnScreen(page, [copy, step(page, 'Keep work running after logout').getByRole('button', { name: 'Check again' })]);
+  expect(await calls(page)).toEqual([['linger', HOST_ID]]);
 });
