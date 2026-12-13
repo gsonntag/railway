@@ -38,6 +38,15 @@ const api = Object.freeze({
       return () => ipcRenderer.removeListener('terminals:event', listener);
     },
   }),
+  // git for the Diff tab, by session ID; main finds the folder. Only a view name, a base branch
+  // name and a commit message go with it.
+  git: Object.freeze({
+    status: (sessionId, base) => ipcRenderer.invoke('git:status', sessionId, base),
+    diff: (sessionId, view, base) => ipcRenderer.invoke('git:diff', sessionId, view, base),
+    branches: (sessionId) => ipcRenderer.invoke('git:branches', sessionId),
+    commit: (sessionId, message) => ipcRenderer.invoke('git:commit', sessionId, message),
+    push: (sessionId) => ipcRenderer.invoke('git:push', sessionId),
+  }),
   onEvent: (callback) => {
     if (typeof callback !== 'function') throw new TypeError('An event callback is required.');
     const listener = (_event, payload) => callback(payload);

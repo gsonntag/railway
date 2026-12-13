@@ -92,6 +92,8 @@ export function LocalApp() {
   const [panels, setPanels] = useState<Record<string, PanelState>>({});
   const panelsRef = useRef(panels);
   const [panelFocus, setPanelFocus] = useState(0);
+  // Settled Pi turns per session ID: a change refreshes that session's Diff tab.
+  const [settledTurns, setSettledTurns] = useState<Record<string, number>>({});
   const chatArea = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const panelLayout = usePanelLayout(chatArea);
@@ -203,6 +205,7 @@ export function LocalApp() {
       return;
     }
     if (event.type !== 'settled') return;
+    setSettledTurns((current) => ({ ...current, [event.sessionId]: (current[event.sessionId] ?? 0) + 1 }));
 
     let nextTurn: LocalTurn | undefined;
     updateSession(event.sessionId, (session) => {
@@ -821,7 +824,7 @@ export function LocalApp() {
         <span><kbd>⌘↵</kbd> new line</span></div>
     </main>
     <SidePanel key={selected.id} state={panelState} sessionId={selected.id} sessionTitle={selected.title} remote={Boolean(selected.hostId)}
-      ready={selected.saved || selected.runnerStarted} layout={panelLayout} focusRequest={panelFocus}
+      ready={selected.saved || selected.runnerStarted} settled={settledTurns[selected.id] ?? 0} layout={panelLayout} focusRequest={panelFocus}
       onChange={(update) => updatePanel(selected.id, update)} onHide={hidePanel} />
     </div>
       {folderChooser && <div className="folder-chooser-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setFolderChooser(null); }}>

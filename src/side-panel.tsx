@@ -1,9 +1,10 @@
 // The side panel on the right of the chat: a tab bar (Diff, then terminals) per session.
-// Terminal tabs run a shell (terminal-view.tsx); the Diff tab is a placeholder until T4.
+// Terminal tabs run a shell (terminal-view.tsx); the Diff tab shows git changes (diff-view.tsx).
 import { FileDiff, PanelRightClose, Plus, SquareTerminal, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import { TerminalView, closeTerminal, terminalBusy, useUnseenOutput } from './terminal-view';
+import { DiffTab } from './diff-view';
 
 export type PanelTab = { id: string; kind: 'diff' | 'terminal'; title: string };
 export type PanelState = { open: boolean; tabs: PanelTab[]; activeId: string | null; terminals: number };
@@ -103,13 +104,15 @@ type SidePanelProps = {
   /** The session has started, so main knows its folder. */
   ready: boolean;
   layout: ReturnType<typeof usePanelLayout>;
+  /** Counts the session's settled Pi turns, so the Diff tab can refresh. */
+  settled: number;
   /** Bumped to move focus to the active tab, for example after a shortcut opened the panel. */
   focusRequest: number;
   onChange: (update: (state: PanelState) => PanelState) => void;
   onHide: () => void;
 };
 
-export function SidePanel({ state, sessionId, sessionTitle, remote, ready, layout, focusRequest, onChange, onHide }: SidePanelProps) {
+export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settled, layout, focusRequest, onChange, onHide }: SidePanelProps) {
   const root = useRef<HTMLElement>(null);
   const drag = useRef<{ x: number; width: number } | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -238,7 +241,7 @@ export function SidePanel({ state, sessionId, sessionTitle, remote, ready, layou
     {state.tabs.map((tab) => <div key={tab.id} role="tabpanel" id={`panel-tabpanel-${tab.id}`} aria-labelledby={`panel-tab-${tab.id}`}
       className="side-panel-content" hidden={tab.id !== active.id} tabIndex={0}>
       {tab.kind === 'diff'
-        ? <div className="side-panel-placeholder"><FileDiff /><p>Uncommitted changes, unpushed commits and the branch diff will appear here.</p></div>
+        ? <DiffTab sessionId={sessionId} visible={tab.id === active.id} ready={ready} remote={remote} settled={settled} />
         : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote} ready={ready} />}
     </div>)}
     {confirming && <div className="side-panel-confirm" role="alertdialog" aria-modal="true" aria-labelledby="side-panel-confirm-title" aria-describedby="side-panel-confirm-text"

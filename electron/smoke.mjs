@@ -24,6 +24,9 @@ const cache = join(profile, 'sessions');
 const home = join(root, 'home');
 await Promise.all([mkdir(profile), mkdir(firstProject), mkdir(secondProject), mkdir(home)]);
 await writeFile(join(home, '.bash_profile'), "PS1='$ '\nunset HISTFILE\n");
+// git reads only this temporary HOME's config (no system or XDG config), so the user's is untouched.
+await writeFile(join(home, '.gitconfig'), '[user]\n\tname = Smoke Test\n\temail = smoke@example.com\n[init]\n\tdefaultBranch = main\n');
+const gitEnv = { HOME: home, XDG_CONFIG_HOME: join(home, '.config'), GIT_CONFIG_NOSYSTEM: '1' };
 await writeFile(fakePi, await readFile(join(import.meta.dirname, '..', 'tests', 'fake-pi.cjs')));
 await chmod(fakePi, 0o755);
 let app;
@@ -32,7 +35,7 @@ async function launch(delay) {
   app = await electron.launch({
     executablePath,
     args: [`--user-data-dir=${profile}`],
-    env: { ...process.env, HOME: home, SHELL: '/bin/bash', RAILYARD_PI_PATH: fakePi, RAILYARD_FAKE_DELAY_MS: String(delay), RAILYARD_FAKE_ARGS_LOG: argsLog },
+    env: { ...process.env, ...gitEnv, SHELL: '/bin/bash', RAILYARD_PI_PATH: fakePi, RAILYARD_FAKE_DELAY_MS: String(delay), RAILYARD_FAKE_ARGS_LOG: argsLog },
   });
   const page = await app.firstWindow();
   page.on('console', (message) => { if (message.type() === 'error') console.error(message.text()); });
@@ -154,6 +157,63 @@ async function checkTerminals(page, folder) {
   return [shell, child];
 }
 
+// Side panel T4: a temporary repository (feature branch, bare origin) changed by a Pi turn.
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: { PATH: process.env.PATH, ...gitEnv, GIT_TERMINAL_PROMPT: '0' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+async function makeRepository() {
+  const origin = join(root, 'origin.git');
+  const work = join(root, 'git-project');
+  git(root, 'init', '-q', '--bare', origin);
+  git(root, 'clone', '-q', origin, work);
+  await writeFile(join(work, 'README.md'), 'A repository for the smoke test.\n');
+  git(work, 'add', '-A');
+  git(work, 'commit', '-q', '-m', 'Initial commit');
+  git(work, 'push', '-q', 'origin', 'main');
+  git(work, 'remote', 'set-head', 'origin', 'main');
+  git(work, 'switch', '-q', '-c', 'feature');
+  return { origin, work };
+}
+
+async function checkDiff(page, setFolder) {
+  const { origin, work } = await makeRepository();
+  await page.getByRole('button', { name: /^New Session/u }).click();
+  await setFolder(work);
+  await page.getByRole('button', { name: 'Choose project folder' }).click();
+  const message = page.getByRole('textbox', { name: 'Message', exact: true });
+  await message.fill('Change the repository');
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Fake Pi completed: Change the repository (turn 1)')).toBeVisible();
+  await page.getByRole('group', { name: 'Side panel' }).getByRole('button', { name: 'Diff' }).click();
+  const diff = page.getByRole('tabpanel', { name: 'Diff' });
+  const section = (name) => diff.getByRole('region', { name });
+  await expect(section(/^Uncommitted/u).getByRole('button', { name: 'fake-pi.txt, added, 1 added, 0 removed' })).toBeVisible();
+  // Criterion 1: a change Pi makes shows once its turn settles, with no manual refresh.
+  await message.fill('Change it again');
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Fake Pi completed: Change it again (turn 2)')).toBeVisible();
+  await expect(section(/^Uncommitted/u).getByRole('button', { name: 'fake-pi.txt, added, 2 added, 0 removed' })).toBeVisible();
+  await expect(section(/^Unpushed/u)).toContainText('No unpushed commits.');
+  // Criterion 2: commit with a typed message, then publish; Unpushed lists the commit and then empties.
+  const text = 'Add the fake Pi file "railyard-commit-secret"\n\n$(not run) stays as typed.';
+  await diff.getByRole('button', { name: 'Commit…' }).click();
+  await expect(diff.getByRole('button', { name: 'Commit', exact: true })).toBeDisabled();
+  await diff.getByRole('textbox', { name: 'Commit message' }).fill(text);
+  await diff.getByRole('button', { name: 'Commit', exact: true }).click();
+  await expect(section(/^Uncommitted/u)).toContainText('No uncommitted changes.');
+  await expect(section(/^Unpushed/u).getByRole('list', { name: 'Unpushed commits' })).toContainText('Add the fake Pi file "railyard-commit-secret"');
+  await expect(section(/^Unpushed/u).getByRole('button', { name: /^fake-pi\.txt/u })).toBeVisible();
+  assert.equal(git(work, 'log', '-1', '--format=%B'), `${text}\n`);
+  const publish = section(/^Unpushed/u).getByRole('button', { name: 'Publish feature to origin' });
+  await expect(publish).toBeFocused();
+  await publish.click();
+  await expect(diff.getByText('Pushed to origin/feature.')).toBeVisible();
+  await expect(section(/^Unpushed/u)).toContainText('No unpushed commits.');
+  await expect(section(/^Unpushed/u).getByRole('button', { name: /^(Push|Publish)/u })).toHaveCount(0);
+  await expect(section(/^Branch vs origin\/main/u).getByRole('button', { name: /^fake-pi\.txt/u })).toBeVisible();
+  assert.equal(git(origin, 'rev-parse', 'feature'), git(work, 'rev-parse', 'HEAD'));
+  assert.equal(git(work, 'rev-parse', '--abbrev-ref', '@{upstream}').trim(), 'origin/feature');
+  await page.screenshot({ path: join(import.meta.dirname, '..', 'review', `diff-smoke-1280x800-${platform}.png`), caret: 'hide' });
+}
+
 const sessionRows = (page) => page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button');
 const readIndex = async () => JSON.parse(await readFile(join(cache, 'index.json'), 'utf8')).sessions;
 const workerStarts = async () => (await readFile(argsLog, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
@@ -171,8 +231,9 @@ try {
   await expect(page.getByText('test · API key')).toBeVisible();
 
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
-  assert.deepEqual(bridgeKeys, ['checkAuth', 'chooseProject', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'startSession', 'stopSession', 'terminals', 'thinkingLevels']);
+  assert.deepEqual(bridgeKeys, ['checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'startSession', 'stopSession', 'terminals', 'thinkingLevels']);
   assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.terminals).sort()), ['ack', 'busy', 'close', 'input', 'onEvent', 'open', 'resize']);
+  assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.git).sort()), ['branches', 'commit', 'diff', 'push', 'status']);
   const resources = await page.evaluate(() => ({
     scripts: [...document.querySelectorAll('script[src]')].map((script) => script.src),
     styles: [...document.styleSheets].map((sheet) => sheet.href),
@@ -361,6 +422,9 @@ try {
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 800));
   await expect.poll(() => relaunched.evaluate(() => [innerWidth, innerHeight])).toEqual([1280, 800]);
   const shells = await checkTerminals(relaunched, await realpath(firstProject));
+  await checkDiff(relaunched, (folder) => app.evaluate(({ dialog }, selectedFolder) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [selectedFolder] });
+  }, folder));
   await quit();
   // Criterion 4: quitting ends every shell and everything started in them.
   for (const pid of shells) assert.ok(await ended(pid), `process ${pid} ended when Railyard quit`);
@@ -368,8 +432,9 @@ try {
   for (const file of await filesUnder(profile)) {
     const content = await readFile(file).catch(() => Buffer.alloc(0));
     assert.ok(!content.includes('railyard-terminal-secret'), `${file} holds no terminal data`);
+    assert.ok(!content.includes('railyard-commit-secret'), `${file} holds no commit message`);
   }
-  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), and local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, no shell left after quit).`);
+  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, no shell left after quit), and the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main).`);
 } finally {
   try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
 }

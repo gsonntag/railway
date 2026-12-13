@@ -3,8 +3,7 @@
 // opened it, and only that window can type into, resize, check or close it.
 // No Electron imports, so Node can test these directly.
 const { assertWorkspaceFrame } = require('./bridge-guard.cjs');
-const { validateSessionId } = require('./session-store.cjs');
-const { canonicalDirectory } = require('../runner/pi-runner.cjs');
+const { createFolderLookup } = require('./session-folder.cjs');
 const { TERMINAL_ID } = require('../runner/terminal.cjs');
 
 const MAX_INPUT = 1024 * 1024;
@@ -27,18 +26,11 @@ function size(value) {
  * @param {{ sessions?: Map<string, { cwd?: string }> }} [options.server] the local Pi runner
  */
 function createTerminalHandlers({ terminals, store, server }) {
-  // A session's folder: its cache entry, or the running Pi session for one not saved yet.
-  async function sessionFolder(sessionId) {
-    validateSessionId(sessionId);
-    const saved = store?.get(sessionId);
-    if (saved && saved.host?.kind !== 'local') throw new Error('Terminals for remote sessions are not available yet.');
-    const recorded = saved?.cwd ?? server?.sessions?.get(sessionId)?.cwd;
-    // No folder means no terminal: never fall back to another folder such as HOME.
-    if (typeof recorded !== 'string' || !recorded) throw new Error('Send a first message in this session to open a terminal in its folder.');
-    const directory = await canonicalDirectory(recorded);
-    if (directory !== recorded) throw new Error('That project folder is unavailable.');
-    return directory;
-  }
+  const sessionFolder = createFolderLookup({
+    store,
+    server,
+    messages: { remote: 'Terminals for remote sessions are not available yet.', none: 'Send a first message in this session to open a terminal in its folder.' },
+  });
 
   const handlers = {
     'terminals:open': async (owner, sessionId, cols, rows) => {

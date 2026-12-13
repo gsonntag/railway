@@ -8,6 +8,7 @@ const { LocalServer } = require('./local-server.cjs');
 const { SessionStore } = require('./session-store.cjs');
 const { HostRegistry } = require('./hosts.cjs');
 const { createTerminalHandlers, registerTerminalHandlers } = require('./terminal-handlers.cjs');
+const { createGitHandlers, registerGitHandlers } = require('./git-handlers.cjs');
 const { TerminalService } = require('../runner/terminal.cjs');
 
 const origin = 'railyard://workspace';
@@ -98,6 +99,8 @@ app.whenReady().then(async () => {
     },
   });
   registerTerminalHandlers(ipcMain, createTerminalHandlers({ terminals, store: sessionStore, server: localServer }), () => mainWindow);
+  // The Diff tab's git operations, by session ID. Diffs and commit messages are never logged.
+  registerGitHandlers(ipcMain, createGitHandlers({ store: sessionStore, server: localServer }), () => mainWindow);
   registerLocalHandlers(ipcMain, createLocalHandlers({
     server: localServer,
     store: sessionStore,

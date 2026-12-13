@@ -68,6 +68,11 @@ kbd { font: inherit; }
 .session-heading svg, .context svg { color: var(--quiet); }
 .session-heading h1 { font-size: 13px; font-weight: 645; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .context { justify-content: flex-end; max-width: 65%; color: var(--muted); font-size: 12px; gap: 10px; }
+/* The title takes the room the context leaves, keeping at least 96px, and truncates with an
+   ellipsis. The context gives up room by shortening the folder name, never by overlapping. */
+.session-header > .session-heading { flex: 1 1 0; min-width: 96px; }
+.session-header > .context { flex: 0 1 auto; max-width: none; }
+.session-header > .context > .folder-trigger { min-width: 0; }
 .context-divider { height: 15px; width: 1px; background: #35373d; flex: none; }
 .machine, .folder-trigger { white-space: nowrap; }
 .machine { flex: none; position: relative; }
@@ -343,3 +348,81 @@ select option { background: #24262b; color: var(--text); }
 .side-panel-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .side-panel-confirm-actions button { height: 30px; padding: 0 12px; border: 1px solid #3a3d44; border-radius: 6px; background: #2a2c31; color: var(--text); font-size: 12px; }
 .side-panel-confirm-actions button.is-danger { border-color: #6b3434; background: #4a2323; }
+/* The Diff tab */
+.diff-tab { display: flex; flex-direction: column; min-height: 100%; font-size: 12px; }
+.diff-toolbar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 8px 0 14px; border-bottom: 1px solid var(--line); background: #17181b; }
+.diff-branch { flex: 1; min-width: 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.side-panel-icon svg.is-spinning { animation: diff-spin 0.9s linear infinite; }
+@keyframes diff-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .side-panel-icon svg.is-spinning { animation: none; } }
+.diff-alert { display: flex; align-items: flex-start; gap: 8px; margin: 10px 12px 0; padding: 7px 6px 7px 10px; border: 1px solid #5c3434; border-radius: 6px; background: #2a1d1f; color: #f0b4b4; line-height: 1.45; }
+.diff-alert span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.diff-alert .side-panel-icon { width: 22px; height: 22px; color: inherit; }
+.diff-alert .side-panel-icon svg { width: 12px; height: 12px; }
+.diff-notice { margin: 10px 12px 0; padding: 6px 10px; border: 1px solid #3a3d44; border-radius: 6px; background: #222429; color: var(--body); }
+.diff-state { display: grid; place-items: center; align-content: center; gap: 8px; flex: 1; padding: 32px 24px; text-align: center; color: var(--muted); }
+.diff-state svg { width: 26px; height: 26px; color: var(--quiet); }
+.diff-state h3 { margin: 0; color: var(--text); font-size: 14px; }
+.diff-state p { max-width: 300px; margin: 0; line-height: 1.5; }
+.diff-state p[role='alert'] { color: #f0b4b4; }
+.diff-state button, .diff-action, .diff-commit-actions button { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border: 1px solid #3a3d44; border-radius: 5px; background: #2a2c31; color: var(--text); font-size: 12px; white-space: nowrap; }
+.diff-action:hover:not(:disabled), .diff-commit-actions button:hover:not(:disabled), .diff-state button:hover { background: #33363d; }
+.diff-action:disabled, .diff-commit-actions button:disabled { opacity: .5; cursor: default; }
+.diff-action svg { flex: none; width: 13px; height: 13px; }
+.diff-action span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.diff-action.is-primary, .diff-commit-actions button.primary { border-color: var(--accent-border); background: var(--accent-surface); }
+.diff-section { border-bottom: 1px solid var(--line); }
+.diff-section-head { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 10px 4px 6px; }
+.diff-section-head h3 { flex: 1; min-width: 0; margin: 0; font-size: 12px; }
+.diff-section-toggle { display: flex; align-items: center; gap: 5px; max-width: 100%; padding: 4px 6px; border: 0; border-radius: 5px; background: transparent; color: var(--text); font-weight: 620; }
+.diff-section-toggle:hover { background: #222429; }
+.diff-section-toggle svg { flex: none; width: 13px; height: 13px; color: var(--quiet); }
+.diff-section-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.diff-count { flex: none; color: var(--quiet); font-weight: 400; }
+.diff-section-actions { display: flex; align-items: center; gap: 6px; flex: none; min-width: 0; max-width: 60%; }
+.diff-base { position: relative; display: inline-flex; align-items: center; gap: 4px; min-width: 0; color: var(--quiet); }
+.diff-base select { max-width: 160px; height: 26px; padding: 0 20px 0 7px; border: 1px solid #3a3d44; border-radius: 5px; background: #222429; color: var(--body); font-size: 12px; text-overflow: ellipsis; }
+.diff-base svg { position: absolute; right: 5px; width: 12px; height: 12px; pointer-events: none; }
+.diff-empty, .diff-error, .diff-cut { margin: 0 14px 10px 30px; color: var(--quiet); line-height: 1.45; }
+.diff-error { color: #f0b4b4; }
+.diff-cut { color: #e2c48a; }
+.diff-commits { margin: 0 12px 8px 30px; padding: 0; list-style: none; }
+.diff-commits li { display: flex; gap: 8px; min-width: 0; padding: 2px 0; color: var(--body); }
+.diff-commits code { flex: none; color: var(--quiet); font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.diff-commits span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.diff-files { margin: 0 0 8px; padding: 0; list-style: none; }
+.diff-file { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 26px; padding: 2px 12px 2px 14px; border: 0; background: transparent; color: var(--body); font-size: 12px; text-align: left; }
+.diff-file:hover { background: #1f2125; }
+.diff-file > svg { flex: none; width: 12px; height: 12px; color: var(--quiet); }
+.diff-status { flex: none; width: 14px; color: var(--quiet); font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; }
+.diff-status.is-added { color: #7fc79a; }
+.diff-status.is-deleted { color: #e08a8a; }
+.diff-status.is-modified, .diff-status.is-renamed { color: #d8b86c; }
+.diff-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; unicode-bidi: plaintext; text-align: left; }
+.diff-counts { display: flex; gap: 6px; flex: none; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.diff-counts .is-add { color: #7fc79a; }
+.diff-counts .is-del { color: #e08a8a; }
+.diff-binary { flex: none; padding: 1px 5px; border: 1px solid #3a3d44; border-radius: 4px; color: var(--muted); font-size: 10px; }
+.diff-file-body { margin: 2px 10px 8px; border: 1px solid #2c2e33; border-radius: 6px; background: #141518; overflow: hidden; }
+.diff-file-body .diff-cut, .diff-file-note { margin: 8px 10px; }
+.diff-file-note { color: var(--quiet); }
+.diff-lines { overflow-x: auto; font: 11.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.diff-hunk, .diff-line { width: max-content; min-width: 100%; }
+.diff-hunk { padding: 2px 10px; background: #1c2230; color: #8fa3c4; white-space: pre; }
+.diff-line { display: grid; grid-template-columns: calc(var(--num, 5ch) + 10px) calc(var(--num, 5ch) + 10px) auto; }
+.diff-num { padding: 0 4px 0 6px; color: #5d616b; text-align: right; user-select: none; }
+.diff-code { padding: 0 12px 0 6px; color: var(--body); white-space: pre; }
+.diff-line.is-add { background: #16291e; }
+.diff-line.is-add .diff-code { color: #c3e6cf; }
+.diff-line.is-del { background: #2d1a1c; }
+.diff-line.is-del .diff-code { color: #efc2c2; }
+.diff-line.is-note .diff-code { color: var(--quiet); font-style: italic; }
+.diff-more { display: block; margin: 4px 10px 8px 30px; padding: 3px 8px; border: 1px solid #3a3d44; border-radius: 5px; background: #222429; color: var(--body); font-size: 12px; }
+.diff-file-body .diff-more { margin: 6px 10px; }
+.diff-more:hover { background: #2a2c31; }
+.diff-commit { display: grid; gap: 8px; margin: 0 12px 12px 30px; padding: 10px; border: 1px solid #3a3d44; border-radius: 7px; background: #1e2024; }
+.diff-commit-modes { display: flex; flex-wrap: wrap; gap: 6px; }
+.diff-commit textarea { width: 100%; min-height: 76px; padding: 8px 9px; border: 1px solid #3a3d44; border-radius: 6px; background: #17181b; color: var(--text); font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; resize: vertical; }
+.diff-commit-hint { margin: 0; color: var(--quiet); line-height: 1.45; }
+.diff-commit-hint kbd { font: inherit; }
+.diff-commit-actions { display: flex; justify-content: flex-end; gap: 8px; }

@@ -147,6 +147,91 @@ declare global {
     onEvent(callback: (event: TerminalEvent) => void): () => void;
   }
 
+  type GitView = 'uncommitted' | 'unpushed' | 'branch';
+
+  type GitStatus =
+    | { repo: false }
+    | {
+      repo: true;
+      /** Null when HEAD is detached. */
+      branch: string | null;
+      detached: boolean;
+      /** The repository has no commits yet. */
+      empty: boolean;
+      head: string | null;
+      /** For example "origin/feature". */
+      upstream: string | null;
+      upstreamGone: boolean;
+      ahead: number;
+      behind: number;
+      changes: number;
+      hasOrigin: boolean;
+      base: { name: string; source: string } | null;
+      /** Set when a picked base branch no longer exists. */
+      baseError: { code: string; message: string } | null;
+    };
+
+  interface GitDiffLine {
+    type: 'add' | 'del' | 'context' | 'note';
+    text: string;
+    oldLine?: number;
+    newLine?: number;
+  }
+
+  interface GitDiffHunk {
+    header: string;
+    oldStart: number;
+    oldLines: number;
+    newStart: number;
+    newLines: number;
+    lines: GitDiffLine[];
+  }
+
+  interface GitDiffFile {
+    status: 'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'typechange' | 'unmerged' | 'unknown';
+    path: string;
+    oldPath: string | null;
+    additions: number;
+    deletions: number;
+    binary: boolean;
+    hunks: GitDiffHunk[];
+    /** Cut short at the per-file line limit. */
+    truncated: boolean;
+    /** Not shown: the whole response reached its size limit. */
+    omitted: boolean;
+  }
+
+  interface GitCommitSummary {
+    sha: string;
+    shortSha: string;
+    subject: string;
+    author: string;
+    time: number;
+  }
+
+  interface GitDiff {
+    view: GitView;
+    files: GitDiffFile[];
+    truncated: boolean;
+    /** Why something is not shown, one sentence each. */
+    notes: string[];
+    base?: { name: string; source: string } | null;
+    upstream?: string | null;
+    commits?: GitCommitSummary[];
+  }
+
+  /** git for the Diff tab. Every method names a session; main finds its folder. */
+  interface RailyardGit {
+    /** Omit base for the default (origin/HEAD, main, master). */
+    status(sessionId: string, base?: string): Promise<GitStatus>;
+    diff(sessionId: string, view: GitView, base?: string): Promise<GitDiff>;
+    branches(sessionId: string): Promise<{ local: string[]; remote: string[]; truncated: boolean }>;
+    /** `git add -A`, then commits with exactly this message. */
+    commit(sessionId: string, message: string): Promise<{ result: 'committed' | 'nothing_to_commit'; commit?: string; branch?: string | null }>;
+    /** Pushes the current branch to its upstream, or publishes it to origin. Never forces. */
+    push(sessionId: string): Promise<{ result: 'pushed'; branch: string; remote: string; remoteBranch: string; setUpstream: boolean; upToDate: boolean }>;
+  }
+
   interface Window {
     railyard?: {
       /** Omit hostId for this computer. */
@@ -178,6 +263,7 @@ declare global {
         cancelPiSetupCopy(token: string): Promise<{ cancelled: boolean }>;
       };
       terminals?: RailyardTerminals;
+      git?: RailyardGit;
       onEvent(callback: (event: PiEvent) => void): () => void;
     };
   }
