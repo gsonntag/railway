@@ -53,7 +53,7 @@ Everything is in `~/.railyard/relay/` on the host, which is readable only by you
 - `sessions/<id>/`, the event log and state of each remote session. These hold everything in the conversation: prompts, replies, tool arguments, command output and file contents. Pi's own session files are under `~/.pi/agent/sessions/` on the host, as for local sessions.
 - `relay.log`, which records starts, stops and errors but never prompts, replies or tool output. It is rotated at 5 MB.
 
-The relay exits by itself after 30 minutes with no connected client and no working session. A newer Railyard installs its relay next to the old one. A relay that is still working finishes on its old version first.
+The relay exits by itself after 30 minutes with no connected client, no working session and no open terminal. A newer Railyard installs its relay next to the old one. A relay that is still working finishes on its old version first.
 
 **Removing it.** Removing a host in Railyard only forgets it on this computer. Nothing on the remote machine is changed. To remove the relay and its saved remote sessions, run this on the host once no Railyard session is working there:
 
@@ -114,6 +114,47 @@ Rewriting `models.json` drops its comments. The backup keeps them.
 | Ubuntu 24.04.4 arm64 (relay client scripts) | Ubuntu 24.04.5 LTS aarch64, sshd test container, `KillUserProcesses=yes`, with and without linger | 22.22.2 | Railyard fake Pi (reports 1.9.1) | R3.3, R4.5 (linger message) |
 
 No macOS host and no non-container Linux host have been tested, and real Pi has not been run on a remote host. See the execution record in [`docs/remote-hosts-plan.md`](docs/remote-hosts-plan.md).
+
+## Side panel: terminals and the Diff tab
+
+Each session has a panel on the right of the chat, with a **Diff** tab and any number of terminal tabs. Both work wherever the session runs: on this computer, or on its remote host.
+
+**Opening it**
+
+- The **Terminal** and **Diff** buttons in the chat header show those tabs. **Terminal** shows the last terminal tab you used, and opens one only if there is none.
+- <kbd>⌘/Ctrl</kbd>+<kbd>J</kbd> opens a new terminal tab. The **+** button in the tab bar does the same.
+- <kbd>⌘/Ctrl</kbd>+<kbd>\\</kbd> shows or hides the panel.
+- In a tab, <kbd>F2</kbd> or a double-click renames it, and <kbd>Delete</kbd> closes it. Closing the last tab hides the panel.
+- Drag the panel's edge to resize it. The width is remembered. When the window is too narrow for the chat and the panel side by side, the panel opens over the chat. <kbd>Esc</kbd> closes it.
+
+Each session keeps its own tabs. Switching sessions switches the panel, and the other sessions' terminals keep running. Tabs are not restored after a relaunch, except remote terminals (below).
+
+**Terminals** start your login shell (`$SHELL -l`, or `/bin/sh`) in the session's project folder. A session needs a project folder before it can have a terminal. The terminal is your own shell as your user, the same as one you open yourself.
+
+- **On this computer**, a terminal ends when you close its tab or quit Railyard. Railyard ends the shell and everything started from it. Closing a tab that is still running a program asks first.
+- **On a remote host**, the terminal runs in the relay on that host. It keeps running when you quit Railyard or lose the connection. When you open the session again, its terminal tabs come back with their recent output (the last 256 KiB) and continue live. Renamed tabs come back as "Terminal N".
+- **An open remote terminal keeps the relay running.** The relay does not shut down when idle while any terminal is open. The host panel lists each host's open terminals, so you can close forgotten ones there.
+- Remote terminals need the `script` and `stty` commands on the host (`util-linux` on Linux). Railyard says so when they are missing.
+
+<kbd>⌘/Ctrl</kbd>+<kbd>J</kbd>, <kbd>⌘/Ctrl</kbd>+<kbd>\\</kbd> and <kbd>⌘/Ctrl</kbd>+<kbd>N</kbd> stay Railyard shortcuts inside a terminal, so they don't reach the shell.
+
+Terminal input and output are never written to Railyard's logs, the session's saved history or its cache. A remote terminal's recent output is kept only in the relay's memory.
+
+**The Diff tab** shows the session folder's git changes in three sections:
+
+- **Uncommitted:** the working tree and untracked files against `HEAD`.
+- **Unpushed:** commits not on the upstream yet. With no upstream, every commit that is not on the base branch.
+- **Branch vs the base branch**, for example "Branch vs main": the working tree against where the branch left the base.
+
+The base is the remote's default branch (`origin/HEAD`), then `main`, `origin/main`, `master` and `origin/master`, whichever exists first. Pick another one in the Diff tab. The choice is remembered for the session. Each file expands to its diff. Binary files are marked, not shown, and very large diffs are cut short with a note. The tab refreshes when it opens, when a Pi turn settles, after a commit or push, when the window gets focus, and with its refresh button.
+
+**Commit** commits everything uncommitted: changes, deletions and untracked files, honoring `.gitignore`. There is no staging of single files or lines. Write the message yourself, or use **Let AI write it**. The message is committed exactly as written. git needs your name and email (`user.name` and `user.email`); if they are missing, set them in a terminal tab.
+
+**Push** sends the current branch to its upstream. When the branch has no upstream, the button reads, for example, "Publish feature to origin" and pushes with `-u` to `origin` under the same name. Push never forces and never pushes a detached HEAD. A push rejected because the remote has newer commits says so: update the branch in a terminal tab, then push again.
+
+**Push credentials.** Railyard runs git without prompts, so a push that needs a password or passphrase fails with a message instead of waiting. Set up credentials in a terminal tab first, for example an SSH key or a git credential helper. On a remote host, push runs in the relay and uses that host's own SSH keys and credential helpers. Your SSH agent on this computer is not available there.
+
+**AI commit messages.** **Let AI write it** runs Pi once, separately from the chat: no saved session, no tools, and the session's model. It sends the model provider the file names of the uncommitted changes and the uncommitted diff, cut at 64 KiB. For a remote session, Pi on the host does this with the host's own Pi sign-in. The message fills the box, where you can edit it before committing. You can cancel while it runs. Nothing is added to the chat, and the call creates no Pi session file. Diffs and commit messages are never written to Railyard's logs, the session's saved history or its cache.
 
 ## Develop and test
 

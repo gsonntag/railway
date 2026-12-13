@@ -1,6 +1,6 @@
 # Plan: a side panel with terminals and a diff
 
-**Status:** Proposed, not started. Builds on `remote-hosts-integration` after its review fixes. It does not depend on [`pi-setup-sync-plan.md`](pi-setup-sync-plan.md), so the two can be built in either order.
+**Status:** Implemented. T1 to T7 are on branch `side-panel-impl`, based on `remote-hosts-integration`. See the [execution record](#execution-record).
 
 ## Objective
 
@@ -222,6 +222,110 @@ One commit per goal, T1 to T7, each passing `npm run typecheck`, `npm test` and 
 
 ## Execution record
 
+Implemented on branch `side-panel-impl`, based on `remote-hosts-integration`, December 2026. One commit per goal, T1 to T6, then this documentation (T7).
+
+### Environment
+
+- Client: Ubuntu 24.04.4 LTS arm64 (aarch64), Node 22.22.2, git 2.43.0.
+- Electron 45.7.0, node-pty 1.1.0 (rebuilt for Electron with `@electron/rebuild` 4.2.1), `@xterm/xterm` 6.0.0 and `@xterm/addon-fit` 0.11.0.
+- Packaged smoke tests: `npm run package`, then `xvfb-run -a npm run test:app`, with the fake Pi and, for remote hosts, the fake ssh.
+- Local Pi: 1.10.0 (npm global). It was run once to check the flags of the commit-message call. Pi 1.9.1's package source was searched for the same flags. Tests never used the real `~/.pi`: they used temporary folders through `PI_CODING_AGENT_DIR`.
+- Real-SSH host: `railyard-host3`, the Ubuntu 24.04.5 LTS aarch64 sshd container from [`remote-hosts-plan.md`](remote-hosts-plan.md), with Node 22.22.2, util-linux 2.39.3 and git 2.43.0 (installed in the container for this check). It ran the fake Pi, because real Pi there is not signed in.
+- Git tests used temporary repositories with a bare `origin`, and a temporary `HOME` where needed. The real git configuration and `~/.ssh` were not changed.
+
+### Results
+
+| Criterion | Result | How |
+| --- | --- | --- |
+| T1.1 buttons and shortcuts open, add and close tabs; Diff first | Passed | Browser tests (`tests/side-panel.spec.ts`) |
+| T1.2 each session has its own tabs | Passed | Browser tests |
+| T1.3 resize within 420px and 360px; width kept after relaunch | Passed | Browser tests, by pointer and keyboard |
+| T1.4 sheet at 850×560 that Esc closes; side by side at 1280×800 | Passed | Browser tests, screenshots `review/side-panel-850x560-linux.png` and `review/side-panel-1280x800-linux.png` (not committed, per repo convention) |
+| T1.5 keyboard only, accessible names | Passed | Browser tests |
+| T2.1 login shell in the session folder | Passed on Linux | Unit tests (`runner/terminal.test.cjs`); packaged smoke on Linux (`pwd`, login shell). macOS not run |
+| T2.2 typing, Ctrl-C, colors, full-screen program, resize, `tput cols` | Passed on Linux, except `top` | Unit tests and packaged smoke on Linux: Ctrl-C, colors, `vi` and quit, `tput cols` following the panel width. **`top` was not run locally** (it was run on the host in T6.1). macOS not run |
+| T2.3 three independent shells; close ends the process group; busy close asks | Passed | Unit tests (`sleep 1000 &` ended with its group); browser tests and packaged smoke (busy close asks) |
+| T2.4 quit ends every local terminal process | Passed on Linux | Packaged smoke: every shell and child PID gone after quit, checked with `ps`. macOS not run |
+| T2.5 a 50 MB flood without freezing; composer takes typing | Passed on Linux | Unit tests (flood paused and delivered complete); packaged smoke (`yes \| head -c 50000000`, the composer took typing within 5 s). macOS not run |
+| T2.6 terminal data in no log and no Railyard file | Passed | Unit test (the service logs nothing it carries); packaged smoke scanned the profile for a marker |
+| T3.1 every view matches git by hand, including the edge cases | Passed | Unit tests over temporary repositories (`runner/git.test.cjs`): renames, deletions, untracked, binary, empty repository, not a repository, detached HEAD, no upstream |
+| T3.2 commit includes everything but ignored files; message byte-for-byte | Passed | Unit tests (quotes, `$()`, newlines, `#` lines) |
+| T3.3 push sets the upstream, never forces, own messages, never hangs | Passed | Unit tests: non-fast-forward rejected, an https remote asking for a password fails at once, no remote, unreachable remote, ssh in batch mode |
+| T3.4 `--upload-pack=x` and `a..b` rejected before git runs | Passed | Unit tests (`runner/git.test.cjs`, `electron/git-handlers.test.cjs`) |
+| T4.1 a Pi change shows after the turn settles | Passed | Browser tests; packaged smoke (fake Pi edits a file in a temporary repository) |
+| T4.2 commit, push; sections update; Branch vs base lists it | Passed | Browser tests; packaged smoke (commit, publish to a bare origin, Branch vs `origin/main`) |
+| T4.3 a 10,000-line diff renders without freezing, with the note | Passed | Browser tests; packaged smoke |
+| T4.4 layout at 850×560 and 1280×800; keyboard only | Passed | Browser tests; screenshots `review/diff-850x560-linux.png`, `review/diff-1280x800-linux.png` and `review/diff-smoke-1280x800-linux.png` |
+| T5.1 the message fills the box; the edited text is committed | Passed | Unit tests, browser tests and packaged smoke, with the fake Pi |
+| T5.2 no Pi session file; nothing added to the chat | Passed | Unit tests (the fake Pi saves a session unless given `--no-session`; transcript and cache unchanged); packaged smoke (no `sessions` folder). Flags checked against real Pi 1.10.0 (run) and 1.9.1 (searched) |
+| T5.3 cancel stops the Pi process | Passed | Unit tests (`runner/commit-message.test.cjs`, `electron/git-handlers.test.cjs`); browser tests |
+| T5.4 a remote session's message comes from Pi on the host | Passed in T6 | Relay unit tests, browser tests and the real-SSH check, through the relay with the fake Pi. Real Pi on a host not run |
+| T6.1 terminal in the session folder on the host; T2.1, T2.2 and T2.5 there | Passed | Fake ssh unit tests, packaged smoke and real SSH on `railyard-host3` (including `top`). See [T6 verification](#t6-verification) |
+| T6.2 quit with a counter, reopen, tab back with recent output | Passed | Fake ssh, packaged smoke, and real SSH: 65 s closed, the tab came back with recent output and was still counting |
+| T6.3 idle shutdown held while open; released after; host panel list | Passed | Fake ssh, packaged smoke and real SSH |
+| T6.4 T3 criteria on the host; push with the host's credentials | Passed | Fake ssh, packaged smoke and real SSH (push over ssh with the host's own key) |
+| T6.5 no terminal data or diff in `relay.log`, event log or cache | Passed | Fake ssh, packaged smoke and real SSH (marker scans) |
+| T6.6 two windows on one terminal both see output and type | Passed, except in the packaged app | Unit tests and real SSH (two Railyard registries on one terminal). **Not run in the packaged app**, which opens one window |
+| T6 on a macOS host | Not run | No macOS host was reachable |
+| T7 README, `remote-hosts-plan.md` Security, this record | Passed | README "Side panel: terminals and the Diff tab"; the changed rule in `remote-hosts-plan.md` Security; this section. `npm run typecheck` passed after the docs change. `npm test` passed three times after one run with a single unidentified failure (see Open problems) |
+
+### Deviations and decisions
+
+**T1: the panel and its tabs**
+- The **Terminal** button shows the active or most recent terminal tab, and opens one only if there is none. <kbd>⌘/Ctrl</kbd>+<kbd>J</kbd> and **+** always add one.
+- Terminal numbers are never reused within a session.
+- <kbd>⌘/Ctrl</kbd>+<kbd>\\</kbd> with no tabs opens the Diff tab. It starts no process.
+- Closing the last tab hides the panel, and focus returns to the composer.
+- In a tab, <kbd>Delete</kbd> closes it and <kbd>F2</kbd> renames it (as well as double-click).
+- Close buttons sit beside their tabs inside the tablist. An accessibility checker may flag this.
+- The width is kept in `localStorage` (`railyard.sidePanel.width`). All windows share it, so it is not strictly per window. Tabs are not kept across a relaunch.
+- The sheet covers the chat area, not the sidebar, and makes the chat inert. Dialogs were moved out of `<main>` so they still work over it.
+- When the chat area is under 640px wide, the Terminal and Diff buttons show icons only. Their accessible names stay.
+
+**T2: local terminals**
+- A session with no folder gets no terminal. Railyard never falls back to `HOME`.
+- The CSP gains `style-src-elem 'self' 'unsafe-inline'`, because xterm.js adds `<style>` elements. `default-src 'none'` still blocks loading anything.
+- Forge's `prePackage` hook rebuilds node-pty in place with `@electron/rebuild` (on macOS this needs the Xcode command line tools). The asar unpacks `node-pty/build/Release/*`. The allowlist covers only node-pty's runtime files.
+- "Busy" means a foreground program other than the shell (from `ps` `tpgid`). If the check fails, the tab counts as busy.
+- Closing sends SIGHUP to the shell's descendants, its process groups and anything on its terminal, then SIGKILL after 0.5 s. When the shell exits, its groups get SIGKILL.
+- Terminals belong to their window. They close when the window is destroyed or reloaded. They survive a session switch and a hidden panel.
+- <kbd>⌘/Ctrl</kbd>+<kbd>J</kbd>, <kbd>\\</kbd> and <kbd>N</kbd> stay app shortcuts inside a terminal, so on Linux they don't reach the shell. <kbd>Esc</kbd> goes to the terminal.
+
+**T3: git operations**
+- git runs detached, in its own process session with no terminal to prompt on. A timeout kills the whole group. A push still running at quit finishes on its own.
+- `GIT_SSH_COMMAND='ssh -o BatchMode=yes'` is set only when the user has no `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` of their own.
+- Prompts are switched off: `GIT_ASKPASS` and `SSH_ASKPASS` removed, `-c core.askPass=`, `SSH_ASKPASS_REQUIRE=never`, `GCM_INTERACTIVE=never`, `GIT_EDITOR=true`. Also `GIT_OPTIONAL_LOCKS=0` and `LC_ALL=C`. Inherited `GIT_DIR`, `GIT_INDEX_FILE` and `GIT_TRACE*` are dropped.
+- Commit uses `--cleanup=verbatim`, so the message is kept byte for byte, including `#` lines.
+- Push uses an explicit refspec, `refs/heads/<branch>:<merge ref>`, so `push.default` and configured refspecs don't apply. It passes `--no-recurse-submodules`. An upstream of `.` counts as no remote.
+- Untracked files appear in diffs through intent-to-add on a temporary copy of the index. The real index is untouched. Nested repositories are skipped.
+- The base fallback is `origin/HEAD`, `main`, `origin/main`, `master`, `origin/master`. A chosen base that is missing gives `status.baseError` and the diff error `base_not_found`.
+- Limits: the unpushed list stops at 500 commits, subjects at 300 characters, raw git output at 32 MiB.
+- Extra error codes: `unreachable`, `remote_rejected`, `identity_missing`, `no_base`, `no_merge_base` and `no_commits`.
+
+**T4: the Diff tab**
+- The chosen base is kept in the renderer's `localStorage` (`railyard.diffBase.<sessionId>`), so it survives a relaunch. Commit drafts are kept in memory only.
+- One commit or push runs at a time per folder. Another one gets "Another commit or push is running."
+- A hidden Diff tab doesn't refresh. Showing it does. Refresh requests that overlap are merged.
+- Errors show as one line that can be dismissed. Success notices clear after 5 s.
+- Large diffs draw 1,000 lines at a time with "Show more". File lists show 300 rows at a time.
+- `electron/session-folder.cjs` finds the session folder for both terminals and git.
+- T1 left the session title overlapping "This computer" in the chat header at the widest panel (1280×800). T4 fixed it: the title now truncates.
+
+**T5: AI-written commit messages**
+- The instruction and the diff go to Pi on stdin, as an RPC `prompt`. Only a fixed system prompt is on the command line. Pi's arguments are `--mode rpc --no-session --no-tools --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --system-prompt`. All exist in Pi 1.9.1, and they were checked by running 1.10.0.
+- Pi runs in an empty, owner-only temporary folder, so no project context files are read. The folder is deleted afterwards.
+- The model is the session's saved model, checked against Pi's catalog and set through the RPC `set_model`. A session with no saved model is refused. Thinking is low, falling back to minimal, then off.
+- "Conventional" was read as Conventional Commits.
+- The prompt lists at most 200 file names. The diff is cut at 64 KiB on a line boundary. The reply is cleaned, the subject is cut to 72 characters at a word, and the whole message is capped at 16 KiB.
+- The renderer makes the request ID, which main validates. One call per session, at most 8 at once, with a 120 s timeout. Cancel sends SIGTERM, then SIGKILL after 1 s. Quitting cancels them all.
+- The box is read-only while Pi writes. **A failure leaves the box as it was**, not empty as the plan said, so a draft is never lost.
+
+**T6: terminals and Diff on remote hosts**
+- The PTY decision and the relay protocol additions are in [T6 PTY decision](#t6-pty-decision) and [T6 notes](#t6-notes-and-decisions-not-in-the-plan) below. In short: the system `script` with `stty`, protocol still 1 with `features: ['terminals', 'git']`, and the extra requests `terminal_ack`, `terminal_detach` and `terminal_busy`.
+- A window that shows a remote terminal tab keeps its host connected.
+- Shell output that arrived before the relay answered `terminal_open` was lost. It is now buffered (a bug found and fixed in T6).
+- The real check used the fake Pi on the host, and git was installed in the container for it.
+
 ### T6 PTY decision
 
 **Decision: (b), the system `script` command as the relay's PTY, with `stty` for resizes.** It is `scriptBackend()` in `runner/terminal.cjs`, used by `relay/terminals.cjs`. The relay stays one bundled JavaScript file with no native code, installed and checksummed exactly as before (R4): nothing new is uploaded.
@@ -279,3 +383,23 @@ Evidence after building it:
 | 4. T3 criteria against a repository on the host, push with the host's credentials | passed (status, diffs, commit byte-for-byte with `$()` and quotes, `.gitignore`, push with `-u`, non-fast-forward rejected, bad base rejected; AI message by Pi on the host, cancel) | passed (Diff shows the change; commit, then push to the bare origin) | passed (host git 2.43.0; push over ssh to the host itself with the host's own key; AI message via the relay with the fake Pi) | not run |
 | 5. No terminal data, diff or message in relay.log, event log or cache | passed | passed (profile and relay folder scanned for markers) | passed | not run |
 | 6. Two Railyard windows on one terminal, both see output, both type | passed (two relay clients; two windows in main; two registries) | not run (the packaged app has one window) | passed (two Railyard registries on the same terminal) | not run |
+
+### Not run
+
+- **A macOS host**, and with it the BSD form of `script`. No macOS host was reachable.
+- **`top` in a local terminal.** `vi` was checked instead. `top` was run in a remote terminal on `railyard-host3`.
+- **T2 on macOS.** Local terminals were checked on Linux only (unit tests and packaged smoke).
+- **T6.6 in the packaged app.** It opens one window. Two windows were checked in unit tests and with two Railyard registries on the real host.
+- **Real Pi on a host** for the commit message. The host's Pi is not signed in, so the fake Pi was used.
+- **The final end-to-end check with real Pi** is pending and done separately.
+
+### Open problems
+
+- **Renamed remote terminal tabs** come back as "Terminal N" after a relaunch. The relay does not keep names.
+- **A forgotten remote terminal keeps its relay running** indefinitely. The host panel's list is the only mitigation. An idle timeout for terminals is a possible follow-up.
+- **The CSP allows inline styles in `<style>` elements** (`style-src-elem 'self' 'unsafe-inline'`), which xterm.js needs. Scripts and loads are still blocked.
+- **<kbd>⌘/Ctrl</kbd>+<kbd>J</kbd>, <kbd>\\</kbd> and <kbd>N</kbd> never reach a terminal program.** On Linux that hides Ctrl-J (line feed), Ctrl-\\ (SIGQUIT) and Ctrl-N (next line, for example in shell history) from the shell.
+- **Close buttons inside the tablist** may be flagged by an accessibility checker.
+- **The panel width is shared by all windows**, not kept per window.
+- **Busybox `script`** lacks `-e`, so a remote terminal's exit status would not pass through there. Untested.
+- **Flakes.** `electron/pi-setup-copy.test.cjs` "S3.3" failed once during T4 and passed in three reruns. During T7, one unit test failed once in `npm test` (171 of 172 passed; the output did not say which). The next three runs passed. Neither was reproduced.

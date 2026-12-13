@@ -213,7 +213,7 @@ One commit per goal, R1 to R8, each passing `npm run typecheck`, `npm test` and 
 ## Security
 
 - **Reach:** the relay is reachable only by the same user on the same machine, through a Unix socket with 0600 permissions in a 0700 folder. SSH provides identity and encryption, and there is no TCP listener.
-- **Remote capabilities:** the relay and Pi run as the remote user with that user's full access, the same "not a sandbox" rule as locally. The relay exposes no generic shell, file read or file write request. `list_directories` returns folder names only.
+- **Remote capabilities:** the relay and Pi run as the remote user with that user's full access, the same "not a sandbox" rule as locally. The relay runs terminals and git only when the user asks for them in the side panel (see [`side-panel-plan.md`](side-panel-plan.md)). It exposes no other shell, file read or file write request. `list_directories` returns folder names only.
 - **SSH command line:** Railyard builds it from validated parts and never through a local shell. The remote command is fixed, and only validated arguments are passed to it.
 - **Credentials:** Railyard copies credentials only when the user starts a copy and chooses what moves. Copies are never automatic, including on connect and reconnect, and account sign-ins are never copied. See [`pi-setup-sync-plan.md`](pi-setup-sync-plan.md).
 - **Secrets and logs:** no SSH keys or passwords are stored or forwarded, and provider credentials are forwarded only by a copy the user started. Relay logs and Railyard logs leave out prompts, replies and tool output, as the local runner already does for Pi's stderr.
