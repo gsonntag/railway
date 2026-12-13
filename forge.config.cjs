@@ -6,7 +6,7 @@ const ELECTRON_VERSION = require('electron/package.json').version;
 // The node-pty files the main process loads at runtime on macOS and Linux.
 const NODE_PTY = String.raw`\/node_modules(?:$|\/node-pty(?:$|\/(?:package\.json$|lib(?:$|\/(?:index|interfaces|types|terminal|unixTerminal|utils|eventEmitter2)\.js$)|build(?:$|\/Release(?:$|\/(?:pty\.node|spawn-helper)$)))))`;
 // Vite has already bundled the renderer; the main process uses built-ins and node-pty.
-const ALLOWED = new RegExp(String.raw`^(?:$|\/package\.json$|\/dist(?:\/|$)|\/electron(?:$|\/(?:main|preload|local-server|bridge-guard|session-store|ipc-handlers|terminal-handlers|git-handlers|session-folder|ssh-host|host-setup|host-node|hosts|pi-setup-copy|remote-terminals)\.cjs$)|\/runner(?:$|\/(?:pi-runner|pi-setup|terminal|git|commit-message)\.cjs$)|\/relay(?:$|\/(?:client|protocol)\.cjs$)|\/dist-relay(?:$|\/railyard-relay\.(?:cjs|json)$)|${NODE_PTY})`);
+const ALLOWED = new RegExp(String.raw`^(?:$|\/package\.json$|\/dist(?:\/|$)|\/electron(?:$|\/(?:main|preload|local-server|bridge-guard|session-store|ipc-handlers|terminal-handlers|git-handlers|session-folder|ssh-host|host-setup|host-node|host-pi|hosts|pi-setup-copy|remote-terminals)\.cjs$|\/pi-release\.json$)|\/runner(?:$|\/(?:pi-runner|pi-setup|terminal|git|commit-message)\.cjs$)|\/relay(?:$|\/(?:client|protocol)\.cjs$)|\/dist-relay(?:$|\/railyard-relay\.(?:cjs|json)$)|${NODE_PTY})`);
 
 module.exports = {
   packagerConfig: {

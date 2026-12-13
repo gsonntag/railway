@@ -17,7 +17,8 @@ const ID_PATTERN = /^[A-Za-z0-9](?:[\w-]{0,78}[A-Za-z0-9])?$/u;
 const REQUEST_ID_PATTERN = /^[\w-]{1,64}$/u;
 const VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9a-f]{12})?$/u;
 const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-const FEATURES = ['terminals', 'git'];
+// 'use_pi' (H3): the relay accepts use_pi, so Railyard can name the Pi a running relay starts.
+const FEATURES = ['terminals', 'git', 'use_pi'];
 const TERMINAL_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
 const COMMIT_REQUEST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/u;
 const DIFF_VIEWS = new Set(['uncommitted', 'unpushed', 'branch']);
@@ -93,6 +94,10 @@ const REQUESTS = {
   // The Pi setup on this host changed (railyard-relay pi-setup apply): stop idle Pi processes
   // and drop the model catalog, so the next prompt reads the new setup.
   reload_pi: {},
+  // The Pi this host's relay starts (H3): an absolute path to an executable named pi, chosen by
+  // Railyard's setup. reload: true after Pi was updated in place, so idle Pi processes restart.
+  use_pi: { path: (value) => typeof value === 'string' && value.startsWith('/') && value.endsWith('/pi') && value.length <= 4096 && !value.includes('\0') && !value.split('/').includes('..'),
+    reload: optional((value) => typeof value === 'boolean') },
   // Terminals (T6): a login shell in the session's recorded folder. Only keystrokes, sizes and
   // acknowledgements travel this way, never a path or a command line.
   terminal_open: { sessionId: id, cols: dimension, rows: dimension },
@@ -116,7 +121,7 @@ const REQUESTS = {
   commit_message_cancel: { requestId: (value) => typeof value === 'string' && COMMIT_REQUEST_PATTERN.test(value) },
 };
 const REQUIRED = {
-  hello: ['protocol'], check_auth: ['modelId'], thinking_levels: ['modelId'], start_session: ['sessionId', 'modelId', 'thinkingLevel'], prompt: ['sessionId', 'turnId', 'message', 'modelId', 'thinkingLevel'], stop: ['sessionId'], subscribe: ['sessionId', 'afterSeq'], unsubscribe: ['sessionId'],
+  hello: ['protocol'], use_pi: ['path'], check_auth: ['modelId'], thinking_levels: ['modelId'], start_session: ['sessionId', 'modelId', 'thinkingLevel'], prompt: ['sessionId', 'turnId', 'message', 'modelId', 'thinkingLevel'], stop: ['sessionId'], subscribe: ['sessionId', 'afterSeq'], unsubscribe: ['sessionId'],
   terminal_open: ['sessionId', 'cols', 'rows'], terminal_attach: ['sessionId', 'terminalId'], terminal_detach: ['sessionId', 'terminalId'], terminal_input: ['sessionId', 'terminalId', 'data'],
   terminal_resize: ['sessionId', 'terminalId', 'cols', 'rows'], terminal_ack: ['terminalId', 'count'], terminal_busy: ['sessionId', 'terminalId'], terminal_close: ['sessionId', 'terminalId'],
   git_status: ['sessionId'], git_diff: ['sessionId', 'view'], git_branches: ['sessionId'], git_commit: ['sessionId', 'message'], git_push: ['sessionId'],

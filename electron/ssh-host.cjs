@@ -8,6 +8,7 @@ const { RelayClient, RelayError } = require('../relay/client.cjs');
 const { VERSION_PATTERN } = require('../relay/protocol.cjs');
 const { isSupportedVersion } = require('../runner/pi-runner.cjs');
 const { NODE_CHECK_SCRIPT, NODE_INSTALL_SCRIPT, NODE_UPLOAD_COMMAND, NODE_INSTALL_TIMEOUT_MS, nodeRelease, selectNode, nodeInstallPlan, localArchive, relayCommand, validNodePath } = require('./host-node.cjs');
+const { PI_CHECK_SCRIPT, PI_INSTALL_TIMEOUT_MS, PI_BUSY_TIMEOUT_MS, piRelease, selectPi, piHostCommand, piHostInput, piInstallPlan, validPiPath } = require('./host-pi.cjs');
 
 const ALIAS_PATTERN = /^[A-Za-z0-9._@:-]{1,253}$/u;
 // No agent, X11 or port forwarding, whatever ~/.ssh/config says: the host gets nothing of this computer's.
@@ -68,7 +69,7 @@ if [ "$os" = Linux ]; then
   echo "killUserProcesses=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)"
   echo "linger=$(loginctl show-user "$(id -u)" --property=Linger --value 2>/dev/null)"
 fi
-${NODE_CHECK_SCRIPT}`;
+${NODE_CHECK_SCRIPT}${PI_CHECK_SCRIPT}`;
 
 // Run as `sh -c '<this>' railyard-upload <version>`: writes the uploaded relay to a .partial file.
 const UPLOAD_COMMAND = `sh -c 'umask 077 && d="$HOME/.railyard/relay/$1" && mkdir -p "$d" && cat > "$d/railyard-relay.cjs.partial"' railyard-upload`;
@@ -99,8 +100,10 @@ echo "result=ok"
 // The relay runs with the absolute Node.js path the setup chose (electron/host-node.cjs), so
 // the SSH PATH no longer matters. `pi-setup` is followed by one of PI_SETUP_OPS; its request
 // travels on stdin only.
-const connectCommand = (nodePath) => relayCommand(nodePath, EXTRA_PATH, ['connect']);
-const piSetupCommand = (nodePath, op) => relayCommand(nodePath, EXTRA_PATH, ['pi-setup', op]);
+const connectCommand = (nodePath, piPath = null) => relayCommand(nodePath, EXTRA_PATH, ['connect'], piPath);
+const piSetupCommand = (nodePath, op, piPath = null) => relayCommand(nodePath, EXTRA_PATH, ['pi-setup', op], piPath);
+// How often an update waiting for a running Pi turn asks the relay again.
+const PI_WAIT_MS = 5_000;
 const PI_SETUP_OPS = new Set(['summary', 'export', 'apply']);
 const PI_SETUP_TIMEOUT_MS = 60_000;
 const PI_SETUP_MAX_OUTPUT = 4 * 1024 * 1024;
@@ -165,12 +168,16 @@ function checkRelayFolder(alias, values) {
 }
 
 const factsOf = (values) => ({ os: values.os, osVersion: values.osVersion, arch: values.arch, node: values.node, pi: values.pi, relay: values.relay });
+const lines = (stdout, key, max = 40) => String(stdout).split('\n').map((line) => new RegExp(`^${key}=(.{1,2200})$`, 'u').exec(line.trim())?.[1]).filter(Boolean).slice(0, max);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 class SshHost extends EventEmitter {
   // relay: { source, version, sha256 } of the bundled relay.
   // recordedNode: the Node.js hosts.json recorded for this host, preferred while it is still
   // there. nodeCacheDir: where this computer keeps the pinned Node.js archive it uploads.
-  constructor({ id, alias, relay, sshPath = 'ssh', configFile = process.env.RAILYARD_SSH_CONFIG || undefined, env = process.env, recordedNode = null, nodeCacheDir = null }) {
+  // recordedPi: the Pi hosts.json recorded for this host, preferred while it is still there
+  // and supported.
+  constructor({ id, alias, relay, sshPath = 'ssh', configFile = process.env.RAILYARD_SSH_CONFIG || undefined, env = process.env, recordedNode = null, nodeCacheDir = null, recordedPi = null }) {
     super();
     this.id = id;
     this.alias = validateAlias(alias);
@@ -186,6 +193,9 @@ class SshHost extends EventEmitter {
     this.nodeCacheDir = nodeCacheDir;
     // The Node.js the relay runs with: { path, version, source, installed }.
     this.node = null;
+    this.recordedPi = recordedPi;
+    // The Pi the relay runs: { path, version, source, onPath, installed, updated, from }.
+    this.pi = null;
   }
 
   // Runs one remote command with `input` on stdin. stdout is kept up to `maxStdout` bytes;
@@ -220,19 +230,29 @@ class SshHost extends EventEmitter {
   async probe() {
     const { stdout } = await this.run('sh -s', CHECK_SCRIPT);
     const values = parseKeyValues(stdout);
-    // Every Node.js candidate found, as "<version> <path>" (electron/host-node.cjs).
-    values.nodeFound = String(stdout).split('\n').map((line) => /^nodeFound=(.{1,1100})$/u.exec(line.trim())?.[1]).filter(Boolean).slice(0, 40);
+    // Every Node.js candidate found, as "<version> <path>" (electron/host-node.cjs), and every
+    // Pi, as "<version>|<flags>|<path>|<real path>" (electron/host-pi.cjs).
+    values.nodeFound = lines(stdout, 'nodeFound').filter((line) => line.length <= 1100);
+    values.piFound = lines(stdout, 'piFound');
     this.facts = factsOf(values);
+    // A run that probes again (after installing Node.js) keeps what it chose.
+    if (this.node) this.facts = { ...this.facts, node: this.node.version, nodePath: this.node.path };
+    if (this.pi) this.facts = { ...this.facts, pi: this.pi.version, piPath: this.pi.path };
     return values;
   }
 
   // The short check, judged: throws the first failure, as before the setup steps existed.
   // Finds a usable Node.js, or installs Railyard's own.
+  // Finds a supported Pi, or updates the old one or installs Railyard's own.
   async check() {
-    const values = await this.probe();
+    let values = await this.probe();
     checkPlatform(this.alias, values);
-    if (!this.findNode(values)) await this.installNode(values);
-    checkPi(this.alias, values);
+    if (!this.findNode(values)) {
+      await this.installNode(values);
+      // Look again: a Pi that needs Node.js may only now run.
+      values = await this.probe();
+    }
+    if (!this.findPi(values)) await this.fixPi(values);
     checkLinger(this.alias, values);
     return this.facts;
   }
@@ -284,6 +304,95 @@ class SshHost extends EventEmitter {
     return this.node;
   }
 
+  // Read-only: the supported Pi to use from what the host check found, or null when there is
+  // none. Remembers the choice.
+  findPi(values) {
+    if (!this.pi) {
+      const { use } = selectPi(values, this.recordedPi);
+      if (use) this.pi = { path: use.path, version: use.version, source: use.kind, onPath: use.onPath };
+    }
+    if (this.pi) this.facts = { ...this.facts, pi: this.pi.version, piPath: this.pi.path };
+    return this.pi;
+  }
+
+  // Read-only: what fixPi would do, { update } or { install, plan }. Throws a HostError when
+  // Railyard can do neither.
+  piPlan(values) {
+    const choice = selectPi(values, this.recordedPi);
+    if (choice.use) return choice;
+    let release;
+    try { release = piRelease(this.env); } catch { throw new HostError('Railyard’s pinned Pi release could not be read. Reinstall Railyard.', 'bundle'); }
+    // The update may fail, and then Railyard installs its own, so that must be possible too.
+    let plan = null;
+    let planError = null;
+    try { plan = piInstallPlan(this.alias, values, this.node, release, HostError); } catch (error) { planError = error; }
+    if (!choice.update && planError) throw planError;
+    return { ...choice, release, plan, planError };
+  }
+
+  // Updates an old self-updating Pi in place, after any running Pi turn on the host has
+  // finished; otherwise, or when the update fails, installs Railyard's pinned Pi in
+  // ~/.railyard/pi/<version>/. onWait(note) reports the wait for a running turn.
+  async fixPi(values, { onWait = () => {}, stopIfCancelled = () => {} } = {}) {
+    const choice = this.piPlan(values);
+    if (choice.use) return this.findPi(values);
+    if (choice.update) {
+      await this.waitForIdlePi(onWait, stopIfCancelled);
+      const updated = await this.updatePi(choice.update, choice.release).catch((error) => {
+        if (error?.code === 'cancelled') throw error;
+        return null;
+      });
+      if (updated) return updated;
+      if (choice.planError) throw choice.planError;
+    }
+    return this.installPi(choice.plan, choice.release, choice.old?.version ?? null, Boolean(choice.update));
+  }
+
+  // Asks the host's relay, if one runs, whether a Pi turn is running there, and waits while
+  // one is. Returns at once when no relay runs.
+  async waitForIdlePi(onWait, stopIfCancelled) {
+    const wait = Number(this.env?.RAILYARD_PI_WAIT_MS) > 0 ? Number(this.env.RAILYARD_PI_WAIT_MS) : PI_WAIT_MS;
+    for (let waited = false; ; waited = true) {
+      stopIfCancelled();
+      const { stdout } = await this.run(piHostCommand(this.nodePath(), 'busy', { protocol: require('../relay/protocol.cjs').PROTOCOL_VERSION }), piHostInput(), PI_BUSY_TIMEOUT_MS);
+      const busy = parseKeyValues(stdout).busy;
+      if (busy === 'no') return waited;
+      onWait(`Waiting for the running Pi turn on ${this.alias} to finish before updating Pi.`);
+      await sleep(wait);
+    }
+  }
+
+  async updatePi(candidate, release) {
+    const command = candidate.kind === 'managed'
+      ? piHostCommand(this.nodePath(), 'update-managed', { node: this.nodePath(), pi: candidate.path })
+      : piHostCommand(this.nodePath(), 'update-npm', { node: this.nodePath(), prefix: candidate.prefix, spec: release.spec, integrity: release.integrity, version: release.version });
+    const { stdout } = await this.run(command, piHostInput(), PI_INSTALL_TIMEOUT_MS);
+    const result = parseKeyValues(stdout);
+    if (result.result !== 'ok' || !isSupportedVersion(result.version ?? '')) return null;
+    this.pi = { path: candidate.path, version: result.version, source: candidate.kind, onPath: candidate.onPath, updated: true, from: candidate.version };
+    this.facts = { ...this.facts, pi: this.pi.version, piPath: this.pi.path };
+    return this.pi;
+  }
+
+  async installPi(plan, release, oldVersion, afterFailedUpdate) {
+    const args = { node: this.nodePath(), version: plan.version, packageSha256: release.packageSha256, lockSha256: release.lockSha256, remove: plan.remove };
+    const { stdout } = await this.run(piHostCommand(this.nodePath(), 'install', args), piHostInput({ packageJson: release.packageJson, packageLock: release.packageLock }), PI_INSTALL_TIMEOUT_MS);
+    const result = parseKeyValues(stdout);
+    const failures = {
+      nonpm: [`Railyard could not install Pi on ${this.alias}: the Node.js it uses there (${this.node?.version}) has no npm next to it. Install Node.js 22.19 or newer with npm there, then retry.`, 'pi_install'],
+      download: [`Railyard could not download Pi's packages on ${this.alias}: npm there could not reach the npm registry. Check that host's internet access (and its npm proxy or registry settings in ~/.npmrc), then retry.`, 'pi_download'],
+      checksum: [`A Pi package downloaded on ${this.alias} did not match Railyard's pinned integrity hash, so nothing was installed. Retry; if it happens again, something on that network may be changing downloads.`, 'pi_checksum'],
+      space: [`${this.alias} ran out of disk space while installing Pi. Free some space in your home folder there, then retry.`, 'pi_space'],
+    };
+    if (failures[result.result]) throw new HostError(...failures[result.result]);
+    if (result.result !== 'ok' || !validPiPath(result.path)) {
+      throw new HostError(`Railyard could not install Pi ${plan.version} in ~/.railyard/pi on ${this.alias}. Check that your home folder there is writable, then retry.`, 'pi_install');
+    }
+    this.pi = { path: result.path, version: plan.version, source: 'railyard', onPath: false, installed: true, ...(afterFailedUpdate && oldVersion ? { from: oldVersion } : {}) };
+    this.facts = { ...this.facts, pi: this.pi.version, piPath: this.pi.path };
+    return this.pi;
+  }
+
   // Uploads the bundled relay when the host has none or a different version.
   async install() {
     if (this.facts?.relay === this.relay.version) return { uploaded: false };
@@ -319,7 +428,7 @@ class SshHost extends EventEmitter {
   async piSetup(op, request, timeout = PI_SETUP_TIMEOUT_MS) {
     if (!PI_SETUP_OPS.has(op)) throw new HostError('Unknown Pi setup operation.', 'invalid_request');
     await this.prepareRelay();
-    const { code, stdout, truncated } = await this.run(piSetupCommand(this.nodePath(), op), `${JSON.stringify(request)}\n`, timeout, PI_SETUP_MAX_OUTPUT);
+    const { code, stdout, truncated } = await this.run(piSetupCommand(this.nodePath(), op, this.piPath()), `${JSON.stringify(request)}\n`, timeout, PI_SETUP_MAX_OUTPUT);
     if (truncated) throw invalidResponse('Pi setup reply');
     let reply;
     try { reply = JSON.parse(stdout.trim().split('\n').at(-1)); } catch {
@@ -346,7 +455,7 @@ class SshHost extends EventEmitter {
     const stopIfCancelled = () => { if (this.cancelled) throw new HostError(`Connecting to ${this.alias} was cancelled.`, 'cancelled'); };
     const { runSetup } = require('./host-setup.cjs');
     const result = await runSetup(this, { stopIfCancelled, onProgress: (steps) => this.emit('setup', steps) });
-    return { uploaded: result.uploaded, hello: result.hello, facts: this.facts, runtime: result.runtime, steps: result.steps, node: this.node };
+    return { uploaded: result.uploaded, hello: result.hello, facts: this.facts, runtime: result.runtime, steps: result.steps, node: this.node, pi: this.pi };
   }
 
   // Runs only the setup steps' checks, which change nothing on the host. Never throws a step's
@@ -356,12 +465,21 @@ class SshHost extends EventEmitter {
     return runSetup(this, { checksOnly: true, onProgress });
   }
 
-  // Opens the relay connection (starting the relay if it isn't running) and says hello.
+  // Opens the relay connection (starting the relay if it isn't running) and says hello. A
+  // relay that was already running learns which Pi to use; after an update in place, its idle
+  // Pi processes restart with the new Pi.
   async openRelay(stopIfCancelled = () => {}) {
     for (let attempt = 0; ; attempt++) {
       try {
         stopIfCancelled();
-        return await this.open();
+        const hello = await this.open();
+        if (this.pi && Array.isArray(hello?.features) && hello.features.includes('use_pi')) {
+          await this.request('use_pi', { path: this.pi.path, reload: Boolean(this.pi.updated) }, CHECK_TIMEOUT_MS).catch(() => {
+            this.close();
+            throw new HostError(`The relay on ${this.alias} could not switch to Pi ${this.pi.version} at ${this.pi.path}. Retry to connect again.`, 'pi_switch');
+          });
+        }
+        return hello;
       } catch (error) {
         // An idle relay of another version exits so the installed one starts. Try once more.
         if (error instanceof RelayError && error.restarting && attempt < 2) {
@@ -392,7 +510,7 @@ class SshHost extends EventEmitter {
 
   open() {
     this.close();
-    const child = spawn(this.sshPath, sshArgs(this.alias, connectCommand(this.nodePath()), this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(this.env), windowsHide: true });
+    const child = spawn(this.sshPath, sshArgs(this.alias, connectCommand(this.nodePath(), this.piPath()), this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(this.env), windowsHide: true });
     let stderr = '';
     child.stderr.on('data', (chunk) => { if (stderr.length < 65_536) stderr += chunk; });
     child.stdin.on('error', () => {});
@@ -449,6 +567,11 @@ class SshHost extends EventEmitter {
   // The Node.js the relay runs with: the setup's choice, or "node" on PATH before it has run.
   nodePath() {
     return this.node?.path ?? 'node';
+  }
+
+  // The Pi the relay runs: the setup's choice, or null (the relay looks on PATH) before it has run.
+  piPath() {
+    return this.pi?.path ?? null;
   }
 
   get connected() {

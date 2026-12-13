@@ -920,7 +920,7 @@ function HostChecklist({ host, steps, onCopyPiSetup, onRetry }: { host: Railyard
   const done = steps.filter((step) => step.status === 'ok').length;
   const list = (shown: HostSetupStep[], name = 'Setup checks') => <ol className="setup-steps" aria-label={name}>
     {shown.map((step) => <li key={step.id} className={`setup-step is-${step.status}`}>
-      <div className="setup-step-row"><StepIcon status={step.status} /><span title={step.status === 'ok' ? step.note : undefined}>{step.label}{step.status === 'ok' && step.note && <span className="setup-step-note"> · {step.note}</span>}</span></div>
+      <div className="setup-step-row"><StepIcon status={step.status} /><span title={step.status === 'ok' || step.status === 'running' ? step.note : undefined}>{step.label}{(step.status === 'ok' || step.status === 'running') && step.note && <span className="setup-step-note"> · {step.note}</span>}</span></div>
       {step === blocking && <div className="setup-step-detail">
         {step.message && <p className={step.status === 'failed' ? 'host-error' : 'host-message'}>{step.message}</p>}
         <div className="host-actions">
@@ -935,7 +935,7 @@ function HostChecklist({ host, steps, onCopyPiSetup, onRetry }: { host: Railyard
   if (host.status !== 'connecting' && !blocking) {
     return <details className="setup-summary"><summary>{done === steps.length ? `Setup: all ${steps.length} checks passed` : `Setup: ${done} of ${steps.length} checks passed`}</summary>{list(steps)}</details>;
   }
-  if (!blocking) return <>{list(steps)}<p className="sr-only" role="status">{steps.find((step) => step.status === 'running')?.label ?? ''}</p></>;
+  if (!blocking) return <>{list(steps)}<p className="sr-only" role="status">{(() => { const running = steps.find((step) => step.status === 'running'); return running ? `${running.label}${running.note ? `: ${running.note}` : ''}` : ''; })()}</p></>;
   // After a failure, the steps that passed fold into one line that opens, and the steps not
   // reached yet take one line, so the failing step and its fix fit at 850×560.
   const index = steps.indexOf(blocking);

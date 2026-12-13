@@ -34,6 +34,34 @@ function makeNodeDist(dir, { version = 'v22.99.0', corrupt = false } = {}) {
   return pathToFileURL(dir).href.replace(/\/?$/u, '/');
 }
 
+// A stand-in for Pi's release (H3): a folder with release.json ({ version, integrity, tarball }),
+// the installer's package.json and package-lock.json, and a tiny "Pi" package tarball whose
+// pi runs the fake Pi reporting `version`. The lockfile points at the tarball with a file://
+// URL, so npm installs it without a network. corrupt: the pinned integrity is wrong. Returns
+// the file:// URL for RAILYARD_TEST_PI_DIST.
+function makePiDist(dir, { version = '1.99.0', corrupt = false } = {}) {
+  const work = join(dir, '.pi-work');
+  const pkg = join(work, 'package');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(join(pkg, 'package.json'), `${JSON.stringify({ name: '@earendil-works/pi-coding-agent', version, bin: { pi: 'cli.js' }, engines: { node: '>=22.19.0' } }, null, '\t')}\n`);
+  fs.copyFileSync(join(__dirname, 'fake-pi.cjs'), join(pkg, 'fake-pi.cjs'));
+  fs.writeFileSync(join(pkg, 'cli.js'), "#!/usr/bin/env node\nprocess.env.RAILYARD_FAKE_VERSION = require('./package.json').version;\nrequire('./fake-pi.cjs');\n", { mode: 0o755 });
+  const tarball = `pi-coding-agent-${version}.tgz`;
+  execFileSync('tar', ['-czf', join(dir, tarball), '-C', work, 'package']);
+  fs.rmSync(work, { recursive: true, force: true });
+  const real = `sha512-${createHash('sha512').update(fs.readFileSync(join(dir, tarball))).digest('base64')}`;
+  const integrity = corrupt ? `sha512-${createHash('sha512').update(real).digest('base64')}` : real;
+  const root = { name: '@earendil-works/pi-coding-agent-install', version, private: true, dependencies: { '@earendil-works/pi-coding-agent': version } };
+  fs.writeFileSync(join(dir, 'package.json'), `${JSON.stringify(root, null, '\t')}\n`);
+  const lock = { name: root.name, version, lockfileVersion: 3, requires: true, packages: {
+    '': { name: root.name, version, dependencies: root.dependencies },
+    'node_modules/@earendil-works/pi-coding-agent': { version, resolved: pathToFileURL(join(dir, tarball)).href, integrity, bin: { pi: 'cli.js' } },
+  } };
+  fs.writeFileSync(join(dir, 'package-lock.json'), `${JSON.stringify(lock, null, '\t')}\n`);
+  fs.writeFileSync(join(dir, 'release.json'), `${JSON.stringify({ version, integrity, tarball })}\n`);
+  return pathToFileURL(dir).href.replace(/\/?$/u, '/');
+}
+
 async function makeSshFixture(extraEnv = {}) {
   const root = await mkdtemp(join(tmpdir(), 'railyard-ssh-'));
   const bin = join(root, 'bin');
@@ -42,10 +70,12 @@ async function makeSshFixture(extraEnv = {}) {
   fs.chmodSync(join(bin, 'ssh'), 0o755);
   // Never the real nodejs.org: a host that needs Node.js gets the fixture archive.
   const nodeDist = makeNodeDist(join(root, 'node-dist'));
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, RAILYARD_FAKE_SSH_ROOT: root, RAILYARD_FAKE_SSH_PI: join(__dirname, 'fake-pi.cjs'), RAILYARD_FAKE_DELAY_MS: '50', RAILYARD_TEST_NODE_DIST: nodeDist, ...extraEnv };
+  // Never the real npm registry: a host that needs Pi gets the fixture package.
+  const piDist = makePiDist(join(root, 'pi-dist'));
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, RAILYARD_FAKE_SSH_ROOT: root, RAILYARD_FAKE_SSH_PI: join(__dirname, 'fake-pi.cjs'), RAILYARD_FAKE_DELAY_MS: '50', RAILYARD_TEST_NODE_DIST: nodeDist, RAILYARD_TEST_PI_DIST: piDist, RAILYARD_PI_WAIT_MS: '200', ...extraEnv };
   const relay = buildRelay();
   return {
-    root, bin, env, relay, nodeDist,
+    root, bin, env, relay, nodeDist, piDist,
     home: (alias) => join(root, 'hosts', alias.replace(/^[^@]*@/u, ''), 'home'),
     relayDir: (alias) => join(root, 'hosts', alias.replace(/^[^@]*@/u, ''), 'home', '.railyard', 'relay'),
     sshCalls() {
@@ -72,4 +102,4 @@ function findPidFiles(dir) {
   return found;
 }
 
-module.exports = { makeSshFixture, makeNodeDist, buildRelay };
+module.exports = { makeSshFixture, makeNodeDist, makePiDist, buildRelay };

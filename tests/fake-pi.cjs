@@ -8,9 +8,18 @@ const args = process.argv.slice(2);
 function log(record) {
   if (process.env.RAILYARD_FAKE_ARGS_LOG) appendFileSync(process.env.RAILYARD_FAKE_ARGS_LOG, `${JSON.stringify({ pid: process.pid, ...record })}\n`);
 }
-log({ args, cwd: process.cwd(), ...(process.env.RAILYARD_FAKE_LOG_ENV === '1' ? { envNames: Object.keys(process.env).sort() } : {}) });
+log({ args, cwd: process.cwd(), ...(process.env.RAILYARD_FAKE_LOG_ENV === '1' ? { envNames: Object.keys(process.env).sort() } : {}),
+  // RAILYARD_FAKE_LOG_PATH=1: the first PATH folder, where "#!/usr/bin/env node" finds node.
+  ...(process.env.RAILYARD_FAKE_LOG_PATH === '1' ? { pathFirst: String(process.env.PATH).split(':')[0], version: process.env.RAILYARD_FAKE_VERSION || '1.9.1' } : {}) });
 if (args[0] === '--version') {
   process.stdout.write(`${process.env.RAILYARD_FAKE_VERSION || '1.9.1'}\n`);
+  process.exit(0);
+}
+// Pi's own `pi update --self` on a managed install (Pi's installer): the launcher sets
+// PI_MANAGED_INSTALL_ROOT; the update makes 1.99.0 current there.
+if (args[0] === 'update' && args.includes('--self') && process.env.PI_MANAGED_INSTALL_ROOT) {
+  require('node:fs').mkdirSync(join(process.env.PI_MANAGED_INSTALL_ROOT, 'releases', '1.99.0'), { recursive: true });
+  require('node:fs').writeFileSync(join(process.env.PI_MANAGED_INSTALL_ROOT, 'current-version'), '1.99.0\n');
   process.exit(0);
 }
 // Pi's agent folder: $PI_CODING_AGENT_DIR, else $HOME/.pi/agent.

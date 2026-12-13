@@ -11,8 +11,9 @@ const { LocalServer } = require('./local-server.cjs');
 const { SessionStore } = require('./session-store.cjs');
 const { SshHost } = require('./ssh-host.cjs');
 // The relay's commands, run with the host's absolute Node.js (electron/host-node.cjs relayCommand).
-const isPiSetupCommand = (command) => command.startsWith("sh -c 'PATH=") && / railyard-relay '\/[^']+' pi-setup (?:summary|export|apply)$/u.test(command);
-const isConnectCommand = (command) => command.startsWith("sh -c 'PATH=") && / railyard-relay '(?:node|\/[^']+)' connect$/u.test(command);
+// The second quoted path is the Pi the relay starts (H3), or - to look on PATH.
+const isPiSetupCommand = (command) => command.startsWith("sh -c 'PATH=") && / railyard-relay '\/[^']+' '(?:-|\/[^']+\/pi)' pi-setup (?:summary|export|apply)$/u.test(command);
+const isConnectCommand = (command) => command.startsWith("sh -c 'PATH=") && / railyard-relay '(?:node|\/[^']+)' '(?:-|\/[^']+\/pi)' connect$/u.test(command);
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
 const { makeSshFixture } = require('../tests/ssh-helpers.cjs');
 

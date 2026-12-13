@@ -41,7 +41,8 @@ async function openApp(page: Page, scenario: Scenario) {
     const add = async () => {
       calls.push(['add']);
       for (let index = 0; index < steps.length; index++) {
-        listener({ type: 'host', host: fresh({ status: 'connecting', steps: view(index, 'running') }) });
+        // H3: a running step can say what it waits for, e.g. a Pi turn before an update.
+        listener({ type: 'host', host: fresh({ status: 'connecting', steps: view(index, 'running', index === 5 ? { note: 'Waiting for the running Pi turn on me@fresh-box to finish before updating Pi.' } : {}) }) });
         await tick();
         listener({ type: 'host', host: fresh({ status: 'connecting', steps: view(index + 1, 'running').map((step, i) => i === index + 1 ? { ...step, status: 'pending' } : step) }) });
         await tick();
@@ -116,6 +117,10 @@ test('a new host shows its steps ticking in order, ending at Connected, using on
     const running = Math.floor(report / 2);
     const expected = STEPS.map((_, index) => index < running || (index === running && report % 2) ? 'Done' : index === running ? 'Checking' : 'Not checked yet');
     await expect.poll(marks).toEqual(expected);
+    if (report === 10) {
+      await expect(checklist(page).getByRole('listitem').nth(5)).toContainText('Pi · Waiting for the running Pi turn on me@fresh-box to finish before updating Pi.');
+      await expect(hostsRegion(page).getByRole('status')).toHaveText('Pi: Waiting for the running Pi turn on me@fresh-box to finish before updating Pi.');
+    }
     seen.push(expected);
     await next();
   }

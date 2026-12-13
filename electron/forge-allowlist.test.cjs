@@ -10,7 +10,7 @@ const { packagerConfig } = require('../forge.config.cjs');
 const repo = resolve(__dirname, '..');
 const packageJson = JSON.parse(fs.readFileSync(join(repo, 'package.json'), 'utf8'));
 // Read by path at runtime rather than through require().
-const RUNTIME_FILES = ['package.json', 'electron/preload.cjs', 'dist/index.html', 'dist-relay/railyard-relay.cjs', 'dist-relay/railyard-relay.json'];
+const RUNTIME_FILES = ['package.json', 'electron/preload.cjs', 'electron/pi-release.json', 'dist/index.html', 'dist-relay/railyard-relay.cjs', 'dist-relay/railyard-relay.json'];
 
 function requiredFiles(entries) {
   const seen = new Set();

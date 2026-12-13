@@ -14,6 +14,8 @@ const { makeSshFixture, makeNodeDist } = require('../tests/ssh-helpers.cjs');
 
 const FIXTURE_VERSION = 'v22.99.0';
 const hostDir = (fixture, name) => join(fixture.root, 'hosts', name);
+// The Pi the fake hosts have on PATH, which the relay is started with (H3).
+const pathPi = (fixture, name) => join(fixture.root, 'hosts', name, 'bin', 'pi');
 const remoteCommands = (fixture, from = 0) => fixture.sshCalls().slice(from).map((args) => args.at(-1));
 const isNodeInstall = (command) => /^sh -s -- (?:download|uploaded) v/u.test(command);
 const isNodeUpload = (command) => command.includes('railyard-node-upload');
@@ -125,7 +127,7 @@ test('H2.1: with nvm\'s v22 present and v18 first on PATH (the dev case), the ho
   assert.equal(step.note, 'Using Node.js v22.22.2 from nvm.');
   const commands = remoteCommands(fixture);
   assert.equal(commands.filter(isNodeInstall).length + commands.filter(isNodeUpload).length, 0, 'nothing downloaded or uploaded');
-  assert.equal(commands.at(-1), connectCommand(nvmNode), 'the relay runs with nvm\'s Node.js by absolute path');
+  assert.equal(commands.at(-1), connectCommand(nvmNode, pathPi(fixture, 'nvmnode-dev')), 'the relay runs with nvm\'s Node.js by absolute path');
   assert.ok(commands.some((command) => command.startsWith('sh -s -- ') && command.endsWith(` '${nvmNode}'`)), 'the relay install checks its hash with it too');
   assert.deepEqual(railyardNodes(fixture, 'nvmnode-dev'), []);
   // hosts.json records it.
@@ -150,7 +152,7 @@ test('H2.2: a host with no Node.js gets Railyard\'s Node.js and connects; reconn
   let commands = remoteCommands(fixture);
   assert.equal(commands.filter((command) => command.startsWith('sh -s -- download ')).length, 1, 'the host downloaded it itself');
   assert.equal(commands.filter(isNodeUpload).length, 0);
-  assert.equal(commands.at(-1), connectCommand(installed));
+  assert.equal(commands.at(-1), connectCommand(installed, pathPi(fixture, 'nonode-fresh')));
   assert.deepEqual(hostsFile().hosts[0].node, { path: installed, version: FIXTURE_VERSION, source: 'railyard', railyard: true });
   assert.equal(fs.existsSync(join(fixture.root, 'userData', 'node-cache')), false, 'this computer downloaded nothing');
 
@@ -164,7 +166,7 @@ test('H2.2: a host with no Node.js gets Railyard\'s Node.js and connects; reconn
   commands = remoteCommands(fixture, before);
   assert.equal(commands.filter(isNodeInstall).length + commands.filter(isNodeUpload).length, 0);
   assert.equal(fs.statSync(installed).mtimeMs, mtime);
-  assert.equal(commands.at(-1), connectCommand(installed));
+  assert.equal(commands.at(-1), connectCommand(installed, pathPi(fixture, 'nonode-fresh')));
 });
 
 test('H2.3: a corrupted archive is deleted and reported; with downloads blocked, this computer downloads and uploads it', { skip: machineHasSharedNode && 'this machine has Node.js where every fake host finds it' }, async (t) => {
@@ -207,7 +209,7 @@ test('H2.3: a corrupted archive is deleted and reported; with downloads blocked,
     assert.equal(commands.filter(isNodeUpload).length, 1, name);
     assert.deepEqual(commands.filter(isNodeInstall).map((command) => command.split(' ')[3]), name === 'noinet-box' ? ['download', 'uploaded'] : ['uploaded'], name);
     assert.deepEqual(railyardNodes(fixture, name), [FIXTURE_VERSION], name);
-    assert.equal(commands.at(-1), connectCommand(join(fixture.home(name), '.railyard', 'node', FIXTURE_VERSION, 'bin', 'node')));
+    assert.equal(commands.at(-1), connectCommand(join(fixture.home(name), '.railyard', 'node', FIXTURE_VERSION, 'bin', 'node'), pathPi(fixture, name)));
   }
   // This computer kept its checked copy, and uses it when the download is gone.
   const cached = fs.readdirSync(join(fixture.root, 'node-cache'));

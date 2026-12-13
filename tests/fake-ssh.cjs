@@ -15,6 +15,13 @@
 // Hosts without any Node.js (Pi there is a standalone stand-in that doesn't need one on PATH):
 //   nonode*       downloads with curl            nodl*      no curl or wget
 //   noinet*       curl fails (no internet)       nospace*   10 MB free in the home folder
+// Pi (H3). Railyard's own Pi installs from RAILYARD_TEST_PI_DIST (tests/ssh-helpers.cjs makePiDist):
+//   oldpi-npm*    the `dev` case with Pi 1.0.4 installed by npm: v18 first on PATH, nvm's
+//                 v22.22.2 with the npm global Pi (and an npm) in its prefix, not on PATH
+//   oldpi-managed* Pi 1.5.0 from Pi's installer (~/.pi/agent/bin/pi, ~/.pi/agent/install)
+//   oldpi*        (any other) Pi 1.8.0 installed another way, a plain file on PATH
+//   farpi-<where>* a supported Pi 1.9.5 only in one search location, where is one of
+//                 nvm fnm volta asdf mise local npmglobal bun railyard
 // RAILYARD_FAKE_SSH_DOWN=<name,...> makes those hosts unreachable, as does a file $RAILYARD_FAKE_SSH_ROOT/down-<name> while it exists. RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads; RAILYARD_FAKE_SSH_STDIN_LOG=1 records stdin. RAILYARD_FAKE_SSH_PI is the Pi to install.
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -58,6 +65,21 @@ const script = (path, text) => { if (!fs.existsSync(path)) { fs.mkdirSync(join(p
 // A Node.js that reports `version` and runs as this machine's Node.js.
 const fakeNode = (path, version) => script(path, `#!/bin/sh\nif [ "$1" = --version ]; then echo ${version}; exit 0; fi\nexec '${process.execPath}' "$@"\n`);
 const noNode = /^(?:nonode|nodl|noinet|nospace)/u.test(name);
+// A Pi package as npm installs it: <dir>/package.json and cli.js, which runs the fake Pi
+// reporting the package's version.
+const fakePiPackage = (dir, version) => {
+  if (fs.existsSync(join(dir, 'package.json'))) return;
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(join(dir, 'package.json'), `${JSON.stringify({ name: '@earendil-works/pi-coding-agent', version, bin: { pi: 'cli.js' } }, null, '\t')}\n`);
+  fs.copyFileSync(process.env.RAILYARD_FAKE_SSH_PI || join(__dirname, 'fake-pi.cjs'), join(dir, 'fake-pi.cjs'));
+  fs.writeFileSync(join(dir, 'cli.js'), "#!/usr/bin/env node\nprocess.env.RAILYARD_FAKE_VERSION = require('./package.json').version;\nrequire('./fake-pi.cjs');\n", { mode: 0o755 });
+};
+const symlink = (target, path) => { if (!fs.existsSync(path)) { fs.mkdirSync(join(path, '..'), { recursive: true }); try { fs.symlinkSync(target, path); } catch {} } };
+// A Pi at `path` that reports `version`, as a plain script.
+const plainPi = (path, version) => script(path, `#!/bin/sh\nRAILYARD_FAKE_VERSION=${version}; export RAILYARD_FAKE_VERSION\nexec '${process.execPath}' '${process.env.RAILYARD_FAKE_SSH_PI || join(__dirname, 'fake-pi.cjs')}' "$@"\n`);
+// npm itself, for an npm global prefix: this machine's.
+const realNpm = join(process.execPath, '..', '..', 'lib', 'node_modules', 'npm');
+const piElsewhere = /^(?:oldpi-npm|oldpi-managed|farpi-)/u.test(name);
 // Basic tools only, so a host without Node really has none (this machine has /usr/bin/node).
 // A linger host is Linux (logind is checked only there), even when the tests run on macOS.
 if (name.startsWith('linger') && !fs.existsSync(join(bin, 'uname'))) {
@@ -66,7 +88,7 @@ if (name.startsWith('linger') && !fs.existsSync(join(bin, 'uname'))) {
 // Terminals (T6) also need script, stty and ps, and the Diff tab needs git.
 // Installing Node.js (H2) needs tar, xz or gzip, a SHA-256 tool, df and curl.
 for (const tool of ['sh', 'bash', 'cat', 'mkdir', 'mv', 'rm', 'ln', 'chmod', 'uname', 'head', 'id', 'dirname', 'env', 'sleep', 'kill', 'printf', 'echo', 'test', 'ls',
-  'script', 'stty', 'ps', 'tput', 'seq', 'git', 'yes', 'wc', 'pwd', 'touch', 'tar', 'xz', 'gzip', 'sha256sum', 'shasum', ...(name.startsWith('nospace') ? [] : ['df']),
+  'script', 'stty', 'ps', 'tput', 'seq', 'git', 'yes', 'wc', 'pwd', 'touch', 'tar', 'xz', 'gzip', 'sha256sum', 'shasum', 'sed', 'grep', 'readlink', ...(name.startsWith('nospace') ? [] : ['df']),
   ...(name.startsWith('nodl') || name.startsWith('noinet') ? [] : ['curl'])]) {
   for (const dir of ['/usr/bin', '/bin']) if (fs.existsSync(join(dir, tool))) { link(join(dir, tool), tool); break; }
 }
@@ -78,9 +100,45 @@ if (name.startsWith('oldnode')) {
   fakeNode(join(bin, 'node'), 'v18.19.1');
   for (const version of ['v20.11.0', 'v22.22.2']) fakeNode(join(home, '.nvm', 'versions', 'node', version, 'bin', 'node'), version);
   fakeNode(join(home, '.local', 'share', 'fnm', 'node-versions', 'v22.14.0', 'installation', 'bin', 'node'), 'v22.14.0');
+} else if (name.startsWith('oldpi-npm')) {
+  fakeNode(join(bin, 'node'), 'v18.19.1');
+  const prefix = join(home, '.nvm', 'versions', 'node', 'v22.22.2');
+  fakeNode(join(prefix, 'bin', 'node'), 'v22.22.2');
+  fakePiPackage(join(prefix, 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent'), '1.0.4');
+  symlink('../lib/node_modules/@earendil-works/pi-coding-agent/cli.js', join(prefix, 'bin', 'pi'));
+  symlink(realNpm, join(prefix, 'lib', 'node_modules', 'npm'));
 } else if (!name.startsWith('nonode') && !noNode) link(process.execPath, 'node');
+if (name.startsWith('oldpi-managed') && !fs.existsSync(join(home, '.pi', 'agent', 'install'))) {
+  const root = join(home, '.pi', 'agent', 'install');
+  fs.mkdirSync(join(root, 'releases', '1.5.0'), { recursive: true });
+  fs.writeFileSync(join(root, 'managed-install.json'), `${JSON.stringify({ kind: 'pi-managed-install', schemaVersion: 1, layout: 'releases-v1' })}\n`);
+  fs.writeFileSync(join(root, 'current-version'), '1.5.0\n');
+  script(join(home, '.pi', 'agent', 'bin', 'pi'), `#!/bin/sh\nd=\${0%/bin/pi}/install\nIFS= read -r v < "$d/current-version"\nPI_MANAGED_INSTALL_ROOT=$d RAILYARD_FAKE_VERSION=$v; export PI_MANAGED_INSTALL_ROOT RAILYARD_FAKE_VERSION\nexec '${process.execPath}' '${process.env.RAILYARD_FAKE_SSH_PI || join(__dirname, 'fake-pi.cjs')}' "$@"\n`);
+}
+const far = /^farpi-([a-z]+)/u.exec(name)?.[1];
+if (far) {
+  const places = {
+    nvm: join(home, '.nvm', 'versions', 'node', 'v22.22.2'), fnm: join(home, '.local', 'share', 'fnm', 'node-versions', 'v22.22.2', 'installation'),
+    asdf: join(home, '.asdf', 'installs', 'nodejs', '22.22.2'), mise: join(home, '.local', 'share', 'mise', 'installs', 'node', '22.22.2'),
+  };
+  if (places[far]) {
+    fakePiPackage(join(places[far], 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent'), '1.9.5');
+    symlink('../lib/node_modules/@earendil-works/pi-coding-agent/cli.js', join(places[far], 'bin', 'pi'));
+  } else if (far === 'railyard') {
+    fakePiPackage(join(home, '.railyard', 'pi', '1.9.5', 'node_modules', '@earendil-works', 'pi-coding-agent'), '1.9.5');
+    symlink('../@earendil-works/pi-coding-agent/cli.js', join(home, '.railyard', 'pi', '1.9.5', 'node_modules', '.bin', 'pi'));
+  } else {
+    const paths = { volta: ['.volta', 'bin', 'pi'], local: ['.local', 'bin', 'pi'], npmglobal: ['.npm-global', 'bin', 'pi'], bun: ['.bun', 'bin', 'pi'] };
+    if (paths[far]) plainPi(join(home, ...paths[far]), '1.9.5');
+  }
+}
+// nonode-envpi*: the Pi on PATH is a "#!/usr/bin/env node" script, which runs only once a Node.js is there.
+if (name.startsWith('nonode-envpi') && !fs.existsSync(join(bin, 'pi'))) {
+  fs.copyFileSync(process.env.RAILYARD_FAKE_SSH_PI || join(__dirname, 'fake-pi.cjs'), join(bin, 'pi'));
+  fs.chmodSync(join(bin, 'pi'), 0o755);
+}
 if (noNode && !name.startsWith('nopi')) script(join(bin, 'pi'), `#!/bin/sh\nexec '${process.execPath}' '${process.env.RAILYARD_FAKE_SSH_PI || join(__dirname, 'fake-pi.cjs')}' "$@"\n`);
-if (!name.startsWith('nopi') && !fs.existsSync(join(bin, 'pi'))) {
+if (!name.startsWith('nopi') && !piElsewhere && !fs.existsSync(join(bin, 'pi'))) {
   fs.copyFileSync(process.env.RAILYARD_FAKE_SSH_PI || join(__dirname, 'fake-pi.cjs'), join(bin, 'pi'));
   fs.chmodSync(join(bin, 'pi'), 0o755);
 }

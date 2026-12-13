@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const { join } = require('node:path');
 const { SshHost, HostError, validateAlias, checkRuntime, checkAuthInfo, checkLevels, checkListing } = require('./ssh-host.cjs');
 const { validNodePath, VERSION_PATTERN: NODE_VERSION_PATTERN } = require('./host-node.cjs');
+const { piRecord } = require('./host-pi.cjs');
 const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState, cleanErrorMessage } = require('../relay/protocol.cjs');
 const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-runner.cjs');
 const { agentDir, piModelsCheck } = require('../runner/pi-setup.cjs');
@@ -107,9 +108,17 @@ class RemoteHost extends EventEmitter {
     this.onRecord();
   }
 
+  // Records the Pi the relay runs (H3) the same way.
+  recordPi(value) {
+    const pi = piRecord(value);
+    if (!pi || JSON.stringify(pi) === JSON.stringify(this.record.pi)) return;
+    this.record.pi = pi;
+    this.onRecord();
+  }
+
   // What every SshHost for this host is made with.
   sshOptions() {
-    return { id: this.id, alias: this.record.alias, relay: this.relay, env: this.env, recordedNode: this.record.node ?? null, nodeCacheDir: this.nodeCacheDir };
+    return { id: this.id, alias: this.record.alias, relay: this.relay, env: this.env, recordedNode: this.record.node ?? null, nodeCacheDir: this.nodeCacheDir, recordedPi: this.record.pi ?? null };
   }
   get connected() { return this.status === 'connected' && Boolean(this.ssh?.connected); }
 
@@ -157,6 +166,7 @@ class RemoteHost extends EventEmitter {
       this.runtime = result.runtime;
       this.facts = result.facts;
       this.recordNode(ssh.node);
+      this.recordPi(ssh.pi);
       this.retryDelay = 0;
       ssh.on('event', (event) => this.emit('relay-event', event));
       ssh.on('terminal', (message) => this.emit('terminal', message));
@@ -171,8 +181,9 @@ class RemoteHost extends EventEmitter {
     }, (error) => {
       ssh.close();
       if (generation !== this.generation) throw cancelled();
-      // A later step (e.g. Pi sign-in) failed; the Node.js chosen or installed stays recorded.
+      // A later step (e.g. Pi sign-in) failed; the Node.js and Pi chosen or installed stay recorded.
       this.recordNode(ssh.node);
+      this.recordPi(ssh.pi);
       const code = error?.code ?? 'closed';
       const message = error instanceof HostError ? error.message : `Railyard could not connect to ${this.record.label}. Retry to reconnect.`;
       this.setStatus(TRANSIENT.has(code) ? 'disconnected' : 'attention', message, code);
@@ -261,14 +272,15 @@ class HostRegistry {
         validateHostId(record.id);
         validateAlias(record.alias);
         const node = nodeRecord(record.node);
-        this.addRemote({ id: record.id, kind: 'ssh', label: validateLabel(record.label, record.alias), alias: record.alias, autoReconnect: record.autoReconnect === true, ...(node ? { node } : {}) });
+        const pi = piRecord(record.pi);
+        this.addRemote({ id: record.id, kind: 'ssh', label: validateLabel(record.label, record.alias), alias: record.alias, autoReconnect: record.autoReconnect === true, ...(node ? { node } : {}), ...(pi ? { pi } : {}) });
       } catch {}
     }
     return this.list();
   }
 
   save() {
-    const hosts = [...this.hosts.values()].map(({ record: { id, kind, label, alias, autoReconnect, node } }) => ({ id, kind, label, alias, autoReconnect, ...(node ? { node } : {}) }));
+    const hosts = [...this.hosts.values()].map(({ record: { id, kind, label, alias, autoReconnect, node, pi } }) => ({ id, kind, label, alias, autoReconnect, ...(node ? { node } : {}), ...(pi ? { pi } : {}) }));
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const temp = `${this.path}.tmp-${process.pid}`;
     fs.writeFileSync(temp, `${JSON.stringify({ version: HOSTS_VERSION, hosts }, null, 2)}\n`, { mode: 0o600 });

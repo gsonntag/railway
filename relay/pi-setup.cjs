@@ -104,7 +104,10 @@ async function run(op, request, { dir = piSetup.agentDir(), socketPath = relayPa
     return piSetup.exportItems(dir, request.choices);
   }
   if (Object.keys(request).some((key) => key !== 'items' && key !== 'decisions') || !isObject(request.items)) throw new SetupError('apply needs { items, decisions }.');
-  const checkModels = piSetup.piModelsCheck(() => findPi(process.env.RAILYARD_PI_PATH, buildPath(process.env.PATH)), { extraEnv: fakeEnv() });
+  // Pi runs with the relay's own Node.js first on its PATH, as under the daemon (H3).
+  const node = process.env.RAILYARD_RELAY_NODE?.startsWith('/') ? process.env.RAILYARD_RELAY_NODE : process.execPath;
+  const piPath = [...new Set([require('node:path').dirname(node), ...String(process.env.PATH ?? '/usr/bin:/bin').split(':').filter(Boolean)])].join(':');
+  const checkModels = piSetup.piModelsCheck(() => findPi(process.env.RAILYARD_PI_PATH, buildPath(process.env.PATH)), { extraEnv: { ...fakeEnv(), PATH: piPath } });
   const result = await piSetup.apply(dir, request.items, request.decisions, { checkModels });
   const changed = Object.values(result.files).some((state) => state === 'written');
   const reloaded = changed ? await notifyDaemon(socketPath) : false;

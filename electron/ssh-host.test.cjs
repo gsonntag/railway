@@ -45,7 +45,7 @@ test('R4.1: adding a fresh host installs the relay and reaches ready, with exact
     'sh -s', 'sh -c', 'sh -s', 'sh -c',
   ]);
   // The relay runs with the absolute path of the Node.js the check found (H2), not "node".
-  assert.equal(calls.at(-1).at(-1), connectCommand(join(fixture.root, 'hosts', 'fresh-box', 'bin', 'node')));
+  assert.equal(calls.at(-1).at(-1), connectCommand(join(fixture.root, 'hosts', 'fresh-box', 'bin', 'node'), join(fixture.root, 'hosts', 'fresh-box', 'bin', 'pi')));
   assert.equal(result.node.path, join(fixture.root, 'hosts', 'fresh-box', 'bin', 'node'));
   const relayDir = fixture.relayDir('fresh-box');
   assert.equal(fs.readlinkSync(join(relayDir, 'current')), fixture.relay.version);
@@ -136,7 +136,7 @@ test('R4.5: each failure gives its own message and never raw ssh output', async 
   t.after(() => fixture.cleanup());
   const cases = {
     unreachable: 'unreachable', 'refused-key': 'auth', 'hostkey-new': 'host_key', nospace: 'node_space',
-    nopi: 'pi_missing', oldpi: 'pi_old', nosignin: 'pi_signin', linger: 'linger',
+    nosignin: 'pi_signin', linger: 'linger',
   };
   // The host check always looks in Homebrew's and /usr/local's bin folders, so a fake host on
   // a machine with Node in one of them (a Mac with Homebrew) cannot lack Node.
@@ -157,7 +157,6 @@ test('R4.5: each failure gives its own message and never raw ssh output', async 
   assert.equal(new Set(messages.values()).size, Object.keys(cases).length, 'every failure has its own message');
   assert.match(messages.get('linger'), /loginctl enable-linger/u);
   if (messages.has('node_space')) assert.match(messages.get('node_space'), /about 300 MB free in your home folder on me@nospace.*only 10 MB is free/u);
-  assert.match(messages.get('pi_old'), /1\.8\.0.*1\.9\.1/u);
 });
 
 test('R4.6: an alias with shell metacharacters is rejected before ssh runs', async (t) => {

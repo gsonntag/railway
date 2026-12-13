@@ -10,8 +10,9 @@
 // Everything a step runs on the host is one of SshHost's fixed scripts or commands, sent over
 // stdin with validated values only. The probe (the R4 host check) runs once per run and is
 // shared by every step that reads from it, so a full run makes the same ssh calls as before.
-const { HostError, checkPlatform, checkPi, checkLinger, checkRelayFolder } = require('./ssh-host.cjs');
+const { HostError, checkPlatform, checkLinger, checkRelayFolder } = require('./ssh-host.cjs');
 const { describeNode } = require('./host-node.cjs');
+const { describePi } = require('./host-pi.cjs');
 
 const NEEDS_FIX = Symbol('needs fix');
 // What a check that needs a running relay reports in a checks-only run, which starts nothing.
@@ -74,12 +75,30 @@ const STEPS = [
       ctx.ssh.nodeInstallPlan(values);
       return NEEDS_FIX;
     },
-    async fix(ctx) { await ctx.ssh.installNode(await ctx.probe()); },
+    async fix(ctx) {
+      await ctx.ssh.installNode(await ctx.probe());
+      // The later steps look again: a Pi that needs Node.js may only now run.
+      ctx.reprobe();
+    },
   },
   {
-    // H3 adds the automatic fix: update Pi in place, else install Railyard's own.
+    // H3: a supported Pi found anywhere in the search list (electron/host-pi.cjs) is used as
+    // is. Otherwise the fix updates an old Pi in place when it updates itself, waiting while a
+    // Pi turn runs on the host, or installs Railyard's own. The check makes sure one of them
+    // can work (Node.js new enough, disk space) before anything changes.
     id: 'pi', label: 'Pi', resolution: 'automatic',
-    async check(ctx) { checkPi(ctx.alias, await ctx.probe()); },
+    async check(ctx) {
+      const values = await ctx.probe();
+      const pi = ctx.ssh.findPi(values);
+      if (pi) return { note: describePi(pi, ctx.alias, values.home) };
+      // Without Node.js yet (a checks-only run on a host that will get Railyard's), Railyard
+      // can only say it will do this when it connects.
+      if (ctx.ssh.node) ctx.ssh.piPlan(values);
+      return NEEDS_FIX;
+    },
+    async fix(ctx) {
+      await ctx.ssh.fixPi(await ctx.probe(), { onWait: (note) => ctx.note(note), stopIfCancelled: ctx.stopIfCancelled });
+    },
   },
   {
     id: 'linger', label: 'Keep work running after logout', resolution: 'one-click',
@@ -142,15 +161,25 @@ function stepView(step, status, error) {
 // instead of throwing.
 async function runSetup(ssh, { checksOnly = false, onProgress = () => {}, stopIfCancelled = () => {} } = {}) {
   let probed = null;
+  let current = 0;
+  const views = STEPS.map((step) => stepView(step, 'pending'));
+  const report = () => onProgress(views.map((view) => ({ ...view, ...(view.action ? { action: { ...view.action } } : {}) })));
   const ctx = {
     ssh, alias: ssh.alias, checksOnly, stopIfCancelled, uploaded: false, hello: null, runtime: null,
     probe: () => (probed ??= ssh.probe()),
+    // After a fix that changes what the host check sees, the next step checks again.
+    reprobe: () => { probed = null; },
+    // A running step says what it is waiting for, e.g. a Pi turn before an update.
+    note: (text) => {
+      if (views[current].status !== 'running' || views[current].note === text) return;
+      views[current] = { ...views[current], note: text };
+      report();
+    },
   };
-  const views = STEPS.map((step) => stepView(step, 'pending'));
-  const report = () => onProgress(views.map((view) => ({ ...view, ...(view.action ? { action: { ...view.action } } : {}) })));
   report();
   for (const [index, step] of STEPS.entries()) {
     stopIfCancelled();
+    current = index;
     views[index] = stepView(step, 'running');
     report();
     let outcome;
@@ -178,7 +207,7 @@ async function runSetup(ssh, { checksOnly = false, onProgress = () => {}, stopIf
     }
     report();
   }
-  return { ok: true, steps: views.map((view) => ({ ...view })), uploaded: ctx.uploaded, hello: ctx.hello, runtime: ctx.runtime, node: ssh.node };
+  return { ok: true, steps: views.map((view) => ({ ...view })), uploaded: ctx.uploaded, hello: ctx.hello, runtime: ctx.runtime, node: ssh.node, pi: ssh.pi };
 }
 
 module.exports = { runSetup, STEPS, STEP_IDS };

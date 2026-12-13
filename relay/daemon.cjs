@@ -61,7 +61,9 @@ class RelayDaemon {
     // Run as the daemon process, its stdout and stderr follow relay.log across rotations.
     this.log = followStdio ? (message) => { write(message); followLog(this.paths.log); } : write;
     this.sessionLog = new SessionLog(this.paths.sessions);
-    this.runner = new RelayRunner({ env, emit: (event) => this.onRunnerEvent(event) }, this.sessionLog);
+    // Pi runs with the relay's own Node.js first on its PATH (H3): a Pi whose script starts with
+    // "#!/usr/bin/env node" must not pick an older system Node.js the SSH PATH has first.
+    this.runner = new RelayRunner({ env: { ...env, PATH: nodeFirstPath(env.PATH) }, emit: (event) => this.onRunnerEvent(event) }, this.sessionLog);
     this.clients = new Set();
     this.state = new Map(); // sessionId → { busy, pending, piTimer }
     this.terminals = new RelayTerminals({
@@ -238,6 +240,7 @@ class RelayDaemon {
       case 'hello': return this.hello(client, requestId, params);
       case 'ping': return { pong: true };
       case 'reload_pi': return this.reloadPi();
+      case 'use_pi': return this.usePi(params);
       case 'inspect': return this.inspect();
       case 'check_auth': await this.ensureCatalog(); return this.runner.checkAuth(params.modelId);
       case 'thinking_levels': await this.ensureCatalog(); return { levels: await this.runner.thinkingLevels(params.modelId) };
@@ -370,6 +373,22 @@ class RelayDaemon {
     await this.runner.resetCatalog();
     this.log(`Pi setup changed; stopped ${stopped} idle Pi process${stopped === 1 ? '' : 'es'} and dropped the model catalog`);
     return { stopped };
+  }
+
+  // Railyard's setup names the Pi to start (H3). A different Pi, or reload after an update in
+  // place, stops idle Pi processes and drops the catalog, as reload_pi does; working sessions
+  // keep theirs until their Pi next starts.
+  async usePi({ path, reload = false }) {
+    try {
+      await fs.promises.access(path, fs.constants.X_OK);
+      if (!(await fs.promises.stat(path)).isFile()) throw new Error('not a file');
+    } catch {
+      throw new RequestError('That Pi is not on this host.', 'pi_missing');
+    }
+    const changed = this.runner.executablePath !== path;
+    this.runner.executablePath = path;
+    if (changed || reload) await this.reloadPi();
+    return { changed };
   }
 
   async startSession({ sessionId, cwd, modelId, thinkingLevel }) {
@@ -612,6 +631,13 @@ function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
 }
 
+// PATH with the relay's Node.js folder first: the one Railyard chose (RAILYARD_RELAY_NODE, set
+// by the command that starts the relay), else this process's.
+function nodeFirstPath(value = '', node = process.env.RAILYARD_RELAY_NODE) {
+  const folder = typeof node === 'string' && node.startsWith('/') ? dirname(node) : dirname(process.execPath);
+  return [...new Set([folder, ...String(value).split(':').filter(Boolean)])].join(':');
+}
+
 function resolvePath(input, home) {
   if (!input || input === '~') return home;
   if (input.startsWith('~/')) return join(home, input.slice(2));
@@ -638,4 +664,4 @@ async function listDirectories(input, home) {
   return { path, parent: path === '/' ? null : dirname(path), home, entries: names.slice(0, 5_000) };
 }
 
-module.exports = { RelayDaemon, listDirectories, resolvePath };
+module.exports = { nodeFirstPath, RelayDaemon, listDirectories, resolvePath };

@@ -1,0 +1,396 @@
+// Pi on a remote host (docs/host-setup-plan.md, H3). Railyard needs Pi 1.9.1 or newer. It uses
+// a supported Pi wherever the read-only host check finds one; updates an old Pi in place when
+// Pi was installed by a method that updates itself (Pi's managed install, or an npm global
+// install the user can write to); and otherwise installs its own pinned Pi into
+// ~/.railyard/pi/<version>/ with Pi's official, lockfile-pinned method (`npm ci`, as Pi's
+// installer does), run by the Node.js from H2. The relay then starts Pi by its absolute path,
+// with that Node.js first on Pi's PATH.
+//
+// Railyard never writes to ~/.pi (Pi's settings, sign-ins and sessions). Updating a managed
+// install runs Pi's own `pi update --self`, which changes only Pi's install area there. An
+// update never starts while a Pi turn is running on the host.
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const { join } = require('node:path');
+const { fileURLToPath } = require('node:url');
+const { isSupportedVersion } = require('../runner/pi-runner.cjs');
+const { parseVersion, compareVersions } = require('./host-node.cjs');
+
+const PACKAGE = '@earendil-works/pi-coding-agent';
+
+// Pi, pinned. The release files are Pi's own installer files for this version
+// (https://pi.dev/api/installer/releases/1.10.0/package.json and package-lock.json), with the
+// integrity hashes of the eight @earendil-works packages that lockfile leaves out filled in
+// from the same release's metadata (…/releases/latest) and checked against
+// `npm view <package>@1.10.0 dist.integrity`. With every package's integrity in the lockfile,
+// `npm ci` checks every download. See docs/host-setup-plan.md "H3: Pi install methods".
+// Updating Pi is a change here and in pi-release.json: version, integrity and both hashes.
+const PI_RELEASE = Object.freeze({
+  version: '1.10.0',
+  integrity: 'sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==',
+  spec: `${PACKAGE}@1.10.0`,
+  file: join(__dirname, 'pi-release.json'),
+  packageSha256: 'a0096b702ef6f9a6819a015860ad40e6dab24c100bd94a0f7b0f5a3f26bc5897',
+  lockSha256: '8c035c8b224f0b2ac18f2f7fd082b68999f3af6e5b88b7529f7ee3a4e8782c3d',
+});
+
+// Pi's own requirement (its package.json "engines"), above the relay's 22.13.
+const PI_MIN_NODE = [22, 19, 0];
+// Pi and its dependencies (~175 MB installed) plus npm's download cache, with room to spare.
+const PI_SPACE_NEEDED_KB = 400 * 1024;
+const PI_INSTALL_TIMEOUT_MS = 10 * 60_000;
+const PI_BUSY_TIMEOUT_MS = 20_000;
+const PI_VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/u;
+const INTEGRITY_PATTERN = /^sha512-[A-Za-z0-9+/]{86}==$/u;
+const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
+// Paths Railyard runs or passes on the host: the same plain characters as Node.js paths.
+const SAFE_PATH = /^\/[A-Za-z0-9._+@/ ,=~-]{0,1000}$/u;
+const PI_PATH_PATTERN = /^\/[A-Za-z0-9._+@/ ,=~-]{0,1000}\/pi$/u;
+const validPath = (path) => typeof path === 'string' && SAFE_PATH.test(path) && !path.split('/').includes('..');
+const validPiPath = (path) => validPath(path) && PI_PATH_PATTERN.test(path);
+const SPEC_PATTERN = /^(?:@earendil-works\/pi-coding-agent@\d{1,4}\.\d{1,4}\.\d{1,4}|\/[A-Za-z0-9._/-]{1,1000}\.tgz)$/u;
+const NPM_GLOBAL_PATTERN = /^(\/.*)\/lib\/node_modules\/@earendil-works\/pi-coding-agent\//u;
+
+// Where the read-only host check looks, after the SSH PATH. No shell file is ever sourced.
+// Railyard's own come last, so on a tie the user's wins.
+const PI_SEARCH = [
+  '"$HOME"/.nvm/versions/node/*/bin/pi',
+  '"$HOME"/.local/share/fnm/node-versions/*/installation/bin/pi',
+  '"$HOME"/.fnm/node-versions/*/installation/bin/pi',
+  '"$HOME/Library/Application Support/fnm/node-versions"/*/installation/bin/pi',
+  '"$HOME"/.volta/bin/pi',
+  '"$HOME"/.asdf/installs/nodejs/*/bin/pi',
+  '"$HOME"/.local/share/mise/installs/node/*/bin/pi',
+  '"$HOME"/.pi/agent/bin/pi',
+  '"$HOME"/.local/bin/pi',
+  '"$HOME"/.npm-global/bin/pi',
+  '"$HOME"/.bun/bin/pi',
+  '/opt/homebrew/bin/pi',
+  '/usr/local/bin/pi',
+  '"$HOME"/.railyard/pi/*/node_modules/.bin/pi',
+];
+
+// Part of the host check (electron/ssh-host.cjs CHECK_SCRIPT), read-only. Prints, per Pi found:
+//   piFound=<version>|<flags>|<path>|<real path>
+// flags: p  on the SSH PATH          m  Pi's managed install (~/.pi/agent/install marker)
+//        w  its package folder can be written by this user (so it can update in place)
+//        n  an npm sits next to it (<prefix>/lib/node_modules/npm)
+// The version comes from Pi's package.json (npm layouts) or the managed install's
+// current-version file, and only otherwise from running it with --version. Also prints
+// railyardPis=, the ~/.railyard/pi/* folder names.
+const PI_CHECK_SCRIPT = `
+set +f
+pi_found() {
+  p=$1; f=$2; r=$p; n=0
+  while [ -L "$r" ] && [ "$n" -lt 20 ]; do
+    l=$(readlink "$r" 2>/dev/null) || break
+    case $l in /*) r=$l ;; *) r=\${r%/*}/$l ;; esac
+    n=$((n + 1))
+  done
+  d=$(cd "\${r%/*}" 2>/dev/null && pwd -P) && r="$d/\${r##*/}"
+  v=
+  case $r in
+    */node_modules/${PACKAGE}/*)
+      pkg=\${r%%/node_modules/${PACKAGE}/*}/node_modules/${PACKAGE}
+      v=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\\([0-9][0-9A-Za-z.+-]*\\)".*/\\1/p' "$pkg/package.json" 2>/dev/null | head -n 1)
+      [ -w "$pkg" ] && [ -w "\${pkg%/*}" ] && f="\${f}w"
+      case $pkg in */lib/node_modules/${PACKAGE}) [ -f "\${pkg%/${PACKAGE}}/npm/bin/npm-cli.js" ] && f="\${f}n" ;; esac
+      ;;
+    "$HOME/.pi/agent/bin/pi")
+      m="$HOME/.pi/agent/install"
+      if grep -q '"pi-managed-install"' "$m/managed-install.json" 2>/dev/null; then
+        IFS= read -r v 2>/dev/null < "$m/current-version"
+        f="\${f}m"; [ -w "$m" ] && f="\${f}w"
+      fi
+      ;;
+  esac
+  [ -n "$v" ] || v=$(PATH="\${r%/*}:\${p%/*}:$PATH$pi_nodes" "$p" --version 2>/dev/null </dev/null | head -n 1)
+  echo "piFound=$v|$f|$p|$r"
+}
+# Railyard's own Node.js, last on PATH, so a Pi that runs "#!/usr/bin/env node" answers on a
+# host whose only Node.js is Railyard's.
+pi_nodes=; for d in "$HOME"/.railyard/node/v*/bin; do [ -x "$d/node" ] && pi_nodes="$pi_nodes:$d"; done
+i=0
+p=$(command -v pi 2>/dev/null | head -n 1)
+case $p in /*) [ -f "$p" ] && [ -x "$p" ] && { pi_found "$p" p; i=1; } ;; esac
+for c in ${PI_SEARCH.join(' ')}; do
+  [ -f "$c" ] && [ -x "$c" ] || continue
+  i=$((i + 1)); [ "$i" -le 40 ] || break
+  pi_found "$c" ""
+done
+r=; for d in "$HOME"/.railyard/pi/*; do [ -d "$d" ] && r="$r \${d##*/}"; done; echo "railyardPis=$r"
+`;
+
+// The candidates the host check found, checked and parsed, each real path once (the first,
+// which is the SSH PATH's when it is there). kind: managed, npm (a global npm install),
+// railyard, or other (anything else: a local or project install, Homebrew, Nix, Volta, bun…).
+function piCandidates(lines, home = '') {
+  const found = [];
+  const seen = new Set();
+  for (const line of lines ?? []) {
+    const parts = String(line).split('|');
+    if (parts.length !== 4) continue;
+    const [rawVersion, flags, path, real] = parts;
+    if (!/^[pwmn]{0,4}$/u.test(flags) || !validPiPath(path) || !validPath(real) || seen.has(real)) continue;
+    seen.add(real);
+    const version = parseVersion(rawVersion.trim());
+    const candidate = { path, real, version: version ? version.join('.') : null, onPath: flags.includes('p'), writable: flags.includes('w'), npmNext: flags.includes('n') };
+    const npm = NPM_GLOBAL_PATTERN.exec(real);
+    if (real.includes('/.railyard/pi/') && (!home || real.startsWith(`${home}/.railyard/pi/`))) candidate.kind = 'railyard';
+    else if (flags.includes('m')) candidate.kind = 'managed';
+    // A global npm prefix the user owns. Homebrew's Cellar, Nix, Volta and mise's npm backend
+    // keep their own records, so npm must not change their files behind their backs.
+    else if (npm && !/\/Cellar\/|\/nix\/store\/|\/\.volta\/|\/mise\/installs\/npm-/u.test(real)) Object.assign(candidate, { kind: 'npm', prefix: npm[1] });
+    else candidate.kind = 'other';
+    found.push(candidate);
+  }
+  return found;
+}
+
+const supported = (candidate) => Boolean(candidate.version) && isSupportedVersion(candidate.version);
+
+// What to do about Pi, read-only:
+//   { use }     a supported Pi: the recorded one if still there, else the SSH PATH's, else the newest
+//   { update }  none is supported, but an old one updates itself (managed, or npm the user owns)
+//   { install } otherwise: Railyard installs its own. `old` is the version found, if any.
+function selectPi(values, recorded = null) {
+  const found = piCandidates(values.piFound, values.home);
+  const usable = found.filter(supported);
+  if (usable.length) {
+    const kept = recorded && usable.find((candidate) => candidate.path === recorded.path);
+    if (kept) return { use: kept };
+    if (usable[0].onPath) return { use: usable[0] };
+    return { use: usable.reduce((best, candidate) => compareVersions(parseVersion(candidate.version), parseVersion(best.version)) > 0 ? candidate : best) };
+  }
+  const old = found.find((candidate) => candidate.version);
+  const update = found.find((candidate) => candidate.version && candidate.writable && (candidate.kind === 'managed' || (candidate.kind === 'npm' && validPath(candidate.prefix))));
+  if (update) return { update, old };
+  return { install: true, old };
+}
+
+const HOW = { npm: ' (installed with npm)', managed: ' (Pi’s installer)' };
+
+// What the Pi step says it used or did. home shortens paths to ~.
+function describePi(pi, alias, home = '') {
+  if (pi.installed) return pi.from ? `Installed Pi ${pi.version} in ~/.railyard/pi, since Pi ${pi.from} could not be updated in place.` : `Installed Pi ${pi.version} in ~/.railyard/pi.`;
+  if (pi.updated) return `Updated Pi on ${alias} from ${pi.from} to ${pi.version}.`;
+  if (pi.source === 'railyard') return `Using Pi ${pi.version} that Railyard installed.`;
+  const shown = home && home.length > 1 && pi.path.startsWith(`${home}/`) ? `~${pi.path.slice(home.length)}` : pi.path;
+  return `Using Pi ${pi.version} at ${shown}${HOW[pi.source] ?? ''}.`;
+}
+
+// The pinned release: version, integrity, npm spec and the release files, checked against
+// their pinned hashes. Tests point RAILYARD_TEST_PI_DIST at a local folder (a file:// URL
+// ending in /) holding release.json ({ version, integrity, tarball }), package.json and
+// package-lock.json. Only file:// URLs are honored, and the tarball must be in that folder,
+// so the override can never send a real install to another server.
+function piRelease(env = process.env) {
+  const override = env?.RAILYARD_TEST_PI_DIST;
+  if (!override) {
+    const files = JSON.parse(fs.readFileSync(PI_RELEASE.file, 'utf8'));
+    return checkedRelease({ version: PI_RELEASE.version, integrity: PI_RELEASE.integrity, spec: PI_RELEASE.spec, packageJson: files['package.json'], packageLock: files['package-lock.json'],
+      packageSha256: PI_RELEASE.packageSha256, lockSha256: PI_RELEASE.lockSha256 });
+  }
+  if (!/^file:\/\/\/[A-Za-z0-9._/-]{1,1000}\/$/u.test(override)) throw new Error('RAILYARD_TEST_PI_DIST must be a file:// folder URL ending in /.');
+  const dir = fileURLToPath(override);
+  const meta = JSON.parse(fs.readFileSync(join(dir, 'release.json'), 'utf8'));
+  const packageJson = fs.readFileSync(join(dir, 'package.json'), 'utf8');
+  const packageLock = fs.readFileSync(join(dir, 'package-lock.json'), 'utf8');
+  if (typeof meta.tarball !== 'string' || !/^[A-Za-z0-9._-]{1,200}\.tgz$/u.test(meta.tarball)) throw new Error('RAILYARD_TEST_PI_DIST has no tarball.');
+  return checkedRelease({ version: meta.version, integrity: meta.integrity, spec: join(dir, meta.tarball), packageJson, packageLock, packageSha256: sha256(packageJson), lockSha256: sha256(packageLock) });
+}
+
+const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
+
+function checkedRelease(release) {
+  if (!PI_VERSION_PATTERN.test(release.version) || !INTEGRITY_PATTERN.test(release.integrity) || !SPEC_PATTERN.test(release.spec)
+    || !SHA256_PATTERN.test(release.packageSha256) || !SHA256_PATTERN.test(release.lockSha256)
+    || sha256(release.packageJson) !== release.packageSha256 || sha256(release.packageLock) !== release.lockSha256) {
+    throw new Error('The pinned Pi release does not match its hashes.');
+  }
+  // The lockfile installs exactly the pinned Pi package.
+  const lock = JSON.parse(release.packageLock);
+  const entry = lock.packages?.[`node_modules/${PACKAGE}`];
+  if (lock.lockfileVersion !== 3 || entry?.version !== release.version || entry?.integrity !== release.integrity) throw new Error('The pinned Pi lockfile does not name the pinned Pi.');
+  return Object.freeze(release);
+}
+
+// The JavaScript sent on stdin to `'<node>' - <op> <base64url JSON>`, run by the Node.js the
+// setup chose. PAYLOAD (Railyard's pinned release files, for `install`) is prepended. Prints
+// key=value lines only, never npm's or Pi's output.
+//   busy            busy=<yes|no|unknown>: whether the relay on this host is running a Pi turn
+//   install         installs the pinned Pi in ~/.railyard/pi/<version> with `npm ci`
+//   update-npm      `npm install -g` of the pinned Pi tarball into the npm prefix it came from
+//   update-managed  Pi's own `pi update --self`
+const PI_HOST_SCRIPT = String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+const op = process.argv[2];
+const args = JSON.parse(Buffer.from(process.argv[3] || 'e30', 'base64url').toString('utf8'));
+const home = process.env.HOME || require('node:os').homedir();
+const base = path.join(home, '.railyard', 'pi');
+const out = (values) => { for (const [key, value] of Object.entries(values)) process.stdout.write(key + '=' + value + '\n'); };
+const PACKAGE = '@earendil-works/pi-coding-agent';
+
+function busy() {
+  const net = require('node:net');
+  const socket = net.createConnection(path.join(home, '.railyard', 'relay', 'relay.sock'));
+  let buffer = '';
+  let answered = false;
+  const timer = setTimeout(() => done('unknown'), 10000);
+  // No process.exit: stdout may be a pipe that is written asynchronously (macOS).
+  function done(value) { if (answered) return; answered = true; clearTimeout(timer); out({ busy: value }); socket.destroy(); }
+  socket.on('error', (error) => done(['ENOENT', 'ECONNREFUSED', 'ENOTSOCK'].includes(error.code) ? 'no' : 'unknown'));
+  socket.on('connect', () => socket.write(JSON.stringify({ id: 'hello', type: 'hello', protocol: args.protocol }) + '\n'));
+  socket.on('data', (chunk) => {
+    buffer += chunk;
+    let index;
+    while ((index = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      let message;
+      try { message = JSON.parse(line); } catch { return done('unknown'); }
+      if (message.type !== 'response') continue;
+      if (!message.ok) return done('unknown');
+      if (message.id === 'hello') socket.write(JSON.stringify({ id: 'list', type: 'list_sessions' }) + '\n');
+      else if (message.id === 'list') return done(Array.isArray(message.data?.sessions) && message.data.sessions.some((session) => session?.state === 'working') ? 'yes' : 'no');
+    }
+  });
+}
+
+// npm, run by this Node.js: the npm next to the given one if any, else the one next to this
+// Node.js. npm's output is never printed; only a short reason for a failure.
+function npmCli(preferred) {
+  const candidates = [preferred, path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), '/usr/share/nodejs/npm/bin/npm-cli.js'];
+  return candidates.find((file) => file && fs.existsSync(file)) || null;
+}
+const nodeFirst = () => [path.dirname(args.node), path.dirname(process.execPath), process.env.PATH || '/usr/bin:/bin'].join(':');
+function runNpm(cli, npmArgs, cwd) {
+  const result = spawnSync(process.execPath, [cli, ...npmArgs], { cwd, stdio: ['ignore', 'pipe', 'pipe'], timeout: 9 * 60000, maxBuffer: 16 * 1024 * 1024,
+    env: { ...process.env, PATH: nodeFirst(), npm_config_update_notifier: 'false', npm_config_fund: 'false', npm_config_audit: 'false', npm_config_progress: 'false' } });
+  if (result.status === 0) return null;
+  const text = String(result.stderr || '') + String(result.stdout || '');
+  if (/EINTEGRITY/u.test(text)) return 'checksum';
+  if (/ENOSPC/u.test(text)) return 'space';
+  if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|network|socket hang up|E40[0-9]|E50[0-9]/u.test(text)) return 'download';
+  return 'npm';
+}
+function piVersion(bin) {
+  const result = spawnSync(bin, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000, env: { ...process.env, PATH: nodeFirst() } });
+  return result.status === 0 ? String(result.stdout).trim().split('\n')[0] : '';
+}
+const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
+const sri = (data) => 'sha512-' + crypto.createHash('sha512').update(data).digest('base64');
+
+function install() {
+  if (sha256(PAYLOAD.packageJson) !== args.packageSha256 || sha256(PAYLOAD.packageLock) !== args.lockSha256) return out({ result: 'checksum' });
+  const cli = npmCli(null);
+  if (!cli) return out({ result: 'nonpm' });
+  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  fs.chmodSync(path.dirname(base), 0o700);
+  fs.chmodSync(base, 0o700);
+  for (const name of fs.readdirSync(base)) if (name.startsWith('.stage-') || name === '.npm-cache') fs.rmSync(path.join(base, name), { recursive: true, force: true });
+  const stage = path.join(base, '.stage-' + args.version + '-' + process.pid);
+  const cache = path.join(base, '.npm-cache');
+  const clean = () => { fs.rmSync(stage, { recursive: true, force: true }); fs.rmSync(cache, { recursive: true, force: true }); };
+  fs.mkdirSync(stage, { mode: 0o700 });
+  fs.writeFileSync(path.join(stage, 'package.json'), PAYLOAD.packageJson, { mode: 0o600 });
+  fs.writeFileSync(path.join(stage, 'package-lock.json'), PAYLOAD.packageLock, { mode: 0o600 });
+  // Pi's installer: npm ci with the release lockfile, no lifecycle scripts, no dev dependencies.
+  const failed = runNpm(cli, ['ci', '--ignore-scripts', '--omit=dev', '--include=optional', '--no-fund', '--no-audit', '--loglevel=error', '--progress=false', '--cache', cache], stage);
+  if (failed) { clean(); return out({ result: failed }); }
+  const bin = path.join(stage, 'node_modules', '.bin', 'pi');
+  let installed = '';
+  try { installed = JSON.parse(fs.readFileSync(path.join(stage, 'node_modules', PACKAGE, 'package.json'), 'utf8')).version; } catch {}
+  if (installed !== args.version || piVersion(bin) !== args.version) { clean(); return out({ result: 'broken' }); }
+  const target = path.join(base, args.version);
+  fs.rmSync(target, { recursive: true, force: true });
+  fs.renameSync(stage, target);
+  fs.rmSync(cache, { recursive: true, force: true });
+  for (const old of args.remove || []) if (/^\d+\.\d+\.\d+$/u.test(old) && old !== args.version) fs.rmSync(path.join(base, old), { recursive: true, force: true });
+  out({ result: 'ok', path: path.join(target, 'node_modules', '.bin', 'pi') });
+}
+
+function updateNpm() {
+  const cli = npmCli(path.join(args.prefix, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+  if (!cli) return out({ result: 'nonpm' });
+  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  const stage = path.join(base, '.update-' + process.pid);
+  const cache = path.join(base, '.npm-cache');
+  const clean = () => { fs.rmSync(stage, { recursive: true, force: true }); fs.rmSync(cache, { recursive: true, force: true }); };
+  fs.mkdirSync(stage, { mode: 0o700 });
+  // The pinned tarball, checked against the pinned integrity before npm installs it.
+  let failed = runNpm(cli, ['pack', args.spec, '--pack-destination', stage, '--cache', cache, '--loglevel=error'], stage);
+  if (failed) { clean(); return out({ result: failed }); }
+  const tarball = fs.readdirSync(stage).find((name) => name.endsWith('.tgz'));
+  if (!tarball || sri(fs.readFileSync(path.join(stage, tarball))) !== args.integrity) { clean(); return out({ result: 'checksum' }); }
+  failed = runNpm(cli, ['install', '-g', '--prefix', args.prefix, '--ignore-scripts', '--no-fund', '--no-audit', '--loglevel=error', '--cache', cache, path.join(stage, tarball)], stage);
+  clean();
+  if (failed) return out({ result: failed });
+  let installed = '';
+  try { installed = JSON.parse(fs.readFileSync(path.join(args.prefix, 'lib', 'node_modules', PACKAGE, 'package.json'), 'utf8')).version; } catch {}
+  if (installed !== args.version) return out({ result: 'broken' });
+  out({ result: 'ok', version: installed });
+}
+
+function updateManaged() {
+  const result = spawnSync(args.pi, ['update', '--self'], { stdio: ['ignore', 'ignore', 'ignore'], timeout: 9 * 60000, env: { ...process.env, PATH: nodeFirst() } });
+  const version = piVersion(args.pi);
+  out({ result: result.status === 0 && version ? 'ok' : 'failed', version });
+}
+
+try {
+  if (op === 'busy') busy();
+  else if (op === 'install') install();
+  else if (op === 'update-npm') updateNpm();
+  else if (op === 'update-managed') updateManaged();
+  else out({ result: 'failed' });
+} catch {
+  out({ result: 'failed' });
+}
+`;
+
+// The remote command that runs PI_HOST_SCRIPT with an absolute node. Built only from fixed
+// text, a validated node path, a fixed operation name and base64url JSON.
+function piHostCommand(nodePath, op, args) {
+  if (!['busy', 'install', 'update-npm', 'update-managed'].includes(op)) throw new Error('Unknown Pi operation.');
+  if (!validPath(nodePath) || !nodePath.endsWith('/node')) throw new Error('Invalid Node.js path.');
+  return `'${nodePath}' - ${op} ${Buffer.from(JSON.stringify(args)).toString('base64url')}`;
+}
+
+function piHostInput(payload = null) {
+  return `const PAYLOAD = ${JSON.stringify(payload)};\n${PI_HOST_SCRIPT}`;
+}
+
+// How Railyard would install its own Pi on this host, read-only. Throws a HostError that
+// explains why it can't.
+function piInstallPlan(alias, values, node, release, HostError) {
+  const nodeVersion = parseVersion(node?.version);
+  if (!nodeVersion || !validPath(node.path)) throw new HostError(`Railyard needs Node.js on ${alias} before it can install Pi there. Retry to set up Node.js again.`, 'pi_install');
+  if (compareVersions(nodeVersion, PI_MIN_NODE) < 0) {
+    throw new HostError(`Pi needs Node.js 22.19 or newer, and the newest Node.js Railyard found on ${alias} is ${node.version}. Install Node.js 22.19 or newer there (or remove the older one from the SSH PATH), then retry.`, 'pi_node');
+  }
+  const freeKb = /^\d{1,15}$/u.test(values.freeKb ?? '') ? Number(values.freeKb) : null;
+  if (freeKb !== null && freeKb < PI_SPACE_NEEDED_KB) {
+    throw new HostError(`Railyard needs about ${Math.round(PI_SPACE_NEEDED_KB / 1024)} MB free in your home folder on ${alias} to install Pi, and only ${Math.floor(freeKb / 1024)} MB is free. Free some space there, then retry.`, 'pi_space');
+  }
+  // Railyard's other Pi versions: the newest one stays, as a fallback; older ones go.
+  const others = String(values.railyardPis ?? '').split(/\s+/u).filter((name) => PI_VERSION_PATTERN.test(name) && name !== release.version)
+    .sort((a, b) => compareVersions(parseVersion(b), parseVersion(a)));
+  return { version: release.version, remove: others.slice(1) };
+}
+
+// hosts.json's record of the Pi a host's relay runs: path, version, source, and whether
+// Railyard installed it. Anything else is dropped.
+const PI_SOURCES = new Set(['npm', 'managed', 'railyard', 'other']);
+function piRecord(pi) {
+  if (!pi || !validPiPath(pi.path) || typeof pi.version !== 'string' || !PI_VERSION_PATTERN.test(pi.version) || !PI_SOURCES.has(pi.source)) return undefined;
+  return { path: pi.path, version: pi.version, source: pi.source, railyard: pi.source === 'railyard' };
+}
+
+module.exports = {
+  PI_RELEASE, PI_CHECK_SCRIPT, PI_HOST_SCRIPT, PI_INSTALL_TIMEOUT_MS, PI_BUSY_TIMEOUT_MS, PI_SPACE_NEEDED_KB, PI_MIN_NODE, PACKAGE,
+  piRelease, piCandidates, selectPi, describePi, piHostCommand, piHostInput, piInstallPlan, piRecord, validPiPath,
+};

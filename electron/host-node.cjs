@@ -298,11 +298,17 @@ async function download(url) {
 
 // The remote command that runs the relay with an absolute node: `sh -c` adds the folders
 // ssh's non-interactive PATH often misses (for Pi and the tools it runs), then execs node.
-// Built only from fixed text, a validated node path and fixed arguments.
-function relayCommand(nodePath, extraPath, args) {
+// With a Pi path (H3), the relay gets it as RAILYARD_PI_PATH, so it starts that Pi; "-" leaves
+// the relay to find Pi on PATH as before. RAILYARD_RELAY_NODE names the Node.js chosen, whose
+// folder the relay puts first on Pi's PATH. Built only from fixed text, validated paths and
+// fixed arguments.
+const PI_PATH_PATTERN = /^\/[A-Za-z0-9._+@/ ,=~-]{0,1000}\/pi$/u;
+function relayCommand(nodePath, extraPath, args, piPath = null) {
   const node = nodePath === 'node' || validNodePath(nodePath) ? nodePath : null;
   if (!node) throw new Error('Invalid Node.js path.');
-  return `sh -c 'PATH="$PATH:${extraPath}"; export PATH; n=$1; shift; exec "$n" "$HOME/.railyard/relay/current/railyard-relay.cjs" "$@"' railyard-relay '${node}' ${args.join(' ')}`;
+  const pi = piPath === null ? '-' : typeof piPath === 'string' && PI_PATH_PATTERN.test(piPath) && !piPath.split('/').includes('..') ? piPath : null;
+  if (!pi) throw new Error('Invalid Pi path.');
+  return `sh -c 'PATH="$PATH:${extraPath}"; export PATH; n=$1; p=$2; shift 2; RAILYARD_RELAY_NODE=$n; export RAILYARD_RELAY_NODE; if [ "$p" != - ]; then RAILYARD_PI_PATH=$p; export RAILYARD_PI_PATH; fi; exec "$n" "$HOME/.railyard/relay/current/railyard-relay.cjs" "$@"' railyard-relay '${node}' '${pi}' ${args.join(' ')}`;
 }
 
 module.exports = {
