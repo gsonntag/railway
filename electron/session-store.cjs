@@ -1,0 +1,278 @@
+// Railyard's session cache: a display copy of the session list, transcripts and
+// each session's last known state. It is never the model's source of truth;
+// Pi's own session files are. No Electron or React imports, so Node can test it.
+const fs = require('node:fs');
+const { join } = require('node:path');
+
+const VERSION = 1;
+const INDEX = 'index.json';
+const STATES = new Set(['idle', 'working', 'stopped', 'failed', 'interrupted']);
+const TURN_STATUSES = new Set(['active', 'done', 'error', 'stopped']);
+const ID_PATTERN = /^[\w-]{1,80}$/u;
+const TEMP_PATTERN = /\.tmp-\d+-\d+$/u;
+const TEXT_FLUSH_MS = 1_000;
+
+function validateSessionId(id) {
+  if (typeof id !== 'string' || !ID_PATTERN.test(id)) throw new Error('Invalid session identifier.');
+  return id;
+}
+
+const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+function validEntry(entry) {
+  return isObject(entry) && typeof entry.id === 'string' && ID_PATTERN.test(entry.id)
+    && isObject(entry.host) && typeof entry.host.kind === 'string'
+    && typeof entry.title === 'string' && typeof entry.cwd === 'string'
+    && typeof entry.createdAt === 'string' && typeof entry.updatedAt === 'string'
+    && STATES.has(entry.state);
+}
+
+function validTurn(turn) {
+  return isObject(turn) && typeof turn.id === 'string' && typeof turn.prompt === 'string'
+    && typeof turn.text === 'string' && TURN_STATUSES.has(turn.status);
+}
+
+function atomicWrite(path, data) {
+  const temp = `${path}.tmp-${process.pid}-${atomicWrite.sequence++}`;
+  try {
+    fs.writeFileSync(temp, data, { mode: 0o600 });
+    fs.renameSync(temp, path);
+  } catch (error) {
+    try { fs.rmSync(temp, { force: true }); } catch {}
+    throw error;
+  }
+}
+atomicWrite.sequence = 0;
+
+class SessionStore {
+  constructor({ dir, write = atomicWrite, now = () => new Date(), setTimer = setTimeout, clearTimer = clearTimeout, onError = () => {} }) {
+    if (typeof dir !== 'string' || !dir) throw new Error('A session store folder is required.');
+    this.dir = dir;
+    this.writeFile = write;
+    this.now = now;
+    this.setTimer = setTimer;
+    this.clearTimer = clearTimer;
+    this.onError = onError;
+    this.index = { version: VERSION, sessions: [] };
+    this.retained = [];
+    this.entries = new Map();
+    this.transcripts = new Map();
+    this.timers = new Map();
+    this.lastWrite = new Map();
+    this.closed = false;
+    this.loaded = false;
+  }
+
+  // Reads index.json and converts sessions last seen working into interrupted ones.
+  load() {
+    this.loaded = true;
+    let raw;
+    try { raw = fs.readFileSync(join(this.dir, INDEX), 'utf8'); } catch (error) {
+      if (error.code !== 'ENOENT') this.setAside(INDEX);
+      return this.list();
+    }
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { parsed = null; }
+    if (!isObject(parsed) || parsed.version !== VERSION || !Array.isArray(parsed.sessions)) {
+      this.setAside(INDEX);
+      return this.list();
+    }
+    const { sessions, ...rest } = parsed;
+    this.index = { ...rest, version: VERSION, sessions: [] };
+    for (const entry of sessions) {
+      if (validEntry(entry) && !this.entries.has(entry.id)) this.entries.set(entry.id, entry);
+      else this.retained.push(entry); // Kept as-is so a rewrite does not drop it.
+    }
+    this.removeTempFiles();
+    if (this.interruptWorking()) this.writeIndex();
+    return this.list();
+  }
+
+  list() {
+    return [...this.entries.values()].map((entry) => structuredClone(entry));
+  }
+
+  get(id) {
+    validateSessionId(id);
+    const entry = this.entries.get(id);
+    return entry ? structuredClone(entry) : undefined;
+  }
+
+  // Returns one session's saved turns. Throws a display-safe error if the file is unreadable.
+  readTranscript(id) {
+    validateSessionId(id);
+    if (!this.entries.has(id)) throw new Error('This session is not saved.');
+    return { turns: structuredClone(this.transcript(id).turns) };
+  }
+
+  createSession(entry) {
+    validateSessionId(entry?.id);
+    if (this.closed || this.entries.has(entry.id)) return;
+    const time = this.now().toISOString();
+    const record = { host: { kind: 'local' }, createdAt: time, updatedAt: time, state: 'idle', ...entry };
+    if (!validEntry(record)) throw new Error('Invalid session record.');
+    this.entries.set(record.id, record);
+    this.transcripts.set(record.id, { version: VERSION, turns: [] });
+    this.writeIndex();
+    this.writeTranscript(record.id);
+  }
+
+  updateSession(id, patch) {
+    validateSessionId(id);
+    const entry = this.entries.get(id);
+    if (this.closed || !entry) return;
+    if (patch.state !== undefined && !STATES.has(patch.state)) throw new Error('Invalid session state.');
+    Object.assign(entry, patch, { updatedAt: this.now().toISOString() });
+    this.writeIndex();
+  }
+
+  addTurn(id, turn) {
+    validateSessionId(id);
+    if (this.closed || !this.entries.has(id)) return;
+    if (!validTurn(turn)) throw new Error('Invalid turn record.');
+    const transcript = this.transcriptForWrite(id);
+    transcript.turns.push({ ...turn });
+    transcript.dirty = true;
+    this.flush(id);
+  }
+
+  // Streaming text is batched: at most one transcript write per second per session.
+  appendText(id, turnId, text) {
+    const turn = this.findTurn(id, turnId);
+    if (!turn) return;
+    turn.text += text;
+    this.scheduleFlush(id);
+  }
+
+  updateTurn(id, turnId, patch, { flush = true } = {}) {
+    const turn = this.findTurn(id, turnId);
+    if (!turn) return;
+    if (patch.status !== undefined && !TURN_STATUSES.has(patch.status)) throw new Error('Invalid turn status.');
+    Object.assign(turn, patch);
+    this.transcripts.get(id).dirty = true;
+    if (flush) this.flush(id);
+    else this.scheduleFlush(id);
+  }
+
+  flush(id) {
+    const timer = this.timers.get(id);
+    if (timer !== undefined) {
+      this.clearTimer(timer);
+      this.timers.delete(id);
+    }
+    if (this.transcripts.get(id)?.dirty) this.writeTranscript(id);
+  }
+
+  // On a clean quit, record what a crash would otherwise be recovered to on the next load.
+  close() {
+    if (this.closed) return;
+    if (this.loaded && this.interruptWorking()) this.writeIndex();
+    for (const id of [...this.timers.keys()]) this.flush(id);
+    this.closed = true;
+  }
+
+  findTurn(id, turnId) {
+    validateSessionId(id);
+    if (this.closed || !this.entries.has(id)) return undefined;
+    const transcript = this.transcriptForWrite(id);
+    return transcript.turns.find((turn) => turn.id === turnId);
+  }
+
+  scheduleFlush(id) {
+    const transcript = this.transcripts.get(id);
+    if (transcript) transcript.dirty = true;
+    if (this.timers.has(id)) return;
+    const elapsed = this.now().getTime() - (this.lastWrite.get(id) ?? -Infinity);
+    const delay = Math.max(0, TEXT_FLUSH_MS - elapsed);
+    const timer = this.setTimer(() => {
+      this.timers.delete(id);
+      this.flush(id);
+    }, delay);
+    timer?.unref?.();
+    this.timers.set(id, timer);
+  }
+
+  interruptWorking() {
+    let changed = false;
+    for (const entry of this.entries.values()) {
+      if (entry.host?.kind !== 'local' || entry.state !== 'working') continue;
+      entry.state = 'interrupted';
+      changed = true;
+      let transcript;
+      try { transcript = this.transcript(entry.id); } catch { continue; }
+      let stopped = false;
+      for (const turn of transcript.turns) {
+        if (turn.status === 'active') { turn.status = 'stopped'; stopped = true; }
+      }
+      if (stopped) this.writeTranscript(entry.id);
+    }
+    return changed;
+  }
+
+  transcript(id) {
+    const cached = this.transcripts.get(id);
+    if (cached) return cached;
+    let parsed;
+    try { parsed = JSON.parse(fs.readFileSync(this.path(id), 'utf8')); } catch (error) {
+      if (error.code === 'ENOENT') {
+        const empty = { version: VERSION, turns: [] };
+        this.transcripts.set(id, empty);
+        return empty;
+      }
+      throw new Error('This session’s saved transcript could not be read.');
+    }
+    if (!isObject(parsed) || parsed.version !== VERSION || !Array.isArray(parsed.turns) || !parsed.turns.every(validTurn)) {
+      throw new Error('This session’s saved transcript could not be read.');
+    }
+    this.transcripts.set(id, parsed);
+    return parsed;
+  }
+
+  // A session continued after its transcript became unreadable keeps the old file beside the new one.
+  transcriptForWrite(id) {
+    try { return this.transcript(id); } catch {
+      this.setAside(`${id}.json`);
+      const fresh = { version: VERSION, turns: [] };
+      this.transcripts.set(id, fresh);
+      return fresh;
+    }
+  }
+
+  path(id) {
+    return join(this.dir, `${validateSessionId(id)}.json`);
+  }
+
+  setAside(name) {
+    try { fs.renameSync(join(this.dir, name), join(this.dir, `${name}.corrupt-${this.now().getTime()}`)); }
+    catch (error) { this.onError(error); }
+  }
+
+  removeTempFiles() {
+    try {
+      for (const name of fs.readdirSync(this.dir)) if (TEMP_PATTERN.test(name)) fs.rmSync(join(this.dir, name), { force: true });
+    } catch {}
+  }
+
+  writeIndex() {
+    const sessions = [...this.entries.values(), ...this.retained];
+    this.write(join(this.dir, INDEX), { ...this.index, version: VERSION, sessions });
+  }
+
+  writeTranscript(id) {
+    const transcript = this.transcripts.get(id);
+    if (!transcript) return;
+    const { dirty, ...data } = transcript;
+    this.write(this.path(id), data);
+    transcript.dirty = false;
+    this.lastWrite.set(id, this.now().getTime());
+  }
+
+  write(path, data) {
+    try {
+      fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      this.writeFile(path, `${JSON.stringify(data, null, 2)}\n`);
+    } catch (error) { this.onError(error); }
+  }
+}
+
+module.exports = { SessionStore, atomicWrite, validateSessionId, TEXT_FLUSH_MS };

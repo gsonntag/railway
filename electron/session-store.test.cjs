@@ -1,0 +1,167 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { mkdtemp, rm } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const { SessionStore, atomicWrite } = require('./session-store.cjs');
+
+async function folder(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'railyard-store-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return join(dir, 'sessions');
+}
+
+const entry = (id, extra = {}) => ({ id, title: 'Fix the greeting', cwd: '/tmp/project', modelId: 'test/test-model', effort: 'low', ...extra });
+const turn = (id, extra = {}) => ({
+  id, prompt: 'Fix the greeting', modelId: 'test/test-model', modelName: 'Test Model', effort: 'low', text: '',
+  activity: 'Working…', status: 'active', startedAt: '2026-12-13T08:00:00.000Z', ...extra,
+});
+const readJson = (path) => JSON.parse(fs.readFileSync(path, 'utf8'));
+
+test('a record and transcript survive a new store instance unchanged', async (t) => {
+  const dir = await folder(t);
+  const first = new SessionStore({ dir });
+  assert.deepEqual(first.load(), []);
+  assert.equal(fs.existsSync(dir), false, 'loading creates nothing');
+  first.createSession(entry('session-1'));
+  first.addTurn('session-1', turn('turn-1', { delivery: 'next' }));
+  first.appendText('session-1', 'turn-1', 'Hello, ');
+  first.appendText('session-1', 'turn-1', 'world.');
+  first.updateTurn('session-1', 'turn-1', { status: 'done', activity: 'Using edit', settledAt: '2026-12-13T08:01:30.000Z' });
+  first.updateSession('session-1', { state: 'idle' });
+  const record = first.get('session-1');
+  const turns = first.readTranscript('session-1').turns;
+  first.close();
+
+  const second = new SessionStore({ dir });
+  assert.deepEqual(second.load(), [record]);
+  assert.deepEqual(second.readTranscript('session-1').turns, turns);
+  assert.equal(turns[0].text, 'Hello, world.');
+  assert.equal(record.host.kind, 'local');
+  const index = readJson(join(dir, 'index.json'));
+  assert.equal(index.version, 1);
+  assert.equal(readJson(join(dir, 'session-1.json')).version, 1);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['index.json', 'session-1.json'], 'no temporary files are left behind');
+});
+
+test('keeps unknown fields when rewriting records', async (t) => {
+  const dir = await folder(t);
+  fs.mkdirSync(dir, { recursive: true });
+  const saved = { ...entry('future'), host: { kind: 'local', label: 'Laptop' }, createdAt: 'a', updatedAt: 'b', state: 'idle', pinned: true };
+  fs.writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: 1, sessions: [saved, { id: 'remote-1', host: { kind: 'relay' } }], extra: 'x' }));
+  fs.writeFileSync(join(dir, 'future.json'), JSON.stringify({ version: 1, turns: [turn('t1', { status: 'done', tokens: 12 })], note: 'y' }));
+  const store = new SessionStore({ dir });
+  store.load();
+  store.updateSession('future', { state: 'idle' });
+  store.addTurn('future', turn('t2'));
+  const index = readJson(join(dir, 'index.json'));
+  assert.equal(index.extra, 'x');
+  assert.equal(index.sessions[0].pinned, true);
+  assert.equal(index.sessions[0].host.label, 'Laptop');
+  assert.deepEqual(index.sessions[1], { id: 'remote-1', host: { kind: 'relay' } });
+  const transcript = readJson(join(dir, 'future.json'));
+  assert.equal(transcript.note, 'y');
+  assert.equal(transcript.turns[0].tokens, 12);
+});
+
+test('a session abandoned mid-turn loads as interrupted with its turn stopped', async (t) => {
+  const dir = await folder(t);
+  const crashed = new SessionStore({ dir });
+  crashed.load();
+  crashed.createSession(entry('session-1'));
+  crashed.addTurn('session-1', turn('turn-1'));
+  crashed.updateSession('session-1', { state: 'working' });
+  crashed.appendText('session-1', 'turn-1', 'Partial reply');
+  crashed.flush('session-1');
+  // No close(): the process is gone.
+
+  const next = new SessionStore({ dir });
+  const [record] = next.load();
+  assert.equal(record.state, 'interrupted');
+  const [saved] = next.readTranscript('session-1').turns;
+  assert.equal(saved.status, 'stopped');
+  assert.equal(saved.text, 'Partial reply');
+  assert.equal(readJson(join(dir, 'index.json')).sessions[0].state, 'interrupted');
+  assert.equal(readJson(join(dir, 'session-1.json')).turns[0].status, 'stopped');
+});
+
+test('a clean close writes working sessions as interrupted', async (t) => {
+  const dir = await folder(t);
+  const store = new SessionStore({ dir });
+  store.load();
+  store.createSession(entry('session-1'));
+  store.addTurn('session-1', turn('turn-1'));
+  store.updateSession('session-1', { state: 'working' });
+  store.close();
+  assert.equal(readJson(join(dir, 'index.json')).sessions[0].state, 'interrupted');
+  assert.equal(readJson(join(dir, 'session-1.json')).turns[0].status, 'stopped');
+  store.updateSession('session-1', { state: 'failed' });
+  assert.equal(readJson(join(dir, 'index.json')).sessions[0].state, 'interrupted', 'a closed store writes nothing');
+});
+
+test('a corrupt index is set aside and the store starts empty', async (t) => {
+  const dir = await folder(t);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const content of ['{not json', JSON.stringify({ version: 1, sessions: 'nope' })]) {
+    fs.writeFileSync(join(dir, 'index.json'), content);
+    let now = 1_765_000_000_000 + content.length;
+    const store = new SessionStore({ dir, now: () => new Date(now) });
+    assert.deepEqual(store.load(), []);
+    assert.equal(fs.existsSync(join(dir, 'index.json')), false);
+    assert.equal(fs.readFileSync(join(dir, `index.json.corrupt-${now}`), 'utf8'), content);
+  }
+});
+
+test('an unreadable transcript affects only that session', async (t) => {
+  const dir = await folder(t);
+  const store = new SessionStore({ dir });
+  store.load();
+  store.createSession(entry('good'));
+  store.createSession(entry('bad'));
+  store.close();
+  fs.writeFileSync(join(dir, 'bad.json'), '{broken');
+  const next = new SessionStore({ dir });
+  assert.equal(next.load().length, 2);
+  assert.deepEqual(next.readTranscript('good').turns, []);
+  assert.throws(() => next.readTranscript('bad'), /could not be read/u);
+});
+
+test('streaming text is written at most once per second and immediately on settle', async (t) => {
+  const dir = await folder(t);
+  const writes = [];
+  const store = new SessionStore({ dir, write: (path, data) => { writes.push(path); atomicWrite(path, data); } });
+  store.load();
+  store.createSession(entry('session-1'));
+  store.addTurn('session-1', turn('turn-1'));
+  const transcriptWrites = () => writes.filter((path) => path.endsWith('session-1.json')).length;
+  const before = transcriptWrites();
+  const start = Date.now();
+  while (Date.now() - start < 1_000) {
+    store.appendText('session-1', 'turn-1', 'x');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(transcriptWrites() - before <= 2, `wrote ${transcriptWrites() - before} times`);
+  const beforeSettle = transcriptWrites();
+  store.updateTurn('session-1', 'turn-1', { status: 'done' });
+  assert.equal(transcriptWrites(), beforeSettle + 1, 'a settle writes in the same tick');
+  assert.equal(readJson(join(dir, 'session-1.json')).turns[0].status, 'done');
+  assert.ok(readJson(join(dir, 'session-1.json')).turns[0].text.length > 50);
+  store.close();
+});
+
+test('rejects invalid session identifiers before touching the disk', async (t) => {
+  const dir = await folder(t);
+  const touched = [];
+  const store = new SessionStore({ dir, write: (path) => touched.push(path) });
+  store.load();
+  for (const id of ['../x', '..', 'a/b', '', 'x'.repeat(81), 'a.json', null]) {
+    assert.throws(() => store.createSession(entry(id)), /identifier/u);
+    assert.throws(() => store.readTranscript(id), /identifier/u);
+    assert.throws(() => store.addTurn(id, turn('t')), /identifier/u);
+    assert.throws(() => store.updateSession(id, { state: 'idle' }), /identifier/u);
+    assert.throws(() => store.appendText(id, 't', 'x'), /identifier/u);
+  }
+  assert.deepEqual(touched, []);
+  assert.equal(fs.existsSync(dir), false);
+});
