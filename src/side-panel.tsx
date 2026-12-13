@@ -6,7 +6,8 @@ import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import { TerminalView, closeTerminal, terminalBusy, useUnseenOutput } from './terminal-view';
 import { DiffTab, bridgeMessageWriter } from './diff-view';
 
-export type PanelTab = { id: string; kind: 'diff' | 'terminal'; title: string };
+/** terminalId: a remote terminal that kept running on the host, which the tab attaches to. */
+export type PanelTab = { id: string; kind: 'diff' | 'terminal'; title: string; terminalId?: string };
 export type PanelState = { open: boolean; tabs: PanelTab[]; activeId: string | null; terminals: number };
 
 export const emptyPanel: PanelState = { open: false, tabs: [], activeId: null, terminals: 0 };
@@ -53,6 +54,19 @@ export const panel = {
     const tabs = state.tabs.filter((tab) => tab.id !== id);
     const activeId = state.activeId !== id ? state.activeId : (tabs[index] ?? tabs[index - 1])?.id ?? null;
     return { ...state, tabs, activeId, open: state.open && tabs.length > 0 };
+  },
+  /**
+   * A remote session's terminals still running on its host get their tabs back (after a
+   * relaunch, say), and the panel shows the first of them. Terminals already in a tab are skipped.
+   */
+  restoreTerminals(state: PanelState, terminals: { terminalId: string }[]): PanelState {
+    const known = new Set(state.tabs.map((tab) => tab.terminalId).filter(Boolean));
+    const missing = terminals.filter(({ terminalId }) => !known.has(terminalId));
+    if (!missing.length) return state;
+    let number = state.terminals;
+    const tabs: PanelTab[] = missing.map(({ terminalId }) => ({ id: crypto.randomUUID(), kind: 'terminal', title: `Terminal ${++number}`, terminalId }));
+    const next = { ...state, tabs: [...state.tabs, ...tabs], terminals: number };
+    return state.open ? next : show(next, tabs[0].id);
   },
   rename(state: PanelState, id: string, title: string): PanelState {
     const name = title.trim().slice(0, 40);
@@ -241,8 +255,8 @@ export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settl
     {state.tabs.map((tab) => <div key={tab.id} role="tabpanel" id={`panel-tabpanel-${tab.id}`} aria-labelledby={`panel-tab-${tab.id}`}
       className="side-panel-content" hidden={tab.id !== active.id} tabIndex={0}>
       {tab.kind === 'diff'
-        ? <DiffTab sessionId={sessionId} visible={tab.id === active.id} ready={ready} remote={remote} settled={settled} writeMessage={remote ? undefined : bridgeMessageWriter()} />
-        : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote} ready={ready} />}
+        ? <DiffTab sessionId={sessionId} visible={tab.id === active.id} ready={ready} remote={remote} settled={settled} writeMessage={bridgeMessageWriter()} />
+        : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote} ready={ready} attachTo={tab.terminalId} />}
     </div>)}
     {confirming && <div className="side-panel-confirm" role="alertdialog" aria-modal="true" aria-labelledby="side-panel-confirm-title" aria-describedby="side-panel-confirm-text"
       onKeyDown={(event) => {

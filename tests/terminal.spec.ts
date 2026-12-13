@@ -6,12 +6,16 @@ import type { Page } from '@playwright/test';
 const LOCAL_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
 const REMOTE_ID = '16fd2706-8baf-433b-82eb-8c7fada847da';
 const HOST_ID = '11111111-1111-4111-8111-111111111111';
+// A terminal still running on the remote session's host (T6).
+const REMOTE_TERMINAL = 'remoteTerminal00000001';
 
 type FakeTerminals = {
   opened: { sessionId: string; cols: number; rows: number; terminalId: string }[];
   inputs: [string, string][];
   resizes: [string, number, number][];
   closed: string[];
+  attached: [string, string][];
+  hostClosed: string[];
   acked: number;
   busy: boolean;
   emit: (event: TerminalEvent) => void;
@@ -19,9 +23,10 @@ type FakeTerminals = {
 
 async function openApp(page: Page) {
   await page.setViewportSize({ width: 1280, height: 800 });
-  await page.addInitScript(({ localId, remoteId, hostId }) => {
+  await page.addInitScript(({ localId, remoteId, hostId, remoteTerminal }) => {
     let listener: ((event: TerminalEvent) => void) | null = null;
-    const fake: FakeTerminals = { opened: [], inputs: [], resizes: [], closed: [], acked: 0, busy: false, emit: (event) => listener?.(event) };
+    const fake: FakeTerminals = { opened: [], inputs: [], resizes: [], closed: [], attached: [], hostClosed: [], acked: 0, busy: false, emit: (event) => listener?.(event) };
+    const running = [remoteTerminal];
     (window as unknown as { __terminals: FakeTerminals }).__terminals = fake;
     const saved = (id: string, title: string, extra = {}) => ({
       id, title, cwd: '/home/me/project', modelId: 'test/test-model', effort: 'medium', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z', state: 'idle', ...extra,
@@ -42,6 +47,12 @@ async function openApp(page: Page) {
       hosts: {
         list: async () => [host], add: async () => host, remove: async () => ({ removed: true }), connect: async () => host, disconnect: async () => host,
         listDirectories: async () => ({ path: '/home/me', parent: '/home', home: '/home/me', entries: [] }), setAutoReconnect: async () => host,
+        terminals: async () => ({ connected: true, terminals: running.map((terminalId, index) => ({ terminalId, sessionId: remoteId, createdAt: '2026-01-02T00:00:00.000Z', number: index + 1, attached: 1 })) }),
+        closeTerminal: async (_hostId: string, terminalId: string) => {
+          fake.hostClosed.push(terminalId);
+          running.splice(running.indexOf(terminalId), 1);
+          return { closed: true };
+        },
       },
       terminals: {
         open: async (sessionId: string, cols: number, rows: number) => {
@@ -59,10 +70,15 @@ async function openApp(page: Page) {
         ack: async (_terminalId: string, count: number) => { fake.acked += count; },
         busy: async () => fake.busy,
         close: async (terminalId: string) => { fake.closed.push(terminalId); return { closed: true }; },
+        list: async (sessionId: string) => ({ terminals: sessionId === remoteId ? running.map((terminalId, index) => ({ terminalId, createdAt: null, number: index + 1 })) : [] }),
+        attach: async (sessionId: string, terminalId: string) => {
+          fake.attached.push([sessionId, terminalId]);
+          return { terminalId, data: 'count 40\r\ncount 41\r\n' };
+        },
         onEvent: (callback: (event: TerminalEvent) => void) => { listener = callback; return () => { listener = null; }; },
       },
     };
-  }, { localId: LOCAL_ID, remoteId: REMOTE_ID, hostId: HOST_ID });
+  }, { localId: LOCAL_ID, remoteId: REMOTE_ID, hostId: HOST_ID, remoteTerminal: REMOTE_TERMINAL });
   await page.goto('/');
   await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
 }
@@ -172,7 +188,7 @@ test('closing a busy terminal asks first; an idle one closes at once', async ({ 
   expect((await fake(page)).closed).toEqual([second.terminalId, first.terminalId]);
 });
 
-test('a shell that exits says so; remote and unstarted sessions show a note instead of a terminal', async ({ page }) => {
+test('a shell that exits says so; unstarted sessions show a note instead of a terminal', async ({ page }) => {
   await openApp(page);
   await openSession(page, 'Local project');
   await header(page).getByRole('button', { name: 'Terminal' }).click();
@@ -181,12 +197,46 @@ test('a shell that exits says so; remote and unstarted sessions show a note inst
   await emit(page, { type: 'exit', terminalId: first.terminalId, exitCode: 0, signal: null });
   await expect(visibleScreen(page)).toContainText('[Process exited]');
 
-  await openSession(page, 'Remote project');
-  await header(page).getByRole('button', { name: 'Terminal' }).click();
-  await expect(page.getByRole('tabpanel', { name: 'Terminal 1' })).toContainText('Terminals for sessions on a remote host are coming in a later update.');
-
   await openSession(page, 'New Session');
   await header(page).getByRole('button', { name: 'Terminal' }).click();
   await expect(page.getByRole('tabpanel', { name: 'Terminal 1' })).toContainText('Send a first message in this session');
   expect((await fake(page)).opened.length).toBe(1);
+});
+
+test('T6: a remote session gets its running terminals back with recent output, opens new ones on the host, and the host panel lists them', async ({ page }) => {
+  await openApp(page);
+  await openSession(page, 'Remote project');
+  // The terminal still running on the host comes back as a tab, showing its recent output.
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true');
+  await expect(visibleScreen(page)).toContainText('count 41');
+  expect((await fake(page)).attached).toEqual([[REMOTE_ID, REMOTE_TERMINAL]]);
+  // Live output and typing go to the same terminal.
+  await emit(page, { type: 'data', terminalId: REMOTE_TERMINAL, data: 'count 42\r\n' });
+  await expect(visibleScreen(page)).toContainText('count 42');
+  await page.locator('.side-panel-content:not([hidden]) .xterm-helper-textarea').focus();
+  await page.keyboard.type('x');
+  await expect.poll(async () => (await fake(page)).inputs).toContainEqual([REMOTE_TERMINAL, 'x']);
+  // A dropped connection says so; when it comes back the tab shows the replayed output.
+  await emit(page, { type: 'disconnected', terminalId: REMOTE_TERMINAL });
+  await expect(visibleScreen(page)).toContainText('Connection to the host lost');
+  await emit(page, { type: 'replay', terminalId: REMOTE_TERMINAL, data: 'count 50\r\n' });
+  await expect(visibleScreen(page)).toContainText('count 50');
+  await expect(visibleScreen(page)).not.toContainText('count 41');
+  // A new tab opens a new shell on the host, by session ID.
+  await page.getByRole('button', { name: 'New terminal' }).click();
+  await expect(page.getByRole('tab', { name: 'Terminal 2' })).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(async () => (await fake(page)).opened.map(({ sessionId }) => sessionId)).toEqual([REMOTE_ID]);
+  // Switching away and back does not restore a tab twice.
+  await openSession(page, 'Local project');
+  await openSession(page, 'Remote project');
+  await expect(page.getByRole('tab', { name: /^Terminal/u })).toHaveCount(2);
+  expect((await fake(page)).attached.length).toBe(1);
+
+  // The host panel lists the host's open terminals, each with a close button.
+  await page.getByRole('region', { name: 'Hosts' }).getByRole('button', { name: /Dev box/u }).click();
+  const list = page.getByRole('group', { name: 'Terminals open on Dev box' });
+  await expect(list).toContainText('Terminal 1 · Remote project');
+  await list.getByRole('button', { name: 'Close Terminal 1 in Remote project' }).click();
+  await expect.poll(async () => (await fake(page)).hostClosed).toEqual([REMOTE_TERMINAL]);
+  await expect(list).toContainText('No terminals are open on Dev box.');
 });

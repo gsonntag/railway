@@ -1,12 +1,15 @@
 // Terminals: a login shell in a PTY per terminal, with batched output and flow control.
-// Used by Electron main for local terminals, and later by the relay. The PTY backend is
-// pluggable: the default loads node-pty lazily, so nothing native is loaded until a
-// terminal opens. Terminal input and output are never logged or written anywhere.
-const { execFile } = require('node:child_process');
+// Used by Electron main for local terminals and by the relay for remote ones. The PTY backend
+// is pluggable: main uses node-pty, loaded lazily so nothing native is loaded until a terminal
+// opens; the relay, a single file with no native code, uses the system `script` command
+// (scriptBackend, see docs/side-panel-plan.md "T6 PTY decision"). Terminal input and output are
+// never logged or written anywhere.
+const { execFile, spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { accessSync, constants } = require('node:fs');
 const { userInfo } = require('node:os');
-const { isAbsolute } = require('node:path');
+const { isAbsolute, join } = require('node:path');
+const { StringDecoder } = require('node:string_decoder');
 
 const BATCH_MS = 16;
 const BATCH_CHARS = 32 * 1024;
@@ -17,12 +20,16 @@ const LOW_WATER = 64 * 1024;
 const KILL_GRACE_MS = 500;
 const TERMINAL_ID = /^[A-Za-z0-9_-]{22}$/u;
 
+// Kept out of a literal require() so the relay bundler, which bundles only what it can see,
+// never tries to bundle the native module. The relay never uses this backend.
+const NODE_PTY = 'node-pty';
+
 /** The default backend: node-pty, loaded on first use. */
 function nodePtyBackend() {
   let pty;
   return {
     spawn(file, args, { cwd, env, cols, rows }) {
-      pty ??= require('node-pty');
+      pty ??= require(NODE_PTY);
       const child = pty.spawn(file, args, { name: 'xterm-256color', cwd, env, cols, rows, encoding: 'utf8' });
       return {
         pid: child.pid,
@@ -35,6 +42,110 @@ function nodePtyBackend() {
         onData: (listener) => child.onData(listener),
         onExit: (listener) => child.onExit(({ exitCode, signal }) => listener({ exitCode, signal })),
       };
+    },
+  };
+}
+
+/** An executable on PATH, or in /usr/bin or /bin, as an absolute path; null when there is none. */
+function findProgram(name, env = process.env) {
+  for (const dir of [...String(env.PATH ?? '').split(':'), '/usr/bin', '/bin']) {
+    if (dir && isAbsolute(dir) && isExecutable(join(dir, name))) return join(dir, name);
+  }
+  return null;
+}
+
+// Run by /bin/sh inside the PTY that `script` made: set the size on that PTY, then become the
+// login shell. The values come from the environment, so this text never changes.
+const SCRIPT_BOOTSTRAP = 'stty cols "$RAILYARD_PTY_COLS" rows "$RAILYARD_PTY_ROWS" 2>/dev/null; '
+  + 's=$RAILYARD_PTY_SHELL; l=$RAILYARD_PTY_LOGIN; unset RAILYARD_PTY_COLS RAILYARD_PTY_ROWS RAILYARD_PTY_SHELL RAILYARD_PTY_LOGIN; '
+  + 'SHELL=$s; export SHELL; if [ -n "$l" ]; then exec "$s" -l; else exec "$s"; fi';
+const READY_TIMEOUT_MS = 5_000;
+
+/**
+ * A PTY from the system `script` command, for the relay, which has no native code. util-linux
+ * (`script -qfec <cmd> /dev/null`) and BSD/macOS (`script -q /dev/null <cmd>`) both start the
+ * command on a new PTY, copy our pipe into it and its output to our pipe. Pausing our end of the
+ * pipe stops `script` reading the PTY, so flow control reaches the shell. A resize runs `stty`
+ * on the PTY's device (`-F` on Linux, `-f` on macOS), which also sends SIGWINCH.
+ * spawn() returns at once; `ready` resolves once the shell's process ID and terminal are known.
+ */
+function scriptBackend({ platform = process.platform, ps = runPs, script, stty } = {}) {
+  return {
+    spawn(file, args, { cwd, env, cols, rows }) {
+      if (args.some((arg) => arg !== '-l')) throw new Error('The script backend starts a shell with -l or no arguments.');
+      const scriptPath = script ?? findProgram('script', env);
+      const sttyPath = stty ?? findProgram('stty', env);
+      if (!scriptPath || !sttyPath) throw new Error('Terminals need the script and stty commands on this host (util-linux on Linux).');
+      const childEnv = { ...env, SHELL: '/bin/sh', RAILYARD_PTY_SHELL: file, RAILYARD_PTY_COLS: String(cols), RAILYARD_PTY_ROWS: String(rows), RAILYARD_PTY_LOGIN: args.includes('-l') ? '1' : '' };
+      const scriptArgs = platform === 'darwin' ? ['-q', '/dev/null', '/bin/sh', '-c', SCRIPT_BOOTSTRAP] : ['-qfec', SCRIPT_BOOTSTRAP, '/dev/null'];
+      // Its own process group, so ending a terminal never signals the relay's group.
+      const child = spawn(scriptPath, scriptArgs, { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'ignore'], detached: true });
+      child.stdin.on('error', () => {});
+      child.stdout.on('error', () => {});
+      const decoder = new StringDecoder('utf8');
+      const dataListeners = [];
+      const exitListeners = [];
+      let exited = null;
+      let size = { cols, rows };
+      let resizing = null;
+      const handle = {
+        pid: child.pid,
+        scriptPid: child.pid,
+        ttyName: '',
+        write: (data) => { if (!exited && child.stdin.writable) child.stdin.write(data); },
+        resize(columns, lines) {
+          size = { cols: columns, rows: lines };
+          if (resizing) return;
+          // One stty at a time; the latest size wins.
+          const apply = () => {
+            if (exited || !handle.ttyName) { resizing = null; return; }
+            const wanted = size;
+            const flag = platform === 'darwin' ? '-f' : '-F';
+            execFile(sttyPath, [flag, handle.ttyName, 'cols', String(wanted.cols), 'rows', String(wanted.rows)], { timeout: 5_000 }, () => {
+              if (size !== wanted) apply(); else resizing = null;
+            });
+          };
+          resizing = true;
+          handle.ready.then(apply, () => { resizing = null; });
+        },
+        pause: () => child.stdout.pause(),
+        resume: () => child.stdout.resume(),
+        kill: (signal = 'SIGHUP') => { try { process.kill(child.pid, signal); } catch {} },
+        onData: (listener) => dataListeners.push(listener),
+        onExit: (listener) => { if (exited) listener(exited); else exitListeners.push(listener); },
+      };
+      child.stdout.on('data', (chunk) => {
+        const text = decoder.write(chunk);
+        if (text) for (const listener of dataListeners) listener(text);
+      });
+      const finish = (code, signal) => {
+        if (exited) return;
+        const rest = decoder.end();
+        if (rest) for (const listener of dataListeners) listener(rest);
+        exited = { exitCode: code ?? null, signal: signal ?? null };
+        for (const listener of exitListeners) listener(exited);
+      };
+      child.on('close', finish);
+      child.on('error', () => finish(127, null));
+      // The shell is `script`'s child on a terminal device: find both with ps.
+      handle.ready = (async () => {
+        const deadline = Date.now() + READY_TIMEOUT_MS;
+        while (Date.now() < deadline && !exited) {
+          try {
+            const rows = (await ps(['-A', '-o', 'pid=,ppid=,tty='])).split('\n').map((line) => line.trim().split(/\s+/u));
+            const row = rows.find(([, ppid, tty]) => Number(ppid) === child.pid && tty && !/^\?+$/u.test(tty) && tty !== '-');
+            if (row) {
+              handle.pid = Number(row[0]);
+              handle.ttyName = `/dev/${row[2]}`;
+              return;
+            }
+          } catch {}
+          await delay(25);
+        }
+        throw new Error('The terminal could not start on this host.');
+      })();
+      handle.ready.catch(() => handle.kill('SIGKILL'));
+      return handle;
     },
   };
 }
@@ -132,6 +243,15 @@ class TerminalService {
       this.terminals.delete(terminalId);
       this.emit(owner, { type: 'exit', terminalId, exitCode: exitCode ?? null, signal: exitSignal ?? null });
     });
+    // A backend that learns the shell's process ID after spawning (scriptBackend) says when.
+    if (child.ready) {
+      try {
+        await child.ready;
+      } catch (error) {
+        this.terminals.delete(terminalId);
+        throw error;
+      }
+    }
     return { terminalId };
   }
 
@@ -161,6 +281,24 @@ class TerminalService {
     if (terminal.paused && terminal.unacked <= this.lowWater) {
       terminal.paused = false;
       if (!terminal.exited) terminal.child.resume();
+    }
+  }
+
+  /**
+   * Sets the output still unacknowledged to `count`, for a caller that tracks acknowledgements
+   * itself (the relay, with several viewers per terminal): above the high-water mark the PTY
+   * pauses, at or below the low one it resumes.
+   */
+  setOutstanding(owner, terminalId, count) {
+    const terminal = this.terminals.get(terminalId);
+    if (!terminal || terminal.owner !== owner || terminal.exited) return;
+    terminal.unacked = Math.max(0, count);
+    if (terminal.paused && terminal.unacked <= this.lowWater) {
+      terminal.paused = false;
+      terminal.child.resume();
+    } else if (!terminal.paused && terminal.unacked > this.highWater) {
+      terminal.paused = true;
+      terminal.child.pause();
     }
   }
 
@@ -198,6 +336,7 @@ class TerminalService {
     for (const terminal of this.terminals.values()) {
       signal(-terminal.child.pid, 'SIGKILL');
       signal(terminal.child.pid, 'SIGKILL');
+      if (terminal.child.scriptPid) signal(terminal.child.scriptPid, 'SIGKILL');
     }
   }
 
@@ -240,6 +379,8 @@ class TerminalService {
       while (Date.now() < deadline && targets.pids.some(alive)) await delay(25);
       for (const group of groups) signal(-group, 'SIGKILL');
       for (const target of targets.pids) if (alive(target)) signal(target, 'SIGKILL');
+      // scriptBackend: `script` itself exits once the shell has; this is in case it did not.
+      if (terminal.child.scriptPid && alive(terminal.child.scriptPid)) signal(terminal.child.scriptPid, 'SIGKILL');
       if (terminal.timer) clearTimeout(terminal.timer);
       terminal.timer = null;
       terminal.pending = '';
@@ -253,4 +394,4 @@ function dimension(value, fallback) {
   return Number.isInteger(value) && value >= 1 && value <= 1000 ? value : fallback;
 }
 
-module.exports = { TerminalService, nodePtyBackend, loginShell, shellEnvironment, terminalProcesses, TERMINAL_ID, BATCH_MS, BATCH_CHARS, HIGH_WATER, LOW_WATER };
+module.exports = { TerminalService, nodePtyBackend, scriptBackend, findProgram, loginShell, shellEnvironment, terminalProcesses, TERMINAL_ID, BATCH_MS, BATCH_CHARS, HIGH_WATER, LOW_WATER };

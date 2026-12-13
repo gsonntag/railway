@@ -1,0 +1,205 @@
+// T6 in Railyard main: remote sessions' terminals:* and git:* requests go through HostRegistry to
+// the relay on the session's host (the fake ssh runs it locally in a temporary home).
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const { HostRegistry } = require('./hosts.cjs');
+const { LocalServer } = require('./local-server.cjs');
+const { SessionStore } = require('./session-store.cjs');
+const { RemoteTerminals } = require('./remote-terminals.cjs');
+const { createTerminalHandlers } = require('./terminal-handlers.cjs');
+const { createGitHandlers, createCommitMessageHandlers } = require('./git-handlers.cjs');
+const { createLocalHandlers } = require('./ipc-handlers.cjs');
+const { makeSshFixture } = require('../tests/ssh-helpers.cjs');
+
+const MODEL = 'test/test-model';
+const HOST = '44444444-4444-4444-8444-444444444444';
+
+async function waitFor(check, timeout = 10_000, message = 'Timed out.') {
+  const start = Date.now();
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() - start > timeout) throw new Error(message);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+async function setup(t, env = {}) {
+  const fixture = await makeSshFixture(env);
+  const userData = join(fixture.root, 'userData');
+  fs.mkdirSync(join(userData, 'sessions'), { recursive: true });
+  fs.writeFileSync(join(userData, 'hosts.json'), JSON.stringify({ version: 1, hosts: [{ id: HOST, kind: 'ssh', label: 'Term host', alias: 'dev@term-host', autoReconnect: false }] }));
+  const store = new SessionStore({ dir: join(userData, 'sessions') });
+  store.load();
+  const localServer = new LocalServer({ env: fixture.env, executablePath: join(fixture.root, 'no-local-pi'), store, emit: () => {} });
+  const registry = new HostRegistry({ dir: userData, localServer, store, relay: fixture.relay, env: fixture.env, retryBaseMs: 50, retryMaxMs: 400, idleMs: 60_000 });
+  registry.load();
+  t.after(async () => { await registry.close(); await fixture.cleanup(); });
+  const home = fixture.home('dev@term-host');
+  // A quiet prompt and a git identity in the host's home.
+  fs.mkdirSync(join(home, 'work'), { recursive: true });
+  fs.writeFileSync(join(home, '.bash_profile'), "PS1='$ '\nunset HISTFILE\n");
+  fs.writeFileSync(join(home, '.gitconfig'), '[user]\n\tname = Host User\n\temail = host@example.com\n[init]\n\tdefaultBranch = main\n');
+  await registry.connect(HOST);
+  await registry.startSession({ sessionId: 'remote-term', hostId: HOST, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  // Windows: each records the terminals:event messages main sends it.
+  const windows = new Map();
+  const remote = new RemoteTerminals({ hosts: registry, emit: (owner, event) => windows.get(owner).push(event) });
+  const local = { open: () => { throw new Error('local terminal opened'); } };
+  const handlers = createTerminalHandlers({ terminals: local, store, server: localServer, remote });
+  const window = () => {
+    const owner = {};
+    windows.set(owner, []);
+    const text = (terminalId) => windows.get(owner).filter((event) => event.terminalId === terminalId && event.type === 'data').map((event) => event.data).join('');
+    // A window draws and acknowledges output as it arrives.
+    const ack = setInterval(() => {
+      for (const event of windows.get(owner).splice(0)) {
+        (owner.seen ??= []).push(event);
+        if (event.type === 'data') handlers['terminals:ack'](owner, event.terminalId, event.data.length).catch(() => {});
+      }
+    }, 10);
+    t.after(() => clearInterval(ack));
+    const seen = (terminalId) => (owner.seen ?? []).filter((event) => event.terminalId === terminalId);
+    return { owner, text: (terminalId) => seen(terminalId).filter((event) => event.type === 'data').map((event) => event.data).join('') + text(terminalId), seen };
+  };
+  return { fixture, userData, store, registry, remote, handlers, window, home };
+}
+
+test('T6.1: a remote session terminal opens on its host, in its folder, through the terminals:* handlers', async (t) => {
+  const { handlers, window, home, registry } = await setup(t);
+  const one = window();
+  const { terminalId } = await handlers['terminals:open'](one.owner, 'remote-term', 90, 20);
+  // The shell's first prompt reaches the window even when it beats the open reply.
+  await waitFor(() => one.text(terminalId).includes('$ '));
+  await handlers['terminals:input'](one.owner, terminalId, 'echo "at:$(pwd):$(tput cols)"\r');
+  await waitFor(() => one.text(terminalId).includes(`at:${fs.realpathSync(join(home, 'work'))}:90`));
+  await handlers['terminals:resize'](one.owner, terminalId, 50, 20);
+  await waitFor(async () => {
+    await handlers['terminals:input'](one.owner, terminalId, 'echo "cols:$(tput cols)"\r');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return one.text(terminalId).includes('cols:50');
+  });
+  // A large paste arrives whole, in order.
+  const paste = 'x'.repeat(150_000);
+  await handlers['terminals:input'](one.owner, terminalId, `printf '%s' '${paste}' | wc -c\r`);
+  await waitFor(() => /[\r\n]\s*150000\r\n/u.test(one.text(terminalId)), 15_000);
+  // Another window cannot type into it without attaching.
+  const other = window();
+  await assert.rejects(handlers['terminals:input'](other.owner, terminalId, 'x'), /closed/u);
+  assert.equal(await handlers['terminals:busy'](one.owner, terminalId), false);
+  // A window showing the terminal keeps the host connected, even with no session of it open.
+  const host = registry.remote(HOST);
+  registry.held.delete(HOST);
+  registry.openSession(null);
+  assert.equal(registry.wanted(host), true);
+  assert.deepEqual(await handlers['terminals:close'](one.owner, terminalId), { closed: true });
+  assert.equal(registry.wanted(host), false);
+  assert.deepEqual(await handlers['terminals:list'](one.owner, 'remote-term'), { terminals: [] });
+});
+
+test('T6.2 and T6.6: a remote terminal survives its window, reattaches with recent output, and two windows share it', async (t) => {
+  const { handlers, window, registry, remote, userData } = await setup(t);
+  const first = window();
+  const { terminalId } = await handlers['terminals:open'](first.owner, 'remote-term', 80, 24);
+  await handlers['terminals:input'](first.owner, terminalId, 'for i in $(seq 1000); do echo "count $i"; sleep 0.1; done\r');
+  await waitFor(() => first.text(terminalId).includes('count 3'));
+  // The window goes away (reload, quit): the shell keeps running on the host.
+  remote.closeOwner(first.owner);
+  assert.equal(remote.has(terminalId), false);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const second = window();
+  const listed = await handlers['terminals:list'](second.owner, 'remote-term');
+  assert.deepEqual(listed.terminals.map((entry) => entry.terminalId), [terminalId]);
+  const attached = await handlers['terminals:attach'](second.owner, 'remote-term', terminalId);
+  assert.match(attached.data, /count 1\r\n/u);
+  const replayedUpTo = Math.max(...[...attached.data.matchAll(/count (\d+)/gu)].map((match) => Number(match[1])));
+  assert.ok(replayedUpTo >= 6, `kept counting while detached (${replayedUpTo})`);
+  await waitFor(() => second.text(terminalId).includes(`count ${replayedUpTo + 1}\r\n`));
+  // A second window on the same terminal: both see live output, and either can type.
+  const third = window();
+  await handlers['terminals:attach'](third.owner, 'remote-term', terminalId);
+  const mark = third.text(terminalId).length;
+  await waitFor(() => /count \d+/u.test(third.text(terminalId).slice(mark)));
+  await handlers['terminals:input'](third.owner, terminalId, '\x03');
+  await handlers['terminals:input'](second.owner, terminalId, 'echo "from"-second\r');
+  await waitFor(() => second.text(terminalId).includes('from-second\r\n') && third.text(terminalId).includes('from-second\r\n'));
+
+  // The connection drops and comes back: main attaches again and the windows get a replay.
+  registry.disconnect(HOST);
+  await waitFor(() => second.seen(terminalId).some((event) => event.type === 'disconnected'));
+  await registry.connect(HOST);
+  await waitFor(() => second.seen(terminalId).some((event) => event.type === 'replay' && event.data.includes('from-second')));
+  await handlers['terminals:input'](second.owner, terminalId, 'echo "after"-reconnect\r');
+  await waitFor(() => second.text(terminalId).includes('after-reconnect\r\n') && third.text(terminalId).includes('after-reconnect\r\n'));
+  // Nothing typed or shown reached Railyard's files (hosts.json, the session cache).
+  const files = [];
+  const walk = (dir) => { for (const entry of fs.readdirSync(dir, { withFileTypes: true })) { const path = join(dir, entry.name); if (entry.isDirectory()) walk(path); else files.push(path); } };
+  walk(userData);
+  for (const file of files) assert.ok(!/count 3|from-second|after-reconnect/u.test(fs.readFileSync(file, 'utf8')), file);
+  await handlers['terminals:close'](second.owner, terminalId);
+});
+
+test('T6.3: the host panel lists a host\'s open terminals and closes one', async (t) => {
+  const { handlers, window, registry, store } = await setup(t);
+  const one = window();
+  const { terminalId } = await handlers['terminals:open'](one.owner, 'remote-term', 80, 24);
+  const ipc = createLocalHandlers({ hosts: registry, store, chooseFolder: async () => null });
+  const listed = await ipc['hosts:terminals'](HOST);
+  assert.equal(listed.connected, true);
+  assert.deepEqual(listed.terminals.map(({ terminalId: id, sessionId }) => ({ id, sessionId })), [{ id: terminalId, sessionId: 'remote-term' }]);
+  await assert.rejects(ipc['hosts:close-terminal'](HOST, '../x'), /Invalid terminal/u);
+  assert.deepEqual(await ipc['hosts:close-terminal'](HOST, terminalId), { closed: true });
+  await waitFor(() => one.seen(terminalId).some((event) => event.type === 'exit'));
+  assert.deepEqual((await ipc['hosts:terminals'](HOST)).terminals, []);
+  registry.disconnect(HOST);
+  assert.deepEqual(await ipc['hosts:terminals'](HOST), { connected: false, terminals: [] });
+});
+
+test('T6.4: git:* for a remote session runs on the host; AI messages come from Pi there', async (t) => {
+  const { registry, store, home, userData } = await setup(t, { RAILYARD_FAKE_COMMIT_DELAY_MS: '20' });
+  const localServer = registry.local.server;
+  const git = createGitHandlers({ store, server: localServer, hosts: registry });
+  const messages = createCommitMessageHandlers({ store, server: localServer, hosts: registry });
+  const work = fs.realpathSync(join(home, 'work'));
+  assert.deepEqual(await git['git:status']('remote-term'), { repo: false });
+  const env = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1' };
+  const run = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const origin = join(home, 'origin.git');
+  run(home, 'init', '-q', '--bare', origin);
+  run(work, 'init', '-q');
+  run(work, 'remote', 'add', 'origin', origin);
+  fs.writeFileSync(join(work, 'file.txt'), 'MAIN-CACHE-MARKER\n');
+  const status = await git['git:status']('remote-term');
+  assert.equal(status.repo, true);
+  assert.equal(status.changes, 1);
+  const diff = await git['git:diff']('remote-term', 'uncommitted');
+  assert.deepEqual(diff.files.map((file) => file.path), ['file.txt']);
+  await assert.rejects(git['git:diff']('remote-term', 'uncommitted', '--upload-pack=x'), /not a valid branch/u);
+  const { message } = await messages['git:commit-message']({}, 'remote-term', 'request-remote-1');
+  assert.match(message, /^feat: update the project files/u);
+  assert.equal((await git['git:commit']('remote-term', message)).result, 'committed');
+  const pushed = await git['git:push']('remote-term');
+  assert.equal(pushed.result, 'pushed');
+  assert.equal(run(origin, 'rev-parse', 'main'), run(work, 'rev-parse', 'HEAD'));
+  // Railyard's cache never holds a diff or a commit message.
+  for (const name of fs.readdirSync(join(userData, 'sessions'))) {
+    const text = fs.readFileSync(join(userData, 'sessions', name), 'utf8');
+    assert.ok(!text.includes('MAIN-CACHE-MARKER') && !text.includes('update the project files'), name);
+  }
+});
+
+test('an older relay without terminals and git gets a clear "update the relay" message', async (t) => {
+  const { handlers, window, registry, store } = await setup(t);
+  const host = registry.remote(HOST);
+  host.ssh.hello = { ...host.ssh.hello, features: undefined };
+  const one = window();
+  await assert.rejects(handlers['terminals:open'](one.owner, 'remote-term', 80, 24), /older version without terminals or the Diff tab.*disconnect and reconnect Term host/u);
+  const git = createGitHandlers({ store, server: registry.local.server, hosts: registry });
+  await assert.rejects(git['git:status']('remote-term'), /older version without terminals/u);
+  // Disconnected: a message to reconnect, not a hang.
+  registry.disconnect(HOST);
+  await assert.rejects(git['git:status']('remote-term'), /not connected to Term host/u);
+});

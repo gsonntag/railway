@@ -4,8 +4,12 @@
 //   client → relay   { id, type, ...params }                       a request
 //   relay  → client  { type: 'response', id, ok: true, data }      or { ok: false, error, code? }
 //   relay  → client  { type: 'event', sessionId, seq, event }      a logged session event
+//   relay  → client  { type: 'terminal', event: 'data' | 'exit', sessionId, terminalId, ... }
+//                                                                  terminal output, never logged
 //
-// The first request on a connection must be `hello`.
+// The first request on a connection must be `hello`. Its reply lists the relay's `features`:
+// a relay without 'terminals' and 'git' predates the side panel (T6). The protocol stays 1
+// because those requests were only added: older relays answer them with unknown_request.
 const PROTOCOL_VERSION = 1;
 const MAX_LINE_BYTES = 1024 * 1024;
 // Session and turn IDs follow Pi's --session-id rule.
@@ -13,6 +17,14 @@ const ID_PATTERN = /^[A-Za-z0-9](?:[\w-]{0,78}[A-Za-z0-9])?$/u;
 const REQUEST_ID_PATTERN = /^[\w-]{1,64}$/u;
 const VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9a-f]{12})?$/u;
 const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const FEATURES = ['terminals', 'git'];
+const TERMINAL_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
+const COMMIT_REQUEST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/u;
+const DIFF_VIEWS = new Set(['uncommitted', 'unpushed', 'branch']);
+// One terminal_input carries at most this many characters (Railyard splits a large paste), so
+// even fully escaped it stays well under the line limit.
+const MAX_TERMINAL_INPUT = 64 * 1024;
+const MAX_COMMIT_MESSAGE = 100_000;
 
 class RequestError extends Error {
   constructor(message, code = 'invalid_request') {
@@ -27,6 +39,10 @@ const modelId = (value) => typeof value === 'string' && value.length > 2 && valu
 const effort = (value) => typeof value === 'string' && EFFORTS.has(value);
 const path = (value) => typeof value === 'string' && value.length <= 4096 && !value.includes('\0');
 const optional = (check) => (value) => value === undefined || check(value);
+const terminalId = (value) => typeof value === 'string' && TERMINAL_ID_PATTERN.test(value);
+const dimension = (value) => Number.isInteger(value) && value >= 1 && value <= 1000;
+// The full check (git check-ref-format rules) runs in runner/git.cjs before git does.
+const branch = (value) => typeof value === 'string' && value.length > 0 && value.length <= 255 && !value.startsWith('-') && !/[\0\s]/u.test(value);
 
 // Every request type, with a check per allowed parameter. Unknown parameters are rejected.
 const REQUESTS = {
@@ -49,8 +65,35 @@ const REQUESTS = {
   // The Pi setup on this host changed (railyard-relay pi-setup apply): stop idle Pi processes
   // and drop the model catalog, so the next prompt reads the new setup.
   reload_pi: {},
+  // Terminals (T6): a login shell in the session's recorded folder. Only keystrokes, sizes and
+  // acknowledgements travel this way, never a path or a command line.
+  terminal_open: { sessionId: id, cols: dimension, rows: dimension },
+  terminal_attach: { sessionId: id, terminalId },
+  terminal_detach: { sessionId: id, terminalId },
+  terminal_input: { sessionId: id, terminalId, data: (value) => typeof value === 'string' && value.length > 0 && value.length <= MAX_TERMINAL_INPUT },
+  terminal_resize: { sessionId: id, terminalId, cols: dimension, rows: dimension },
+  terminal_ack: { terminalId, count: (value) => Number.isInteger(value) && value >= 0 && value <= 64 * 1024 * 1024 },
+  terminal_busy: { sessionId: id, terminalId },
+  terminal_close: { sessionId: id, terminalId },
+  terminal_list: { sessionId: optional(id) },
+  // git for the Diff tab, in the session's recorded folder: fixed operations, a view name, a
+  // base branch name and a commit message.
+  git_status: { sessionId: id, base: optional(branch) },
+  git_diff: { sessionId: id, view: (value) => DIFF_VIEWS.has(value), base: optional(branch) },
+  git_branches: { sessionId: id },
+  git_commit: { sessionId: id, message: (value) => typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_COMMIT_MESSAGE && !value.includes('\0') },
+  git_push: { sessionId: id },
+  // "Let AI write it": one Pi call with the session's model. requestId lets the client cancel it.
+  commit_message: { sessionId: id, requestId: (value) => typeof value === 'string' && COMMIT_REQUEST_PATTERN.test(value) },
+  commit_message_cancel: { requestId: (value) => typeof value === 'string' && COMMIT_REQUEST_PATTERN.test(value) },
 };
-const REQUIRED = { hello: ['protocol'], check_auth: ['modelId'], thinking_levels: ['modelId'], start_session: ['sessionId', 'modelId', 'thinkingLevel'], prompt: ['sessionId', 'turnId', 'message', 'modelId', 'thinkingLevel'], stop: ['sessionId'], subscribe: ['sessionId', 'afterSeq'], unsubscribe: ['sessionId'] };
+const REQUIRED = {
+  hello: ['protocol'], check_auth: ['modelId'], thinking_levels: ['modelId'], start_session: ['sessionId', 'modelId', 'thinkingLevel'], prompt: ['sessionId', 'turnId', 'message', 'modelId', 'thinkingLevel'], stop: ['sessionId'], subscribe: ['sessionId', 'afterSeq'], unsubscribe: ['sessionId'],
+  terminal_open: ['sessionId', 'cols', 'rows'], terminal_attach: ['sessionId', 'terminalId'], terminal_detach: ['sessionId', 'terminalId'], terminal_input: ['sessionId', 'terminalId', 'data'],
+  terminal_resize: ['sessionId', 'terminalId', 'cols', 'rows'], terminal_ack: ['terminalId', 'count'], terminal_busy: ['sessionId', 'terminalId'], terminal_close: ['sessionId', 'terminalId'],
+  git_status: ['sessionId'], git_diff: ['sessionId', 'view'], git_branches: ['sessionId'], git_commit: ['sessionId', 'message'], git_push: ['sessionId'],
+  commit_message: ['sessionId', 'requestId'], commit_message_cancel: ['requestId'],
+};
 
 // Returns { id, type, params } or throws a RequestError. The request ID is returned when it
 // is valid even if the rest is not, so the error can be answered.
@@ -143,6 +186,6 @@ function turnsFromEvents(events) {
 }
 
 module.exports = {
-  PROTOCOL_VERSION, MAX_LINE_BYTES, ID_PATTERN, VERSION_PATTERN, RequestError, LineReader,
+  PROTOCOL_VERSION, MAX_LINE_BYTES, ID_PATTERN, VERSION_PATTERN, FEATURES, TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, MAX_COMMIT_MESSAGE, RequestError, LineReader,
   parseRequest, turnFromStarted, settledStatus, settledState, applyEvent, turnsFromEvents,
 };

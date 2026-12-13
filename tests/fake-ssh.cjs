@@ -49,7 +49,9 @@ const link = (target, file) => { try { fs.symlinkSync(target, join(bin, file)); 
 if (name.startsWith('linger') && !fs.existsSync(join(bin, 'uname'))) {
   fs.writeFileSync(join(bin, 'uname'), '#!/bin/sh\nif [ "$1" = -s ]; then echo Linux; else exec /usr/bin/uname "$@"; fi\n', { mode: 0o755 });
 }
-for (const tool of ['sh', 'cat', 'mkdir', 'mv', 'rm', 'ln', 'chmod', 'uname', 'head', 'id', 'dirname', 'env', 'sleep', 'kill', 'printf', 'echo', 'test', 'ls']) {
+// Terminals (T6) also need script, stty and ps, and the Diff tab needs git.
+for (const tool of ['sh', 'bash', 'cat', 'mkdir', 'mv', 'rm', 'ln', 'chmod', 'uname', 'head', 'id', 'dirname', 'env', 'sleep', 'kill', 'printf', 'echo', 'test', 'ls',
+  'script', 'stty', 'ps', 'tput', 'seq', 'git', 'yes', 'wc', 'pwd', 'touch']) {
   for (const dir of ['/usr/bin', '/bin']) if (fs.existsSync(join(dir, tool))) { link(join(dir, tool), tool); break; }
 }
 if (name.startsWith('oldnode')) {

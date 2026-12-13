@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.join(__dirname, '..');
-const MODULES = ['relay/main.cjs', 'relay/connect.cjs', 'relay/daemon.cjs', 'relay/files.cjs', 'relay/protocol.cjs', 'relay/session-log.cjs', 'relay/system.cjs', 'relay/pi-setup.cjs', 'runner/pi-runner.cjs', 'runner/pi-setup.cjs', 'runner/git.cjs', 'runner/commit-message.cjs'];
+const MODULES = ['relay/main.cjs', 'relay/connect.cjs', 'relay/daemon.cjs', 'relay/files.cjs', 'relay/protocol.cjs', 'relay/session-log.cjs', 'relay/system.cjs', 'relay/pi-setup.cjs', 'runner/pi-runner.cjs', 'runner/pi-setup.cjs', 'runner/git.cjs', 'runner/commit-message.cjs', 'runner/terminal.cjs', 'relay/terminals.cjs'];
 const VERSION_MODULE = 'relay/version.cjs';
 
 function bundle(version) {

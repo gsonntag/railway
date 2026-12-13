@@ -252,7 +252,7 @@ try {
 
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
   assert.deepEqual(bridgeKeys, ['checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'startSession', 'stopSession', 'terminals', 'thinkingLevels']);
-  assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.terminals).sort()), ['ack', 'busy', 'close', 'input', 'onEvent', 'open', 'resize']);
+  assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.terminals).sort()), ['ack', 'attach', 'busy', 'close', 'input', 'list', 'onEvent', 'open', 'resize']);
   assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.git).sort()), ['branches', 'cancelCommitMessage', 'commit', 'commitMessage', 'diff', 'push', 'status']);
   const resources = await page.evaluate(() => ({
     scripts: [...document.querySelectorAll('script[src]')].map((script) => script.src),

@@ -219,3 +219,63 @@ One commit per goal, T1 to T7, each passing `npm run typecheck`, `npm test` and 
 - **node-pty is a native module:** packaging must rebuild it for Electron on each platform, and the relay needs its own approach (T6 spike).
 - **Very large repositories** can make `git status` and diffs slow. Every git call has a timeout (30 s) and reports it, and the views cap their size.
 - **Forgotten remote terminals** keep a relay running indefinitely. The host panel's list of open terminals is the mitigation. An idle timeout for terminals is a possible follow-up.
+
+## Execution record
+
+### T6 PTY decision
+
+**Decision: (b), the system `script` command as the relay's PTY, with `stty` for resizes.** It is `scriptBackend()` in `runner/terminal.cjs`, used by `relay/terminals.cjs`. The relay stays one bundled JavaScript file with no native code, installed and checksummed exactly as before (R4): nothing new is uploaded.
+
+How it works:
+- Linux (util-linux, also busybox-compatible flags except `-e`): `script -qfec <bootstrap> /dev/null`. macOS/BSD: `script -q /dev/null /bin/sh -c <bootstrap>`. The arguments differ, so the backend picks them by platform.
+- The bootstrap is a fixed `/bin/sh` string that runs `stty cols "$RAILYARD_PTY_COLS" rows "$RAILYARD_PTY_ROWS"` on the new PTY, unsets its variables and `exec`s the login shell (`$SHELL -l`). Sizes and the shell path travel in the environment, so nothing is ever built into a command line.
+- `script` runs in its own process group (`detached`), so closing a terminal never signals the relay. The shell's PID and PTY device are found with `ps -A -o pid=,ppid=,tty=` (the child of `script` that has a terminal), and closing ends that process group as for local terminals.
+- A resize runs `stty -F /dev/pts/N cols C rows R` (Linux) or `stty -f /dev/ttysN …` (macOS) on the device. The kernel sends SIGWINCH to the foreground process group, as a terminal emulator's resize does.
+- Flow control: pausing the pipe from `script` stops it reading the PTY, so the shell blocks. That works the same as node-pty's `pause()`.
+
+Options tried on `railyard-host3` (Ubuntu 24.04 aarch64, util-linux 2.39.3, Node 22.22, no python3):
+- **(a) node-pty N-API binaries.** node-pty 1.1.0 ships prebuilds only for darwin-x64/arm64 and win32, with **none for Linux**. Railyard would have to build and sign `pty.node` for linux-x64 and linux-arm64 (and keep glibc/libstdc++ compatible), plus `spawn-helper` on macOS, and upload and checksum a native file per platform. A copy of this machine's arm64 `pty.node` did load on the container (`tput cols` gave 80, then 120 after `resize`), so it *works*. But it adds a per-platform build matrix and a native upload to the install for no gain in behaviour. Rejected.
+- **(b) `script` + `stty`.** A spike script (`/tmp/ry-spike/script-pty.cjs`, not kept) on the container:
+  - `pwd` was the cwd, `$SHELL` was `/bin/bash`, and the initial `tput cols`/`lines` was 80/24.
+  - After `stty -F /dev/pts/0 cols 132 rows 40` a `trap … WINCH` fired, and `tput cols` followed (100 after a second resize).
+  - Ctrl-C (`\x03`) stopped `sleep 100` (exit status 130).
+  - `yes | head -c 50000000` arrived complete in 15 s. 0 bytes arrived during a 1 s `pause()`.
+  - The exit code passed through (`exit 7`, then code 7).
+  - Accepted.
+- **(c) python3 `pty` module** is not on the test host (or on many minimal hosts). Perl's `IO::Pty` is not in core Perl. Not pursued.
+
+Evidence after building it:
+- `runner/terminal.test.cjs` ("script backend" tests): folder and login shell; resize reaching `tput` and SIGWINCH; Ctrl-C, colors, `vi` on the alternate screen; closing ends the shell, its children and `script`; exit codes; a 10 MB flood paused at the high-water mark and then delivered complete.
+- `tests/real-ssh/side-panel-check.cjs` on the container: see below.
+- **Limits:**
+  - macOS hosts are **not run**: no macOS host was reachable. The BSD argument form follows the macOS man page and is untested.
+  - A host without `script`, `stty` or `ps` gets "Terminals need the script and stty commands on this host (util-linux on Linux)."
+  - Busybox `script` lacks `-e`, so on such hosts the exit status would not pass through. This is untested.
+
+### T6 notes and decisions not in the plan
+
+- **Protocol:** it stays **1**. The new requests are additions: `terminal_open | attach | detach | input | resize | ack | busy | close | list`, `git_status | git_diff | git_branches | git_commit | git_push`, and `commit_message` and `commit_message_cancel`.
+  - `hello` now returns `features: ['terminals', 'git']`. Railyard checks it before any panel request. An older relay, still running because it was busy when Railyard installed the new one, gets "The relay running on X is an older version without terminals or the Diff tab. It updates itself once nothing is running there: let Pi finish, then disconnect and reconnect X."
+  - The relay version changes with every bundle (hash), so the normal install and upgrade flow installs it.
+  - `terminal_ack`, `terminal_detach` and `terminal_busy` are additions the plan did not list. They carry flow control, a window letting go without closing, and the busy check before closing.
+- **Idle and upgrades:** open terminals and running commit-message calls count as work. They hold idle shutdown, and also the "replace an idle relay with the new version" restart, so an upgrade waits until the last terminal is closed.
+- **Flow control:** the relay pauses a PTY while any attached client is more than 256 KiB behind. With no client attached it runs freely into the ring buffer. Main forwards each window's acknowledgements, and the slowest window wins.
+- **Ring buffer:** 256 Ki characters (UTF-16 units) per terminal, kept in the relay's memory only. When it is cut, the cut moves to the next line break within 4 KiB, so a replay rarely starts inside an escape sequence.
+- **Limits:**
+  - At most 32 terminals per relay.
+  - `terminal_input` is limited to 64 Ki characters. Main splits a larger paste.
+  - A remote commit message is limited to 100,000 characters (the line limit), against 1 MiB locally.
+- **Reattach:** after a relaunch, opening a remote session (once its host is connected) lists its terminals and recreates a tab per terminal not already shown ("Terminal N"; renames are not kept). The panel opens on the first of them. When a host connection drops and comes back, main reattaches every terminal a window shows, and the window redraws from the replay.
+- **Push on a host** runs with the relay daemon's environment. That has no `SSH_AUTH_SOCK`, because the daemon outlives the SSH session. Push therefore uses the host's own keys and credential helpers, not this computer's agent.
+- **Errors** from a host's relay are shown as one sanitized line (at most 300 characters, control characters removed).
+
+### T6 verification
+
+| Criterion | Fake ssh / local relay (`npm test`) | Packaged smoke (`smoke-remote.mjs`) | Real SSH, `railyard-host3` (Linux aarch64) | macOS host |
+|---|---|---|---|---|
+| 1. Terminal in the session folder; T2 criteria 1, 2, 5 on the host | passed (`relay/side-panel.test.cjs` T6.1; `electron/remote-terminals.test.cjs` T6.1) | passed (`pwd`, `$HOME`, `tput cols`) | passed: pwd, `$SHELL` (login), Ctrl-C, colors, `top` and quit, resize 100→57×20, a 50 MB flood (all 25,000,000 lines, 10.8 s and 14.9 s in two runs), shell answering after | not run (none reachable) |
+| 2. Quit with a counter, reopen, tab back with recent output, still counting | passed (replay ≤ 256 KiB, then live with no gap or repeat) | passed (quit, 5 s, relaunch, tab back, counted on) | passed (65 s closed: tick 3 at quit, replay up to tick 68 with 256 KiB, still counting) | not run |
+| 3. Idle shutdown held while open, released after the last closes; host panel lists them | passed (T6.3, and a newer relay version does not replace one with a terminal open) | passed (host panel list, close via the tab, "No terminals are open") | passed (relay alive past a 5 s idle timeout for 65 s; listed; exited after the close) | not run |
+| 4. T3 criteria against a repository on the host, push with the host's credentials | passed (status, diffs, commit byte-for-byte with `$()` and quotes, `.gitignore`, push with `-u`, non-fast-forward rejected, bad base rejected; AI message by Pi on the host, cancel) | passed (Diff shows the change; commit, then push to the bare origin) | passed (host git 2.43.0; push over ssh to the host itself with the host's own key; AI message via the relay with the fake Pi) | not run |
+| 5. No terminal data, diff or message in relay.log, event log or cache | passed | passed (profile and relay folder scanned for markers) | passed | not run |
+| 6. Two Railyard windows on one terminal, both see output, both type | passed (two relay clients; two windows in main; two registries) | not run (the packaged app has one window) | passed (two Railyard registries on the same terminal) | not run |

@@ -5,11 +5,11 @@ const { mkdtempSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
-const { TerminalService, terminalProcesses, loginShell, shellEnvironment, HIGH_WATER, LOW_WATER } = require('./terminal.cjs');
+const { TerminalService, scriptBackend, terminalProcesses, loginShell, shellEnvironment, HIGH_WATER, LOW_WATER } = require('./terminal.cjs');
 
 const BASH = '/bin/bash';
 
-function fixture(t) {
+function fixture(t, backend) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'railyard-terminal-')));
   const home = join(root, 'home');
   require('node:fs').mkdirSync(home);
@@ -19,6 +19,7 @@ function fixture(t) {
   const exits = new Map();
   const waiters = new Set();
   const service = new TerminalService({
+    ...(backend ? { backend } : {}),
     env: { PATH: process.env.PATH, HOME: home, SHELL: BASH, LANG: 'C.UTF-8' },
     emit: (owner, event) => {
       if (event.type === 'data') {
@@ -299,4 +300,97 @@ test('terminalProcesses follows descendants, process groups and the terminal dev
   const result = await terminalProcesses(10, '/dev/pts/3', async () => table);
   assert.deepEqual(result.pids.sort((a, b) => a - b), [10, 11, 12, 14, 15]);
   assert.deepEqual(result.groups.sort((a, b) => a - b), [10, 11, 15]);
+});
+
+// The relay's backend (T6): the system `script` command as the PTY, `stty` for resizes.
+test('script backend: the login shell starts in the folder, and resizing reaches tput and the shell', async (t) => {
+  const { root, service, output, waitFor, run } = fixture(t, scriptBackend());
+  const owner = 'session-a';
+  const project = join(root, 'my project');
+  require('node:fs').mkdirSync(project);
+  const { terminalId } = await service.open({ owner, cwd: project, cols: 100, rows: 30 });
+  assert.equal(await run(owner, terminalId, 'pwd'), project);
+  assert.equal(await run(owner, terminalId, 'echo $SHELL'), BASH);
+  assert.equal(await run(owner, terminalId, 'echo $TERM'), 'xterm-256color');
+  assert.equal(await run(owner, terminalId, 'shopt -q login_shell && echo login'), 'login');
+  assert.equal(await run(owner, terminalId, 'echo "x$RAILYARD_PTY_SHELL"'), 'x', 'the bootstrap variables are gone');
+  assert.equal(await run(owner, terminalId, 'tput cols; tput lines'), '100\r\n30');
+  await run(owner, terminalId, "trap 'echo WINCH-SEEN' WINCH");
+  const before = output.get(terminalId).length;
+  service.resize(owner, terminalId, 57, 20);
+  await waitFor(() => output.get(terminalId).slice(before).includes('WINCH-SEEN'), 'SIGWINCH');
+  assert.equal(await run(owner, terminalId, 'tput cols; tput lines'), '57\r\n20');
+  const terminal = service.terminals.get(terminalId);
+  assert.match(terminal.child.ttyName, /^\/dev\/(?:pts\/\d+|ttys\d+)$/u);
+  assert.equal(Number(await run(owner, terminalId, 'echo $$')), terminal.child.pid, 'pid is the shell, not script');
+});
+
+test('script backend: Ctrl-C, colors, a full-screen program, closing ends the process group, exit codes', async (t) => {
+  const { root, service, output, exits, waitFor, run } = fixture(t, scriptBackend());
+  const owner = 'session-b';
+  const { terminalId } = await service.open({ owner, cwd: root });
+  await run(owner, terminalId, 'true');
+  service.write(owner, terminalId, 'sleep 100\r');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(await service.busy(owner, terminalId), true, 'sleep is in the foreground');
+  service.write(owner, terminalId, '\x03');
+  assert.equal(await run(owner, terminalId, 'echo after'), 'after');
+  assert.equal(await service.busy(owner, terminalId), false);
+  assert.equal(await run(owner, terminalId, "printf '\\033[31mred\\033[0m'"), '\x1b[31mred\x1b[0m');
+  const before = output.get(terminalId).length;
+  service.write(owner, terminalId, 'vi -u NONE\r');
+  await waitFor(() => output.get(terminalId).slice(before).includes('\x1b[?1049h'), 'the alternate screen');
+  service.write(owner, terminalId, ':q!\r');
+  await waitFor(() => output.get(terminalId).slice(before).includes('\x1b[?1049l'), 'the normal screen');
+  const shell = Number(await run(owner, terminalId, 'echo $$'));
+  const background = Number((await run(owner, terminalId, 'sleep 1000 & echo $!')).split('\r\n').at(-1));
+  const script = service.terminals.get(terminalId).child.scriptPid;
+  assert.deepEqual(await service.close(owner, terminalId), { closed: true });
+  assert.ok(await gone(shell) && await gone(background) && await gone(script), 'shell, its children and script ended');
+  const second = (await service.open({ owner, cwd: root })).terminalId;
+  service.write(owner, second, 'exit 3\r');
+  assert.equal((await waitFor(() => exits.get(second), 'exit')).exitCode, 3);
+});
+
+test('script backend: a flood pauses at the high-water mark and arrives complete', async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'railyard-terminal-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let received = 0;
+  let lines = 0;
+  let tail = '';
+  let acking = false;
+  let finished;
+  const done = new Promise((resolve) => { finished = resolve; });
+  const pendingAcks = [];
+  const service = new TerminalService({
+    backend: scriptBackend(),
+    env: { PATH: process.env.PATH, HOME: root, SHELL: '/bin/sh' },
+    shell: '/bin/sh',
+    emit: (owner, event) => {
+      if (event.type !== 'data') return;
+      received += event.data.length;
+      const text = tail + event.data;
+      lines += text.split('y\r\n').length - 1;
+      tail = text.slice(text.lastIndexOf('\n') + 1).slice(-20);
+      if (text.includes('FLOOD-DONE')) finished();
+      if (acking) setImmediate(() => service.ack(owner, event.terminalId, event.data.length));
+      else pendingAcks.push([owner, event.terminalId, event.data.length]);
+    },
+  });
+  t.after(() => service.closeAll());
+  const owner = 'session-c';
+  const { terminalId } = await service.open({ owner, cwd: root });
+  service.write(owner, terminalId, 'yes | head -c 10000000; echo; echo "FLOOD"-DONE\r');
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  assert.equal(service.terminals.get(terminalId).paused, true, 'paused');
+  const stalled = received;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  // Only what script had already read from the PTY can still arrive.
+  assert.ok(received - stalled < 128 * 1024, 'still held');
+  acking = true;
+  for (const ack of pendingAcks.splice(0)) service.ack(...ack);
+  const timeout = setTimeout(finished, 60_000);
+  await done;
+  clearTimeout(timeout);
+  assert.equal(lines, 5_000_000, `every line arrived (${received} characters)`);
 });

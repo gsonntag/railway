@@ -317,6 +317,7 @@ class SshHost extends EventEmitter {
     child.on('error', () => client.close(new HostError('Railyard could not run ssh. Install OpenSSH on this computer, then retry.', 'no_ssh')));
     exited.then(() => client.close());
     client.on('event', (event) => this.emit('event', event));
+    client.on('terminal', (message) => this.emit('terminal', message));
     client.once('close', (error) => {
       if (this.client === client) {
         this.client = null;

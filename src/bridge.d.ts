@@ -130,12 +130,25 @@ declare global {
 
   type TerminalEvent =
     | { type: 'data'; terminalId: string; data: string }
-    | { type: 'exit'; terminalId: string; exitCode: number | null; signal: number | null };
+    | { type: 'exit'; terminalId: string; exitCode: number | null; signal: number | string | null }
+    /** A remote terminal's connection came back: replace what is shown with its recent output. */
+    | { type: 'replay'; terminalId: string; data: string }
+    /** A remote terminal's host connection was lost; the shell keeps running there. */
+    | { type: 'disconnected'; terminalId: string };
 
-  /** Local terminals. Each belongs to this window; none takes a path. */
+  /** A terminal still running on a remote session's host. */
+  interface RemoteTerminalInfo { terminalId: string; createdAt: string | null; number: number | null }
+  interface HostTerminalInfo extends RemoteTerminalInfo { sessionId: string; attached: number }
+
+  /** Terminals, local or on a remote session's host. None takes a path. */
   interface RailyardTerminals {
-    /** Starts the login shell in the session's project folder, which main looks up. */
+    /** Starts the login shell in the session's project folder (on its host for a remote
+     *  session), which main or the relay looks up. */
     open(sessionId: string, cols: number, rows: number): Promise<{ terminalId: string }>;
+    /** A remote session's terminals still running on its host; none for a local session. */
+    list(sessionId: string): Promise<{ terminals: RemoteTerminalInfo[] }>;
+    /** Attaches to a remote terminal: its recent output (up to 256 KiB) comes back first. */
+    attach(sessionId: string, terminalId: string): Promise<{ terminalId: string; data: string }>;
     input(terminalId: string, data: string): Promise<void>;
     resize(terminalId: string, cols: number, rows: number): Promise<void>;
     /** Reports that count characters of output were drawn, so main sends more. */
@@ -266,6 +279,9 @@ declare global {
         /** Copies the checked providers. A checked "different" provider is replaced. */
         applyPiSetupCopy(token: string, choices: { providers: string[]; selection?: PiSetupSelectionMode; confirmedBaseUrls?: string[] }): Promise<PiSetupResult>;
         cancelPiSetupCopy(token: string): Promise<{ cancelled: boolean }>;
+        /** Terminals still open on a host (none known while it is disconnected). */
+        terminals(hostId: string): Promise<{ connected: boolean; terminals: HostTerminalInfo[] }>;
+        closeTerminal(hostId: string, terminalId: string): Promise<{ closed: boolean }>;
       };
       terminals?: RailyardTerminals;
       git?: RailyardGit;

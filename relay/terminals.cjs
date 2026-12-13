@@ -1,0 +1,200 @@
+// Remote terminals in the relay daemon. Each terminal is a login shell in its session's folder,
+// owned by the session (not by a connection), so it keeps running while no client is connected
+// and while Railyard is closed. The last 256 KiB of its output is kept in memory only and
+// replayed to a client that attaches, before live output. Several clients can be attached to
+// one terminal: all of them get its output and any of them can type into it.
+//
+// Flow control: each attached client acknowledges what it has drawn. The PTY pauses while any
+// attached client is more than the high-water mark behind, so a flood waits for the slowest
+// viewer; with nobody attached it runs freely into the ring buffer.
+//
+// Terminal input and output never go to relay.log, the session event log or any file.
+const { TerminalService, scriptBackend, HIGH_WATER } = require('../runner/terminal.cjs');
+const { RequestError } = require('./protocol.cjs');
+
+const RING_LIMIT = 256 * 1024;
+// When the ring is cut, the cut moves on to the next line break within this many characters,
+// so a replay rarely starts in the middle of an escape sequence.
+const RING_ALIGN = 4 * 1024;
+const MAX_TERMINALS = 32;
+
+class RelayTerminals {
+  /**
+   * @param {object} options
+   * @param {(client: object, message: object) => void} options.send writes one message to a client
+   * @param {() => void} options.onChange a terminal opened or ended (the daemon's idle timer)
+   * @param {(text: string) => void} [options.log] lifecycle only, never content
+   */
+  constructor({ send, onChange = () => {}, log = () => {}, env = process.env, backend = scriptBackend(), ringLimit = RING_LIMIT, ...serviceOptions }) {
+    this.send = send;
+    this.onChange = onChange;
+    this.log = log;
+    this.ringLimit = ringLimit;
+    this.records = new Map(); // terminalId → { id, sessionId, ring: string[], ringSize, clients: Map<client, unacked>, createdAt, number }
+    this.counter = 0;
+    // Output a shell printed (its first prompt) before open() had recorded the terminal.
+    this.early = new Map();
+    this.service = new TerminalService({ ...serviceOptions, env, backend, emit: (sessionId, event) => this.onEvent(sessionId, event) });
+  }
+
+  get size() {
+    return this.records.size;
+  }
+
+  /** Opens a shell in cwd for the session; the client that opened it is attached. */
+  async open(client, sessionId, cwd, cols, rows) {
+    if (this.records.size >= MAX_TERMINALS) throw new RequestError(`This host already has ${MAX_TERMINALS} terminals open. Close some first.`, 'too_many_terminals');
+    const { terminalId } = await this.service.open({ owner: sessionId, cwd, cols, rows });
+    const record = { id: terminalId, sessionId, ring: [], ringSize: 0, clients: new Map(), createdAt: new Date().toISOString(), number: ++this.counter };
+    this.records.set(terminalId, record);
+    if (client) record.clients.set(client, 0);
+    const early = this.early.get(terminalId);
+    this.early.delete(terminalId);
+    // Sent on the next turn, after the reply, so the client knows the terminal first.
+    setImmediate(() => {
+      for (const event of early ?? []) this.onEvent(sessionId, event);
+      // The shell already exited while starting.
+      if (!this.service.terminals.has(terminalId)) this.ended(record, { exitCode: null, signal: null });
+    });
+    this.log(`terminal opened for session ${sessionId} (${this.records.size} open)`);
+    this.onChange();
+    return { terminalId, sessionId, createdAt: record.createdAt };
+  }
+
+  record(sessionId, terminalId) {
+    const record = this.records.get(terminalId);
+    if (!record || record.sessionId !== sessionId) throw new RequestError('This terminal has closed.', 'unknown_terminal');
+    return record;
+  }
+
+  /**
+   * Attaches a client: returns the recent output, after which the client gets live output.
+   * The caller writes the reply in the same tick, so nothing is lost or repeated between them.
+   */
+  attach(client, sessionId, terminalId) {
+    const record = this.record(sessionId, terminalId);
+    if (!record.clients.has(client)) record.clients.set(client, 0);
+    this.settle(record);
+    return { terminalId, sessionId, createdAt: record.createdAt, data: record.ring.join('') };
+  }
+
+  detach(client, sessionId, terminalId) {
+    const record = this.record(sessionId, terminalId);
+    record.clients.delete(client);
+    this.settle(record);
+    return { detached: true };
+  }
+
+  /** A client went away: it no longer holds back any terminal. */
+  detachClient(client) {
+    for (const record of this.records.values()) {
+      if (record.clients.delete(client)) this.settle(record);
+    }
+  }
+
+  input(sessionId, terminalId, data) {
+    this.record(sessionId, terminalId);
+    this.service.write(sessionId, terminalId, data);
+  }
+
+  resize(sessionId, terminalId, cols, rows) {
+    this.record(sessionId, terminalId);
+    this.service.resize(sessionId, terminalId, cols, rows);
+  }
+
+  ack(client, terminalId, count) {
+    const record = this.records.get(terminalId);
+    if (!record || !record.clients.has(client)) return;
+    record.clients.set(client, Math.max(0, record.clients.get(client) - count));
+    this.settle(record);
+  }
+
+  busy(sessionId, terminalId) {
+    this.record(sessionId, terminalId);
+    return this.service.busy(sessionId, terminalId);
+  }
+
+  async close(sessionId, terminalId) {
+    const record = this.record(sessionId, terminalId);
+    await this.service.close(sessionId, terminalId);
+    this.ended(record, { exitCode: null, signal: 'SIGHUP' });
+    return { closed: true };
+  }
+
+  /** Open terminals, of one session or of all. Never their output. */
+  list(sessionId) {
+    return [...this.records.values()].filter((record) => sessionId === undefined || record.sessionId === sessionId)
+      .map(({ id, sessionId: session, createdAt, number, clients }) => ({ terminalId: id, sessionId: session, createdAt, number, attached: clients.size }));
+  }
+
+  // The PTY's unacknowledged output is that of the slowest attached client.
+  settle(record) {
+    let most = 0;
+    for (const unacked of record.clients.values()) most = Math.max(most, unacked);
+    this.service.setOutstanding(record.sessionId, record.id, most);
+  }
+
+  onEvent(sessionId, event) {
+    const record = this.records.get(event.terminalId);
+    if (!record) {
+      if (this.service.terminals.has(event.terminalId)) {
+        const early = this.early.get(event.terminalId) ?? [];
+        early.push(event);
+        this.early.set(event.terminalId, early);
+      }
+      return;
+    }
+    if (event.type === 'data') {
+      this.remember(record, event.data);
+      for (const [client, unacked] of record.clients) {
+        record.clients.set(client, unacked + event.data.length);
+        this.send(client, { type: 'terminal', event: 'data', sessionId, terminalId: record.id, data: event.data });
+      }
+      this.settle(record);
+    } else if (event.type === 'exit') {
+      this.ended(record, event);
+    }
+  }
+
+  remember(record, data) {
+    record.ring.push(data);
+    record.ringSize += data.length;
+    while (record.ringSize > this.ringLimit && record.ring.length) {
+      const excess = record.ringSize - this.ringLimit;
+      const first = record.ring[0];
+      if (first.length <= excess) {
+        record.ring.shift();
+        record.ringSize -= first.length;
+        continue;
+      }
+      let cut = excess;
+      const newline = first.indexOf('\n', cut);
+      if (newline !== -1 && newline - cut < RING_ALIGN) cut = newline + 1;
+      record.ring[0] = first.slice(cut);
+      record.ringSize -= cut;
+    }
+  }
+
+  ended(record, { exitCode = null, signal = null } = {}) {
+    if (this.records.get(record.id) !== record) return;
+    this.records.delete(record.id);
+    for (const client of record.clients.keys()) {
+      this.send(client, { type: 'terminal', event: 'exit', sessionId: record.sessionId, terminalId: record.id, exitCode, signal });
+    }
+    record.clients.clear();
+    record.ring = [];
+    this.log(`terminal ended for session ${record.sessionId} (${this.records.size} open)`);
+    this.onChange();
+  }
+
+  async closeAll() {
+    await this.service.closeAll();
+    for (const record of [...this.records.values()]) this.ended(record, { signal: 'SIGHUP' });
+  }
+
+  killAllSync() {
+    this.service.killAllSync();
+  }
+}
+
+module.exports = { RelayTerminals, RING_LIMIT, MAX_TERMINALS, HIGH_WATER };

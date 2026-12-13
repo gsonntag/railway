@@ -371,12 +371,14 @@ test('the base branch can be picked, and is remembered for the session after a r
   expect((await git(page)).calls[0]).toEqual(['status', LOCAL_ID, 'release']);
 });
 
-test('remote sessions say the Diff tab is not available yet, and make no git calls', async ({ page }) => {
+test('T6: a remote session\'s Diff tab asks main by session ID, which runs git on the host', async ({ page }) => {
   await openApp(page, 'changes');
   await selectSession(page, 'Remote project');
   await openDiff(page);
-  await expect(diffPanel(page)).toContainText('The Diff tab for remote sessions is not available yet.');
-  expect((await git(page)).calls).toEqual([]);
+  await expect(section(page, /Uncommitted/u)).toBeVisible();
+  await expect.poll(async () => (await git(page)).calls.filter(([, sessionId]) => sessionId === REMOTE_ID).map(([name]) => name)).toContain('status');
+  await expect(diffPanel(page)).not.toContainText('not available');
+  expect((await git(page)).calls.every(([name, sessionId]) => sessionId === REMOTE_ID || name === 'cancelCommitMessage')).toBe(true);
 });
 
 test('keyboard only: open the tab, expand a file, write a message and commit', async ({ page }) => {
@@ -505,10 +507,12 @@ test('Let AI write it can be cancelled, and a failure leaves the box empty with 
   await expect.poll(async () => (await git(page)).cancelled.length).toBe(2);
 });
 
-test('remote sessions offer no AI message and make no calls', async ({ page }) => {
+test('T5.4/T6: a remote session\'s AI message is asked for by session ID (Pi on the host writes it)', async ({ page }) => {
   await openApp(page, 'changes', undefined, undefined, true);
   await selectSession(page, 'Remote project');
   await openDiff(page);
-  await expect(diffPanel(page)).toContainText('The Diff tab for remote sessions is not available yet.');
-  expect((await git(page)).calls).toEqual([]);
+  await diffPanel(page).getByRole('button', { name: 'Commit…' }).click();
+  await diffPanel(page).getByRole('button', { name: 'Let AI write it' }).click();
+  await expect.poll(async () => (await git(page)).calls.find(([name]) => name === 'commitMessage')?.[1]).toBe(REMOTE_ID);
+  await expect(diffPanel(page).getByRole('textbox', { name: 'Commit message' })).not.toHaveValue('');
 });

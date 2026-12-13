@@ -68,6 +68,7 @@ type DiffTabProps = {
   visible: boolean;
   /** The session has started, so main knows its folder. */
   ready: boolean;
+  /** The session runs on a remote host: git runs there, through its relay. */
   remote: boolean;
   /** Counts the session's settled Pi turns; a change refreshes the tab. */
   settled: number;
@@ -104,7 +105,7 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
   const again = useRef(false);
   // After a commit, focus moves to the Push button once the refresh shows it.
   const focusPush = useRef(false);
-  const available = Boolean(git) && ready && !remote;
+  const available = Boolean(git) && ready;
 
   useEffect(() => {
     mounted.current = true;
@@ -265,7 +266,6 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
     }
   }
 
-  if (remote) return <Placeholder text="The Diff tab for remote sessions is not available yet." />;
   if (!git) return <Placeholder text="The Diff tab needs the Railyard app." />;
   if (!ready) return <Placeholder text="Send a first message in this session, then its changes appear here." />;
 

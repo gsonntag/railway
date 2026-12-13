@@ -88,9 +88,9 @@ test('folders come only from the session: unsaved, remote, missing and non-repos
   await assert.rejects(handlers['git:status'](UNSAVED), /Send a first message/);
   server.sessions.set(UNSAVED, { cwd: work });
   assert.equal((await handlers['git:status'](UNSAVED)).repo, true, 'a started session not saved yet uses its running folder');
-  for (const channel of ['git:status', 'git:branches', 'git:push']) await assert.rejects(handlers[channel](REMOTE), /Diff tab for remote sessions is not available yet/);
-  await assert.rejects(handlers['git:diff'](REMOTE, 'uncommitted'), /not available yet/);
-  await assert.rejects(handlers['git:commit'](REMOTE, 'message'), /not available yet/);
+  for (const channel of ['git:status', 'git:branches', 'git:push']) await assert.rejects(handlers[channel](REMOTE), /Diff tab for remote sessions is not available in this window/);
+  await assert.rejects(handlers['git:diff'](REMOTE, 'uncommitted'), /not available in this window/);
+  await assert.rejects(handlers['git:commit'](REMOTE, 'message'), /not available in this window/);
   assert.deepEqual(await handlers['git:status'](PLAIN), { repo: false });
   await assert.rejects(handlers['git:diff'](PLAIN, 'uncommitted'), /^Error: Not a git repository\.$/);
   entries[SESSION].cwd = join(root, 'missing');
@@ -211,7 +211,7 @@ test('git:commit-message writes a message with the session model; the edited tex
 test('git:commit-message refuses remote sessions, sessions without a model, unknown models and bad request IDs', async (t) => {
   const { work, handlers, server, root } = setupMessages(t);
   fs.writeFileSync(join(work, 'x.txt'), 'x\n');
-  await assert.rejects(handlers['git:commit-message'](OWNER, REMOTE, 'request-0002'), /^Error: AI commit messages for remote sessions are not available yet\.$/u);
+  await assert.rejects(handlers['git:commit-message'](OWNER, REMOTE, 'request-0002'), /^Error: AI commit messages for remote sessions are not available in this window\.$/u);
   await assert.rejects(handlers['git:commit-message'](OWNER, PLAIN, 'request-0003'), /so it has a model/u);
   await assert.rejects(handlers['git:commit-message'](OWNER, UNSAVED, 'request-0004'), /Send a first message/u);
   for (const bad of ['short', '', null, 7, '../x/../y', 'x'.repeat(65), 'has space here']) await assert.rejects(handlers['git:commit-message'](OWNER, SESSION, bad), /Invalid request/u);

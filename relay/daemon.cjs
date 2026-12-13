@@ -1,17 +1,23 @@
 // The relay daemon: one per user per machine. It listens only on a Unix socket in the
 // user's 0700 relay folder, runs Pi sessions with the shared runner, logs every session
-// event with a sequence number, and keeps working while no client is connected.
+// event with a sequence number, and keeps working while no client is connected. For the side
+// panel it also runs terminals (relay/terminals.cjs) and git in a session's recorded folder;
+// their content (terminal data, diffs, commit messages) is never logged.
 const fs = require('node:fs');
 const net = require('node:net');
 const { dirname, isAbsolute, join } = require('node:path');
-const { PiRunner, canonicalDirectory, sessionTitle } = require('../runner/pi-runner.cjs');
-const { PROTOCOL_VERSION, LineReader, RequestError, parseRequest, settledState } = require('./protocol.cjs');
+const { PiRunner, canonicalDirectory, sessionTitle, findPi } = require('../runner/pi-runner.cjs');
+const { PROTOCOL_VERSION, FEATURES, LineReader, RequestError, parseRequest, settledState } = require('./protocol.cjs');
+const git = require('../runner/git.cjs');
+const { writeCommitMessage, CommitMessageError } = require('../runner/commit-message.cjs');
+const { RelayTerminals } = require('./terminals.cjs');
 const { SessionLog } = require('./session-log.cjs');
 const { followLog, relayPaths, secureFolder, createLogger } = require('./files.cjs');
 const { RELAY_VERSION } = require('./version.cjs');
 const { loginPolicy } = require('./system.cjs');
 
 const MINUTE = 60_000;
+const MAX_COMMIT_MESSAGES = 8;
 const LOCK_START_GRACE_MS = 10_000;
 const envMs = (name, fallback) => {
   const value = Number(process.env[name]);
@@ -46,7 +52,7 @@ class RelayRunner extends PiRunner {
 }
 
 class RelayDaemon {
-  constructor({ home, env = process.env, idleExitMs, piIdleMs, followStdio = false, onExit = (code) => process.exit(code) } = {}) {
+  constructor({ home, env = process.env, idleExitMs, piIdleMs, followStdio = false, onExit = (code) => process.exit(code), terminalBackend } = {}) {
     this.paths = relayPaths(home);
     this.idleExitMs = idleExitMs ?? envMs('RAILYARD_RELAY_IDLE_EXIT_MS', 30 * MINUTE);
     this.piIdleMs = piIdleMs ?? envMs('RAILYARD_RELAY_PI_IDLE_MS', 15 * MINUTE);
@@ -58,6 +64,14 @@ class RelayDaemon {
     this.runner = new RelayRunner({ env, emit: (event) => this.onRunnerEvent(event) }, this.sessionLog);
     this.clients = new Set();
     this.state = new Map(); // sessionId → { busy, pending, piTimer }
+    this.terminals = new RelayTerminals({
+      env, ...(terminalBackend ? { backend: terminalBackend } : {}),
+      send: (client, message) => this.send(client, message),
+      onChange: () => this.scheduleIdleExit(),
+      log: (text) => this.log(text),
+    });
+    this.commitMessages = new Map(); // requestId → { client, sessionId, controller }
+    this.writing = new Set(); // folders with a commit or push running
     this.idleTimer = null;
     this.stopping = false;
   }
@@ -192,6 +206,8 @@ class RelayDaemon {
     socket.on('error', () => {});
     socket.on('close', () => {
       this.clients.delete(client);
+      this.terminals.detachClient(client);
+      for (const entry of this.commitMessages.values()) if (entry.client === client) entry.controller.abort();
       this.log(`client disconnected (${this.clients.size} connected)`);
       this.scheduleIdleExit();
     });
@@ -232,6 +248,38 @@ class RelayDaemon {
       case 'stop': return this.runner.stopSession(params.sessionId);
       case 'subscribe': return this.subscribe(client, requestId, params);
       case 'unsubscribe': client.subscriptions.delete(params.sessionId); return { unsubscribed: true };
+      case 'terminal_open': return this.terminals.open(client, params.sessionId, await this.sessionFolder(params.sessionId), params.cols, params.rows).catch(terminalError);
+      case 'terminal_attach': {
+        // The reply carries the recent output and is written before any later live output.
+        const data = this.terminals.attach(client, params.sessionId, params.terminalId);
+        this.send(client, { type: 'response', id: requestId, ok: true, data });
+        return undefined;
+      }
+      case 'terminal_detach': return this.terminals.detach(client, params.sessionId, params.terminalId);
+      case 'terminal_input': this.terminals.input(params.sessionId, params.terminalId, params.data); return { written: true };
+      case 'terminal_resize': this.terminals.resize(params.sessionId, params.terminalId, params.cols, params.rows); return { resized: true };
+      case 'terminal_ack': this.terminals.ack(client, params.terminalId, params.count); return { acked: true };
+      case 'terminal_busy': return { busy: await this.terminals.busy(params.sessionId, params.terminalId) };
+      case 'terminal_close': return this.terminals.close(params.sessionId, params.terminalId);
+      case 'terminal_list': return { terminals: this.terminals.list(params.sessionId) };
+      case 'git_status': return gitCall(async () => git.status(await this.sessionFolder(params.sessionId), { env: this.runner.env, base: params.base }));
+      case 'git_diff': return gitCall(async () => git.diff(await this.sessionFolder(params.sessionId), params.view, { env: this.runner.env, base: params.base }));
+      case 'git_branches': return gitCall(async () => git.listBranches(await this.sessionFolder(params.sessionId), { env: this.runner.env }));
+      case 'git_commit': return gitCall(async () => {
+        const cwd = await this.sessionFolder(params.sessionId);
+        return this.exclusive(cwd, () => git.commit(cwd, params.message, { env: this.runner.env }));
+      });
+      case 'git_push': return gitCall(async () => {
+        const cwd = await this.sessionFolder(params.sessionId);
+        return this.exclusive(cwd, () => git.push(cwd, { env: this.runner.env }));
+      });
+      case 'commit_message': return this.commitMessage(client, params);
+      case 'commit_message_cancel': {
+        const entry = this.commitMessages.get(params.requestId);
+        if (!entry || entry.client !== client) return { cancelled: false };
+        entry.controller.abort();
+        return { cancelled: true };
+      }
       default: throw new RequestError('Unknown request type.', 'unknown_request');
     }
   }
@@ -254,7 +302,45 @@ class RelayDaemon {
     }
     client.ready = true;
     this.login ??= loginPolicy();
-    return { protocol: PROTOCOL_VERSION, relayVersion: RELAY_VERSION, platform: process.platform, arch: process.arch, node: process.version, pid: process.pid, login: this.login };
+    return { protocol: PROTOCOL_VERSION, relayVersion: RELAY_VERSION, features: FEATURES, platform: process.platform, arch: process.arch, node: process.version, pid: process.pid, login: this.login };
+  }
+
+  // The folder the relay recorded for a session, as for Pi. Terminals and git never take a path.
+  async sessionFolder(sessionId) {
+    return this.runner.resolveDirectory({ sessionId });
+  }
+
+  // One commit or push at a time per folder; reads may run alongside.
+  async exclusive(cwd, operation) {
+    if (this.writing.has(cwd)) throw new RequestError('Another commit or push is running. Try again in a moment.', 'busy');
+    this.writing.add(cwd);
+    try { return await operation(); } finally { this.writing.delete(cwd); }
+  }
+
+  // "Let AI write it" on this host: one Pi call with no session and no tools, using the
+  // session's model. The diff and the message are never logged.
+  async commitMessage(client, { sessionId, requestId }) {
+    if (this.commitMessages.has(requestId)) throw new RequestError('Invalid request.');
+    if ([...this.commitMessages.values()].some((entry) => entry.sessionId === sessionId)) throw new RequestError('A message is already being written for this session.', 'busy');
+    if (this.commitMessages.size >= MAX_COMMIT_MESSAGES) throw new RequestError('Too many messages are being written. Try again in a moment.', 'busy');
+    const cwd = await this.sessionFolder(sessionId);
+    const controller = new AbortController();
+    this.commitMessages.set(requestId, { client, sessionId, controller });
+    this.scheduleIdleExit();
+    try {
+      await this.ensureCatalog();
+      const modelId = this.sessionLog.meta(sessionId)?.modelId;
+      if (!this.runner.models.some(({ id }) => id === modelId)) throw new RequestError('This session’s model is no longer available in Pi on this host. Pick another model in the chat first.', 'model_unavailable');
+      if (controller.signal.aborted) throw new RequestError('Writing the message was cancelled.', 'cancelled');
+      const executable = this.runner.catalog?.process?.spawnfile || await findPi(this.runner.executablePath, this.runner.env.PATH);
+      return { message: await writeCommitMessage({ cwd, executable, env: this.runner.env, modelId, signal: controller.signal, gitOptions: { env: this.runner.env } }) };
+    } catch (error) {
+      if (error instanceof CommitMessageError || error instanceof git.GitError) throw new RequestError(error.message, error.code);
+      throw error;
+    } finally {
+      this.commitMessages.delete(requestId);
+      this.scheduleIdleExit();
+    }
   }
 
   async ensureCatalog() {
@@ -432,12 +518,15 @@ class RelayDaemon {
     this.scheduleIdleExit();
   }
 
+  // Work keeps the relay running: a working Pi session, an open terminal or a commit message
+  // being written.
   anyWorking() {
+    if (this.terminals.size > 0 || this.commitMessages.size > 0) return true;
     for (const [id, state] of this.state) if (state.busy || this.runner.isWorking(id)) return true;
     return false;
   }
 
-  // Exits after the idle timeout with no clients and no working session.
+  // Exits after the idle timeout with no clients, no working session and no open terminal.
   scheduleIdleExit() {
     clearTimeout(this.idleTimer);
     this.idleTimer = null;
@@ -456,6 +545,7 @@ class RelayDaemon {
   crash(error) {
     this.log(`relay crashed: ${error?.code ?? error?.name ?? 'error'}`);
     try { this.runner.killAll(); } catch {}
+    try { this.terminals.killAllSync(); } catch {}
     try { this.server?.close(); } catch {}
     if (this.lockHeld) try { fs.unlinkSync(this.paths.socket); } catch {}
     try { this.releaseLock(); } catch {}
@@ -473,6 +563,8 @@ class RelayDaemon {
       const turnId = this.sessionLog.activeTurnId(id);
       if (turnId) this.record(id, { type: 'settled', turnId, aborted: true, failed: false, interrupted: true, at: new Date().toISOString() });
     }
+    for (const entry of this.commitMessages.values()) entry.controller.abort();
+    await this.terminals.closeAll().catch(() => {});
     this.server?.close();
     for (const client of this.clients) client.socket.end();
     if (this.lockHeld) try { fs.unlinkSync(this.paths.socket); } catch {}
@@ -480,6 +572,22 @@ class RelayDaemon {
     await this.runner.close().catch(() => {});
     this.onExit(0);
   }
+}
+
+// git's and the terminal service's errors are short and display-safe: they reach the client as
+// request errors (with their codes), and are never logged.
+async function gitCall(operation) {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error instanceof git.GitError) throw new RequestError(error.message, error.code);
+    throw error;
+  }
+}
+
+function terminalError(error) {
+  if (error instanceof RequestError) throw error;
+  throw new RequestError(error?.message && /^(?:Terminals need|The terminal could not|This host already has)/u.test(error.message) ? error.message : 'The terminal could not start on this host.', error?.code ?? 'terminal_failed');
 }
 
 // True when something accepts connections on the socket. Only a missing socket or a refused

@@ -22,10 +22,15 @@ const api = Object.freeze({
     planPiSetupCopy: (hostId, direction) => ipcRenderer.invoke('hosts:plan-pi-setup-copy', hostId, direction),
     applyPiSetupCopy: (token, choices) => ipcRenderer.invoke('hosts:apply-pi-setup-copy', token, choices),
     cancelPiSetupCopy: (token) => ipcRenderer.invoke('hosts:cancel-pi-setup-copy', token),
+    terminals: (hostId) => ipcRenderer.invoke('hosts:terminals', hostId),
+    closeTerminal: (hostId, terminalId) => ipcRenderer.invoke('hosts:close-terminal', hostId, terminalId),
   }),
   // Terminals are opened by session ID; main finds the folder. Nothing here takes a path.
   terminals: Object.freeze({
     open: (sessionId, cols, rows) => ipcRenderer.invoke('terminals:open', sessionId, cols, rows),
+    // A remote session's terminals keep running on its host: list them, and attach to one.
+    list: (sessionId) => ipcRenderer.invoke('terminals:list', sessionId),
+    attach: (sessionId, terminalId) => ipcRenderer.invoke('terminals:attach', sessionId, terminalId),
     input: (terminalId, data) => ipcRenderer.invoke('terminals:input', terminalId, data),
     resize: (terminalId, cols, rows) => ipcRenderer.invoke('terminals:resize', terminalId, cols, rows),
     ack: (terminalId, count) => ipcRenderer.invoke('terminals:ack', terminalId, count),

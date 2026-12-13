@@ -1,6 +1,6 @@
 // Packaged-app smoke test for remote hosts, with the fake ssh first on PATH and the fake Pi
-// on the "remote" host (a temporary home folder). Covers R6 criteria 1 to 5, R7, and S4
-// (copying a Pi setup) criteria 1 to 5.
+// on the "remote" host (a temporary home folder). Covers R6 criteria 1 to 5, R7, S4
+// (copying a Pi setup) criteria 1 to 5, and the side panel on a host (T6).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -66,6 +66,32 @@ const sshCalls = async () => { try { return (await readFile(sshLog, 'utf8')).tri
 const relayEvents = async (sessionId) => (await readFile(join(relayDir, 'sessions', sessionId, 'events.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
 const sshChildren = (pid) => { try { return execFileSync('pgrep', ['-a', '-P', String(pid)], { encoding: 'utf8' }).split('\n').filter((line) => /ssh/u.test(line)); } catch { return []; } };
 const rows = (page) => page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button');
+// The visible terminal's screen, one line per row.
+const screen = (page) => page.locator('.side-panel-content:not([hidden]) .xterm-rows').evaluate((element) => [...element.children].map((row) => row.textContent.replace(/\u00a0/gu, ' ').trimEnd()).join('\n'));
+let commandCount = 0;
+async function run(page, command, timeout = 20_000) {
+  const mark = `M${++commandCount}X`;
+  await page.keyboard.type(`clear; echo "${mark}"-start; ${command}; echo "${mark}"-end`);
+  await page.keyboard.press('Enter');
+  let output = null;
+  await expect.poll(async () => {
+    const match = (await screen(page)).match(new RegExp(`${mark}-start\\n([\\s\\S]*?)\\n?${mark}-end`, 'u'));
+    output = match ? match[1] : null;
+    return output !== null;
+  }, { timeout }).toBe(true);
+  return output.trim();
+}
+const lastTick = async (page) => Math.max(0, ...[...(await screen(page)).matchAll(/tick-(\d+)/gu)].map((match) => Number(match[1])));
+async function filesUnder(dir) {
+  const { readdir } = await import('node:fs/promises');
+  const found = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) found.push(...await filesUnder(path));
+    else if (entry.isFile()) found.push(path);
+  }
+  return found;
+}
 const hostRow = (page) => page.getByRole('region', { name: 'Hosts' }).getByRole('button', { name: /Remote one/u });
 
 try {
@@ -274,6 +300,90 @@ try {
   await quit();
 
 
+  // Side panel T6: a terminal and the Diff tab for a session on the host. The relay runs the
+  // shell and git there, in the session's folder; a temporary repository with a bare origin.
+  const hostWork = join(hostHome, 'work');
+  const hostOrigin = join(hostHome, 'origin.git');
+  await writeFile(join(hostHome, '.gitconfig'), '[user]\n\tname = Host User\n\temail = host@example.com\n[init]\n\tdefaultBranch = main\n');
+  await writeFile(join(hostHome, '.bash_profile'), "PS1='$ '\nunset HISTFILE\n");
+  const hostGit = (cwd, ...args) => execFileSync('git', args, { cwd, env: { ...process.env, HOME: hostHome, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  hostGit(hostHome, 'init', '-q', '--bare', hostOrigin);
+  hostGit(hostWork, 'init', '-q');
+  hostGit(hostWork, 'add', '-A');
+  hostGit(hostWork, 'commit', '-q', '-m', 'Initial');
+  hostGit(hostWork, 'remote', 'add', 'origin', hostOrigin);
+  hostGit(hostWork, 'push', '-q', '-u', 'origin', 'main');
+  page = await launch();
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
+  await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
+  const panelButtons = () => page.getByRole('group', { name: 'Side panel' });
+  await panelButtons().getByRole('button', { name: 'Terminal' }).click();
+  const remoteTerm = page.locator('.side-panel-content:not([hidden]) .xterm');
+  await expect(remoteTerm).toBeVisible();
+  await remoteTerm.click();
+  // The shell's first prompt arrives even though it is printed while the terminal starts.
+  await expect.poll(() => screen(page), { timeout: 20_000 }).toContain('$');
+  // Criterion 1: the shell runs on the host, in the session's folder.
+  assert.equal(await run(page, 'pwd'), hostWork);
+  assert.equal(await run(page, 'echo "$HOME"'), hostHome);
+  assert.ok(Number(await run(page, 'tput cols')) > 20);
+  // Criterion 2: quit with a counter running; relaunch, and the tab is back, still counting.
+  await page.keyboard.type('for i in $(seq 1000); do echo "tick-$i"; sleep 1; done');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => lastTick(page), { timeout: 20_000 }).toBeGreaterThanOrEqual(3);
+  const tickAtQuit = await lastTick(page);
+  await quit();
+  await new Promise((resolve) => setTimeout(resolve, 5_000));
+  page = await launch();
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true', { timeout: 20_000 });
+  // The replayed output shows it counted while Railyard was closed, and it keeps counting.
+  await expect.poll(() => lastTick(page), { timeout: 20_000 }).toBeGreaterThanOrEqual(tickAtQuit + 5);
+  const tickAfter = await lastTick(page);
+  await expect.poll(() => lastTick(page), { timeout: 10_000 }).toBeGreaterThan(tickAfter);
+  // Criterion 3: the host panel lists the open terminal.
+  await hostRow(page).click();
+  const hostTerminals = page.getByRole('group', { name: 'Terminals open on Remote one' });
+  await expect(hostTerminals).toContainText('Terminal 1 · Hello from Railyard');
+  await hostRow(page).click();
+
+  // Criterion 4: the Diff tab shows a change on the host; commit and push with the host's git.
+  await writeFile(join(hostWork, 't6-change.txt'), 'RAILYARD-T6-DIFF-MARKER\n');
+  await panelButtons().getByRole('button', { name: 'Diff' }).click();
+  const remoteDiff = page.getByRole('tabpanel', { name: 'Diff' });
+  const remoteSection = (name) => remoteDiff.getByRole('region', { name });
+  await expect(remoteSection(/^Uncommitted/u).getByRole('button', { name: /^t6-change\.txt, added/u })).toBeVisible({ timeout: 20_000 });
+  const remoteMessage = 'Commit on the host RAILYARD-T6-MESSAGE\n\n$(not run) stays as typed.';
+  await remoteDiff.getByRole('button', { name: 'Commit…' }).click();
+  await remoteDiff.getByRole('textbox', { name: 'Commit message' }).fill(remoteMessage);
+  await remoteDiff.getByRole('button', { name: 'Commit', exact: true }).click();
+  await expect(remoteSection(/^Uncommitted/u)).toContainText('No uncommitted changes.', { timeout: 20_000 });
+  assert.equal(hostGit(hostWork, 'log', '-1', '--format=%B'), `${remoteMessage}\n`);
+  const pushButton = remoteSection(/^Unpushed/u).getByRole('button', { name: 'Push to origin/main' });
+  await pushButton.click();
+  await expect(remoteDiff.getByText('Pushed to origin/main.')).toBeVisible({ timeout: 20_000 });
+  assert.equal(hostGit(hostOrigin, 'rev-parse', 'main'), hostGit(hostWork, 'rev-parse', 'HEAD'));
+  await page.screenshot({ path: join(repo, 'review', `remote-side-panel-1280x800-${platform}.png`), caret: 'hide' });
+
+  // Criterion 5: no terminal output, diff or commit message in relay.log, the session event
+  // log or Railyard's cache.
+  for (const file of [...await filesUnder(profile), ...await filesUnder(relayDir)]) {
+    if (file.endsWith('.cjs') || /Singleton/u.test(file)) continue;
+    const text = await readFile(file, 'utf8').catch(() => '');
+    for (const marker of ['tick-3', 'RAILYARD-T6-DIFF-MARKER', 'RAILYARD-T6-MESSAGE']) assert.ok(!text.includes(marker), `${marker} is not in ${file}`);
+  }
+
+  // Closing the tab asks first (the counter is running), then ends the shell on the host.
+  await page.getByRole('tab', { name: 'Terminal 1' }).click();
+  await page.getByRole('button', { name: 'Close Terminal 1' }).click();
+  const confirmClose = page.getByRole('alertdialog', { name: 'Close Terminal 1?' });
+  await expect(confirmClose).toBeVisible();
+  await confirmClose.getByRole('button', { name: 'Close terminal' }).click();
+  await hostRow(page).click();
+  await expect(hostTerminals).toContainText('No terminals are open on Remote one.', { timeout: 15_000 });
+  await hostRow(page).click();
+  await quit();
+
   // S4: copy a Pi setup. Both agent folders are temporary: PI_CODING_AGENT_DIR here, the fake
   // host's home there. A marker is in every secret field on both sides.
   const MARKER = `sk-RAILYARD-MARKER-${randomBytes(8).toString('hex')}`;
@@ -429,7 +539,7 @@ try {
   assert.ok(!(await readFile(join(freshHome, '.railyard', 'relay', 'relay.log'), 'utf8')).includes('RAILYARD-MARKER'), 'no secret in relay.log');
   await quit();
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, and copying a Pi setup to and from a host (S4 1 to 5).`);
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache).`);
 } finally {
   const child = app?.process();
   try {

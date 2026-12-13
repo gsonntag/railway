@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { SidePanel, emptyPanel, panel, usePanelLayout } from './side-panel';
 import type { PanelState } from './side-panel';
+import { terminalShown } from './terminal-view';
 
 type TurnStatus = 'active' | 'done' | 'error' | 'stopped';
 type LocalTurn = {
@@ -254,6 +255,20 @@ export function LocalApp() {
     if (!api?.openSession || !selected) return;
     api.openSession(selected.id, selected.hostId ?? undefined).catch(() => {});
   }, [selected?.id, selected?.hostId]);
+
+  // A remote session's terminals keep running on its host while Railyard is closed. Once its
+  // host is connected, the ones no tab shows yet get their tabs back.
+  const selectedHostStatus = hostOf(selected)?.status;
+  const selectedStarted = Boolean(selected?.saved || selected?.runnerStarted);
+  useEffect(() => {
+    const terminals = window.railyard?.terminals;
+    if (!terminals?.list || !selected?.hostId || !selectedStarted || selectedHostStatus !== 'connected') return;
+    const sessionId = selected.id;
+    terminals.list(sessionId).then(({ terminals: running }) => {
+      const fresh = running.filter(({ terminalId }) => !terminalShown(terminalId));
+      if (fresh.length) updatePanel(sessionId, (state) => panel.restoreTerminals(state, fresh));
+    }).catch(() => {});
+  }, [selected?.id, selectedHostStatus, selectedStarted]);
 
   // A restored remote session that was working when Railyard last saw it.
   useEffect(() => {
@@ -685,6 +700,7 @@ export function LocalApp() {
                   : <button type="button" onClick={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})}>Connect</button>}
                 <button type="button" onClick={() => void removeHost(host)}>Remove</button>
               </div>
+              {host.status === 'connected' && window.railyard?.hosts.terminals && <HostTerminals host={host} sessionTitle={(id) => sessions.find((entry) => entry.id === id)?.title ?? 'Another session'} />}
               {window.railyard?.hosts.planPiSetupCopy && host.status !== 'connecting' && <div className="host-actions host-copy-actions">
                 <button type="button" onClick={() => setCopySetup({ hostId: host.id, direction: 'to_host' })}>Copy Pi setup to this host…</button>
                 <button type="button" onClick={() => setCopySetup({ hostId: host.id, direction: 'from_host' })}>Import Pi setup from this host…</button>
@@ -864,6 +880,42 @@ export function LocalApp() {
 
 // Pi on the host can't be used yet, and a copy of this computer's setup may fix that.
 const offersCopy = (host: RailyardHost) => host.status === 'attention' && (host.code === 'pi_signin' || host.code === 'pi_no_models');
+
+/** The host panel's list of terminals still open on a host, so forgotten ones can be closed. */
+function HostTerminals({ host, sessionTitle }: { host: RailyardHost; sessionTitle: (sessionId: string) => string }) {
+  const [terminals, setTerminals] = useState<HostTerminalInfo[] | null>(null);
+  const [error, setError] = useState('');
+  async function load() {
+    try {
+      const result = await window.railyard!.hosts.terminals(host.id);
+      setTerminals(result.terminals);
+      setError('');
+    } catch (failure) { setError(errorMessage(failure)); }
+  }
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), 5_000);
+    return () => window.clearInterval(timer);
+  }, [host.id]);
+  async function close(terminal: HostTerminalInfo) {
+    try {
+      await window.railyard!.hosts.closeTerminal(host.id, terminal.terminalId);
+    } catch (failure) { setError(errorMessage(failure)); }
+    await load();
+  }
+  const name = (terminal: HostTerminalInfo) => `Terminal ${terminal.number ?? ''}`.trim();
+  return <div className="host-terminals" role="group" aria-label={`Terminals open on ${host.label}`}>
+    <p className="host-terminals-title"><SquareTerminal /> Open terminals</p>
+    {error && <p className="host-error" role="alert">{error}</p>}
+    {terminals && !terminals.length && <p className="host-message">No terminals are open on {host.label}.</p>}
+    {terminals && terminals.length > 0 && <ul>
+      {terminals.map((terminal) => <li key={terminal.terminalId}>
+        <span title={terminal.createdAt ? `Opened ${new Date(terminal.createdAt).toLocaleString()}` : undefined}>{name(terminal)} · {sessionTitle(terminal.sessionId)}</span>
+        <button type="button" aria-label={`Close ${name(terminal)} in ${sessionTitle(terminal.sessionId)}`} title="Close this terminal and stop what runs in it" onClick={() => void close(terminal)}><X /></button>
+      </li>)}
+    </ul>}
+  </div>;
+}
 
 function errorMessage(error: unknown) {
   // Electron prefixes errors from the main process with the IPC channel name.

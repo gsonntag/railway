@@ -1,10 +1,12 @@
-// A terminal tab: xterm.js connected to a local shell that main runs in the session's folder.
-// Each tab's terminal lives in a registry outside React, so switching sessions or hiding the
-// panel keeps it (and its shell) running; only closing the tab ends it.
+// A terminal tab: xterm.js connected to a shell in the session's folder, run by main for a local
+// session and by the relay on the host for a remote one. Each tab's terminal lives in a registry
+// outside React, so switching sessions or hiding the panel keeps it (and its shell) running; only
+// closing the tab ends it. A remote shell also outlives Railyard: its tab comes back with the
+// shell's recent output when the session is opened again (attach).
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
-import { Server, SquareTerminal } from 'lucide-react';
+import { SquareTerminal } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 
 type Entry = {
@@ -20,6 +22,8 @@ type Entry = {
   visible: boolean;
   opened: boolean;
   closed: boolean;
+  /** A remote terminal still running on the host, to attach to instead of opening a new one. */
+  attachTo?: string;
 };
 
 const entries = new Map<string, Entry>();
@@ -50,7 +54,14 @@ function subscribe() {
       return;
     }
     if (event.type === 'data') receive(entry, event.data);
-    else {
+    else if (event.type === 'replay') {
+      // The host connection came back: show the shell's recent output from scratch.
+      entry.term.reset();
+      entry.term.write(event.data);
+      if (entry.state !== 'open') { entry.state = 'open'; entry.message = ''; notify(); }
+    } else if (event.type === 'disconnected') {
+      entry.term.write('\r\n\x1b[2m[Connection to the host lost. The shell keeps running there; its output comes back when Railyard reconnects.]\x1b[0m\r\n');
+    } else {
       entry.state = 'exited';
       byTerminal.delete(event.terminalId);
       entry.term.write(`\r\n\x1b[2m[Process exited${event.exitCode ? ` with code ${event.exitCode}` : ''}]\x1b[0m\r\n`);
@@ -73,7 +84,7 @@ function receive(entry: Entry, data: string) {
 const appShortcut = (event: KeyboardEvent) => (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
   && (['j', 'n', '\\'].includes(event.key.toLowerCase()) || event.code === 'Backslash');
 
-function entryFor(tabId: string): Entry {
+function entryFor(tabId: string, attachTo?: string): Entry {
   let entry = entries.get(tabId);
   if (entry) return entry;
   const term = new Terminal({
@@ -89,12 +100,17 @@ function entryFor(tabId: string): Entry {
   term.attachCustomKeyEventHandler((event) => !appShortcut(event));
   const element = document.createElement('div');
   element.className = 'terminal-surface';
-  entry = { tabId, terminalId: null, term, fit, element, state: 'idle', message: '', unseen: false, visible: false, opened: false, closed: false };
+  entry = { tabId, terminalId: null, term, fit, element, state: 'idle', message: '', unseen: false, visible: false, opened: false, closed: false, attachTo };
   const current = entry;
   term.onData((data) => { if (current.terminalId && current.state === 'open') api()?.input(current.terminalId, data).catch(() => {}); });
   term.onResize(({ cols, rows }) => { if (current.terminalId && current.state === 'open') api()?.resize(current.terminalId, cols, rows).catch(() => {}); });
   entries.set(tabId, entry);
   return entry;
+}
+
+/** True when a tab in this window already shows the terminal. */
+export function terminalShown(terminalId: string) {
+  return byTerminal.has(terminalId) || [...entries.values()].some((entry) => entry.attachTo === terminalId);
 }
 
 async function start(entry: Entry, sessionId: string) {
@@ -104,8 +120,20 @@ async function start(entry: Entry, sessionId: string) {
   entry.state = 'opening';
   notify();
   try {
-    const { terminalId } = await terminals.open(sessionId, Math.max(2, entry.term.cols), Math.max(1, entry.term.rows));
-    if (entry.closed) { terminals.close(terminalId).catch(() => {}); return; }
+    let terminalId: string;
+    if (entry.attachTo) {
+      // A remote shell that kept running: its recent output first, then live output.
+      const attached = await terminals.attach(sessionId, entry.attachTo);
+      terminalId = attached.terminalId;
+      if (entry.closed) { terminals.close(terminalId).catch(() => {}); return; }
+      entry.term.write(attached.data);
+      const cols = Math.max(2, entry.term.cols);
+      const rows = Math.max(1, entry.term.rows);
+      terminals.resize(terminalId, cols, rows).catch(() => {});
+    } else {
+      terminalId = (await terminals.open(sessionId, Math.max(2, entry.term.cols), Math.max(1, entry.term.rows))).terminalId;
+      if (entry.closed) { terminals.close(terminalId).catch(() => {}); return; }
+    }
     entry.terminalId = terminalId;
     entry.state = 'open';
     byTerminal.set(terminalId, entry);
@@ -156,21 +184,24 @@ type TerminalViewProps = {
   title: string;
   /** The tab is the one shown, and the panel is open. */
   visible: boolean;
+  /** The session runs on a remote host: the shell runs there, in the relay. */
   remote: boolean;
   /** The session has a folder main knows about (it has started). */
   ready: boolean;
+  /** A remote terminal that kept running, restored as this tab. */
+  attachTo?: string;
 };
 
-export function TerminalView({ tabId, sessionId, title, visible, remote, ready }: TerminalViewProps) {
+export function TerminalView({ tabId, sessionId, title, visible, remote, ready, attachTo }: TerminalViewProps) {
   useRegistry();
   const host = useRef<HTMLDivElement>(null);
-  const available = Boolean(api()) && !remote;
+  const available = Boolean(api());
   const existing = entries.get(tabId);
   const show = available && (ready || existing !== undefined && existing.state !== 'idle');
 
   useLayoutEffect(() => {
     if (!show || !host.current) return;
-    const entry = entryFor(tabId);
+    const entry = entryFor(tabId, attachTo);
     host.current.appendChild(entry.element);
     if (!entry.opened) {
       entry.term.open(entry.element);
@@ -202,9 +233,6 @@ export function TerminalView({ tabId, sessionId, title, visible, remote, ready }
     if (entry.state === 'idle') void start(entry, sessionId);
   }, [show, visible, tabId, sessionId]);
 
-  if (remote) {
-    return <div className="side-panel-placeholder"><Server /><p>Terminals for sessions on a remote host are coming in a later update. {title} will open a shell on that host.</p></div>;
-  }
   if (!available) {
     return <div className="side-panel-placeholder"><SquareTerminal /><p>Terminals need the Railyard desktop app.</p></div>;
   }
@@ -215,6 +243,6 @@ export function TerminalView({ tabId, sessionId, title, visible, remote, ready }
   return <div className="terminal-view">
     <div ref={host} className="terminal-host" aria-label={`${title} terminal`} />
     {state === 'failed' && <p className="terminal-message" role="alert">{existing?.message}</p>}
-    {state === 'opening' && <p className="terminal-message" role="status">Starting the shell…</p>}
+    {state === 'opening' && <p className="terminal-message" role="status">{attachTo ? 'Reattaching to the shell on the host…' : remote ? 'Starting the shell on the host…' : 'Starting the shell…'}</p>}
   </div>;
 }

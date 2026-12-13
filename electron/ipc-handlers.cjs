@@ -3,6 +3,7 @@
 const { assertWorkspaceFrame } = require('./bridge-guard.cjs');
 const { validateSessionId } = require('./session-store.cjs');
 const { validateHostId } = require('./hosts.cjs');
+const { TERMINAL_ID_PATTERN } = require('../relay/protocol.cjs');
 
 const ENTRY_FIELDS = ['id', 'title', 'cwd', 'modelId', 'effort', 'createdAt', 'updatedAt', 'state'];
 const TURN_FIELDS = ['id', 'prompt', 'modelId', 'modelName', 'effort', 'delivery', 'text', 'activity', 'status', 'startedAt', 'settledAt'];
@@ -78,6 +79,13 @@ function createHostHandlers({ hosts, store, chooseFolder }) {
     'hosts:disconnect': async (hostId) => hosts.disconnect(hostId),
     'hosts:list-directories': (hostId, path) => hosts.listDirectories(hostId, path),
     'hosts:set-auto-reconnect': async (hostId, enabled) => hosts.setAutoReconnect(hostId, enabled),
+    // The host panel's list of terminals still open on a host, and closing one. No output.
+    'hosts:terminals': async (hostId) => hosts.listTerminals(hostId),
+    'hosts:close-terminal': async (hostId, terminalId) => {
+      validateHostId(hostId);
+      if (typeof terminalId !== 'string' || !TERMINAL_ID_PATTERN.test(terminalId)) throw new Error('Invalid terminal.');
+      return hosts.closeTerminal(hostId, terminalId);
+    },
     'hosts:plan-pi-setup-copy': async (hostId, direction) => {
       validateHostId(hostId);
       if (!COPY_DIRECTIONS.has(direction)) throw new Error('Invalid copy direction.');

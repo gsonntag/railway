@@ -7,7 +7,7 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { SshHost, HostError, validateAlias, checkRuntime, checkAuthInfo, checkLevels, checkListing } = require('./ssh-host.cjs');
-const { ID_PATTERN, turnFromStarted, settledStatus, settledState } = require('../relay/protocol.cjs');
+const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState } = require('../relay/protocol.cjs');
 const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-runner.cjs');
 const { agentDir, piModelsCheck } = require('../runner/pi-setup.cjs');
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
@@ -126,6 +126,7 @@ class RemoteHost extends EventEmitter {
       this.facts = result.facts;
       this.retryDelay = 0;
       ssh.on('event', (event) => this.emit('relay-event', event));
+      ssh.on('terminal', (message) => this.emit('terminal', message));
       ssh.once('close', () => {
         if (this.ssh !== ssh) return;
         this.ssh = null;
@@ -162,6 +163,9 @@ class RemoteHost extends EventEmitter {
     this.ssh = null;
     ssh?.close();
     if (this.status !== 'disconnected' || this.message) this.setStatus('disconnected');
+    // A connection closed on purpose (idle, Disconnect, quit) is not "dropped", but the side
+    // panel's remote terminals still need to know their output stopped.
+    if (ssh) this.emit('closed');
   }
 
   request(type, params, timeout) {
@@ -208,6 +212,9 @@ class HostRegistry {
     // This computer's Pi agent folder, for Pi setup copies.
     this.localAgentDir = localAgentDir ?? agentDir(env);
     this.copies = new PiSetupCopies();
+    // The side panel's remote terminals (electron/remote-terminals.cjs) listen here for terminal
+    // output and for hosts connecting and dropping.
+    this.panel = new EventEmitter();
   }
 
   load() {
@@ -236,6 +243,8 @@ class HostRegistry {
     const host = new RemoteHost(record, { relay: this.relay, env: this.env, makeSsh: this.makeSsh });
     host.on('status', (info) => this.emit({ type: 'host', host: info }));
     host.on('relay-event', (event) => this.onRelayEvent(host, event));
+    host.on('terminal', (message) => this.panel.emit('terminal', host, message));
+    host.on('closed', () => this.panel.emit('dropped', host));
     host.on('connected', () => this.onConnected(host));
     host.on('dropped', () => this.onDropped(host));
     this.hosts.set(record.id, host);
@@ -533,11 +542,55 @@ class HostRegistry {
   onConnected(host) {
     for (const sessionId of this.knownSessions(host.id)) this.subscribe(host, sessionId).catch(() => {});
     this.scheduleIdle(host);
+    this.panel.emit('connected', host);
   }
 
   onDropped(host) {
     for (const sessionId of this.knownSessions(host.id)) this.live.delete(sessionId);
     this.retry(host);
+    this.panel.emit('dropped', host);
+  }
+
+  // ---- The side panel on a host (T6) -------------------------------------------------
+
+  // The host a session runs on, or null for a local session.
+  panelHost(sessionId) {
+    const host = this.sessionHost(sessionId);
+    return host === this.local ? null : host;
+  }
+
+  // Sends a terminal or git request for a remote session to its host's relay. Waits for a
+  // connection already being made; an older relay without these requests gets a clear message.
+  async hostRequest(host, type, params, timeout) {
+    if (!host.connected && host.connecting) await host.connecting.catch(() => {});
+    if (!host.connected) throw new HostError(`Railyard is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
+    const features = host.ssh?.hello?.features;
+    if (!Array.isArray(features) || !features.includes('terminals') || !features.includes('git')) {
+      throw new HostError(`The relay running on ${host.record.label} is an older version without terminals or the Diff tab. It updates itself once nothing is running there: let Pi finish, then disconnect and reconnect ${host.record.label}.`, 'relay_outdated');
+    }
+    return host.request(type, params, timeout);
+  }
+
+  panelRequest(sessionId, type, params, timeout) {
+    const host = this.panelHost(sessionId);
+    if (!host) throw new Error('This session runs on this computer.');
+    return this.hostRequest(host, type, params, timeout);
+  }
+
+  // The host panel's list of a host's open terminals, without their output. Not connecting
+  // for it: a disconnected host reports none known.
+  async listTerminals(hostId) {
+    const host = this.remote(hostId);
+    if (!host.connected) return { connected: false, terminals: [] };
+    return { connected: true, terminals: checkTerminalList(await this.hostRequest(host, 'terminal_list', {})) };
+  }
+
+  async closeTerminal(hostId, terminalId) {
+    const host = this.remote(hostId);
+    const entry = (await this.listTerminals(hostId)).terminals.find((terminal) => terminal.terminalId === terminalId);
+    if (!entry) return { closed: false };
+    await this.hostRequest(host, 'terminal_close', { sessionId: entry.sessionId, terminalId });
+    return { closed: true };
   }
 
   // Retries with backoff only while a session of this host is open in the window.
@@ -620,10 +673,12 @@ class HostRegistry {
 
   // ---- Connection lifetime -----------------------------------------------------
 
-  // A host stays connected while one of its sessions is open or working, or while the
-  // user holds it. Otherwise it disconnects after a short grace period.
+  // A host stays connected while one of its sessions is open or working, while a window
+  // shows one of its terminals, or while the user holds it. Otherwise it disconnects after a short grace period.
   wanted(host) {
     if (this.held.has(host.id) || this.openHostId === host.id) return true;
+    // A terminal tab on this host is open in a window (electron/remote-terminals.cjs).
+    if (this.panelWants?.(host.id)) return true;
     for (const sessionId of this.knownSessions(host.id)) {
       if (this.syncing.has(sessionId)) return true;
       if (this.store?.get(sessionId)?.state === 'working') return true;
@@ -665,6 +720,19 @@ class HostRegistry {
 }
 
 const isTurnId = (value) => typeof value === 'string' && ID_PATTERN.test(value);
+// A host's terminal list, checked and copied field by field: the host is not trusted.
+function checkTerminalList(value) {
+  if (!isObject(value) || !Array.isArray(value.terminals) || value.terminals.length > 1_000) throw new HostError('The host sent an invalid terminal list.', 'invalid_response');
+  return value.terminals.map((entry) => {
+    if (!isObject(entry) || typeof entry.terminalId !== 'string' || !TERMINAL_ID_PATTERN.test(entry.terminalId) || !isTurnId(entry.sessionId)) throw new HostError('The host sent an invalid terminal list.', 'invalid_response');
+    return {
+      terminalId: entry.terminalId, sessionId: entry.sessionId,
+      createdAt: typeof entry.createdAt === 'string' && entry.createdAt.length <= 40 ? entry.createdAt : null,
+      number: Number.isSafeInteger(entry.number) && entry.number > 0 ? entry.number : null,
+      attached: Number.isSafeInteger(entry.attached) && entry.attached >= 0 ? entry.attached : 0,
+    };
+  });
+}
 const isString = (value) => typeof value === 'string';
 const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const isBoolean = (value) => typeof value === 'boolean';
@@ -684,4 +752,4 @@ function validEvent(event) {
   }
 }
 
-module.exports = { HostRegistry, LocalHost, RemoteHost, validateHostId, validateLabel, validateRemotePath, LOCAL };
+module.exports = { HostRegistry, LocalHost, RemoteHost, validateHostId, validateLabel, validateRemotePath, checkTerminalList, LOCAL };

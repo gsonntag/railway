@@ -10,6 +10,7 @@ const { HostRegistry } = require('./hosts.cjs');
 const { createTerminalHandlers, registerTerminalHandlers } = require('./terminal-handlers.cjs');
 const { createGitHandlers, registerGitHandlers, createCommitMessageHandlers, registerOwnedHandlers } = require('./git-handlers.cjs');
 const { TerminalService } = require('../runner/terminal.cjs');
+const { RemoteTerminals } = require('./remote-terminals.cjs');
 
 const origin = 'railyard://workspace';
 // xterm.js sets its theme and cell sizes in <style> elements, hence style-src-elem. default-src
@@ -22,6 +23,7 @@ let localServer;
 let sessionStore;
 let hostRegistry;
 let terminals;
+let remoteTerminals;
 let commitMessages;
 let closingServer = false;
 
@@ -74,12 +76,15 @@ function createWindow() {
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   // A window's terminals end with it, and when its page loads again (they could not be reached).
   const contents = window.webContents;
+  // A window's remote terminals keep running on their hosts; the window only lets go of them.
   contents.on('did-start-loading', () => {
     terminals?.closeOwner(contents).catch(() => {});
+    remoteTerminals?.closeOwner(contents);
     commitMessages?.cancelOwner(contents);
   });
   contents.once('destroyed', () => {
     terminals?.closeOwner(contents).catch(() => {});
+    remoteTerminals?.closeOwner(contents);
     commitMessages?.cancelOwner(contents);
   });
   window.once('ready-to-show', () => window.show());
@@ -100,17 +105,20 @@ app.whenReady().then(async () => {
   hostRegistry = new HostRegistry({ dir: app.getPath('userData'), localServer, store: sessionStore, relay: bundledRelay(), emit: send });
   hostRegistry.load();
   // Local terminals. Their output goes only to the window that opened them, and is never logged.
-  terminals = new TerminalService({
-    emit: (contents, event) => {
-      if (!contents.isDestroyed()) contents.send('terminals:event', event);
-    },
-  });
-  registerTerminalHandlers(ipcMain, createTerminalHandlers({ terminals, store: sessionStore, server: localServer }), () => mainWindow);
-  // The Diff tab's git operations, by session ID. Diffs and commit messages are never logged.
-  registerGitHandlers(ipcMain, createGitHandlers({ store: sessionStore, server: localServer }), () => mainWindow);
-  // "Let AI write it": one Pi call with no session and no tools, using the session's model.
-  // Only the window that started a request can cancel it, and its requests end with it.
-  commitMessages = createCommitMessageHandlers({ store: sessionStore, server: localServer });
+  const terminalEvent = (contents, event) => {
+    if (!contents.isDestroyed()) contents.send('terminals:event', event);
+  };
+  terminals = new TerminalService({ emit: terminalEvent });
+  // Remote sessions' terminals run in the relay on their host and survive Railyard quitting.
+  remoteTerminals = new RemoteTerminals({ hosts: hostRegistry, emit: terminalEvent });
+  registerTerminalHandlers(ipcMain, createTerminalHandlers({ terminals, store: sessionStore, server: localServer, remote: remoteTerminals }), () => mainWindow);
+  // The Diff tab's git operations, by session ID: here, or on a remote session's host through
+  // its relay. Diffs and commit messages are never logged.
+  registerGitHandlers(ipcMain, createGitHandlers({ store: sessionStore, server: localServer, hosts: hostRegistry }), () => mainWindow);
+  // "Let AI write it": one Pi call with no session and no tools, using the session's model (Pi on
+  // the session's host for a remote one). Only the window that started a request can cancel it,
+  // and its requests end with it.
+  commitMessages = createCommitMessageHandlers({ store: sessionStore, server: localServer, hosts: hostRegistry });
   registerOwnedHandlers(ipcMain, commitMessages, () => mainWindow);
   registerLocalHandlers(ipcMain, createLocalHandlers({
     server: localServer,

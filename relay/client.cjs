@@ -1,7 +1,7 @@
 // A relay protocol client over any pair of streams: a child process running
 // `railyard-relay connect` locally in tests, or over SSH in Railyard.
 const { EventEmitter } = require('node:events');
-const { ID_PATTERN, LineReader, PROTOCOL_VERSION } = require('./protocol.cjs');
+const { ID_PATTERN, TERMINAL_ID_PATTERN, LineReader, PROTOCOL_VERSION } = require('./protocol.cjs');
 
 const MAX_INCOMING_LINE = 8 * 1024 * 1024;
 
@@ -46,6 +46,16 @@ class RelayClient extends EventEmitter {
       // a pending subscribe is not timed out.
       for (const pending of this.pending.values()) if (pending.type === 'subscribe') pending.arm();
       this.emit('event', message);
+    } else if (message?.type === 'terminal' && typeof message.sessionId === 'string' && ID_PATTERN.test(message.sessionId)
+      && typeof message.terminalId === 'string' && TERMINAL_ID_PATTERN.test(message.terminalId)) {
+      // Terminal output (event 'data') and its end (event 'exit'). Only checked fields go on.
+      if (message.event === 'data' && typeof message.data === 'string') {
+        this.emit('terminal', { event: 'data', sessionId: message.sessionId, terminalId: message.terminalId, data: message.data });
+      } else if (message.event === 'exit') {
+        const exitCode = Number.isSafeInteger(message.exitCode) ? message.exitCode : null;
+        const signal = typeof message.signal === 'string' && /^SIG[A-Z0-9]{1,10}$/u.test(message.signal) ? message.signal : null;
+        this.emit('terminal', { event: 'exit', sessionId: message.sessionId, terminalId: message.terminalId, exitCode, signal });
+      }
     } else if (message?.type === 'fatal') {
       this.close(new RelayError(typeof message.error === 'string' ? message.error : 'The relay could not start.', typeof message.code === 'string' ? message.code : 'fatal'));
     }
