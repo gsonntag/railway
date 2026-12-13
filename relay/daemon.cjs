@@ -9,6 +9,7 @@ const { PROTOCOL_VERSION, LineReader, RequestError, parseRequest, settledState }
 const { SessionLog } = require('./session-log.cjs');
 const { relayPaths, secureFolder, createLogger } = require('./files.cjs');
 const { RELAY_VERSION } = require('./version.cjs');
+const { loginPolicy } = require('./system.cjs');
 
 const MINUTE = 60_000;
 const envMs = (name, fallback) => {
@@ -192,7 +193,8 @@ class RelayDaemon {
       return undefined;
     }
     client.ready = true;
-    return { protocol: PROTOCOL_VERSION, relayVersion: RELAY_VERSION, platform: process.platform, arch: process.arch, node: process.version, pid: process.pid };
+    this.login ??= loginPolicy();
+    return { protocol: PROTOCOL_VERSION, relayVersion: RELAY_VERSION, platform: process.platform, arch: process.arch, node: process.version, pid: process.pid, login: this.login };
   }
 
   async ensureCatalog() {

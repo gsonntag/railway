@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const net = require('node:net');
 const { execFileSync, spawn } = require('node:child_process');
+const { loginPolicy } = require('./system.cjs');
 const { relayPaths, secureFolder, createLogger, InsecureFolderError } = require('./files.cjs');
 
 const START_TIMEOUT_MS = Number(process.env.RAILYARD_RELAY_START_TIMEOUT_MS) || 15_000;
@@ -13,21 +14,6 @@ function tryConnect(path) {
     socket.once('connect', () => { socket.removeAllListeners('error'); resolve(socket); });
     socket.once('error', () => resolve(null));
   });
-}
-
-// Whether systemd-logind stops this user's processes at logout, and whether lingering is on.
-// Either is null when it cannot be determined (no logind, macOS, a container).
-function loginPolicy() {
-  if (process.platform !== 'linux') return { killUserProcesses: false, linger: null };
-  const run = (command, args) => {
-    try { return execFileSync(command, args, { encoding: 'utf8', timeout: 3_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return null; }
-  };
-  const kill = run('busctl', ['get-property', 'org.freedesktop.login1', '/org/freedesktop/login1', 'org.freedesktop.login1.Manager', 'KillUserProcesses']);
-  const linger = run('loginctl', ['show-user', String(process.getuid()), '--property=Linger', '--value']);
-  return {
-    killUserProcesses: kill === 'b true' ? true : kill === 'b false' ? false : null,
-    linger: linger === 'yes' ? true : linger === 'no' ? false : null,
-  };
 }
 
 function passEnv() {
@@ -84,4 +70,4 @@ async function connect({ home, script } = {}) {
   socket.pipe(process.stdout);
 }
 
-module.exports = { connect, loginPolicy, tryConnect };
+module.exports = { connect, tryConnect };

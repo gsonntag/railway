@@ -29,6 +29,15 @@ const scopedModels = process.env.RAILYARD_FAKE_SCOPED?.split(',').map((id) => mo
 const cycleModels = scopedModels.length ? scopedModels : models;
 let currentModel = cycleModels[0];
 let sessionName;
+// With --session-id and RAILYARD_FAKE_SESSION_FILES=1, keep a stand-in for Pi's session file so tests can check the full exchange.
+const sessionIndex = args.indexOf('--session-id');
+const sessionFile = sessionIndex >= 0 && process.env.RAILYARD_FAKE_SESSION_FILES === '1' && process.env.HOME
+  ? join(process.env.HOME, '.pi', 'agent', 'sessions', 'railyard-fake', `${args[sessionIndex + 1]}.jsonl`) : null;
+function saveMessage(role, content) {
+  if (!sessionFile) return;
+  require('node:fs').mkdirSync(require('node:path').dirname(sessionFile), { recursive: true });
+  appendFileSync(sessionFile, `${JSON.stringify({ role, content })}\n`);
+}
 function send(record) { process.stdout.write(`${JSON.stringify(record)}\n`); }
 function respond(request, data = {}) { send({ id: request.id, type: 'response', command: request.type, success: true, data }); }
 
@@ -80,6 +89,7 @@ async function handle(request) {
           return;
         }
         await appendFile(join(process.cwd(), 'fake-pi.txt'), `${request.message}\n`);
+        saveMessage('user', request.message);
         send({ type: 'tool_execution_start', toolName: 'write' });
         const text = `Fake Pi completed: ${request.message} (turn ${messages})`;
         // RAILYARD_FAKE_CHUNKS streams the reply in pieces spread over the delay.
@@ -93,6 +103,7 @@ async function handle(request) {
           await new Promise((resolve) => setTimeout(resolve, delay / chunks));
         }
         if (aborting) return;
+        saveMessage('assistant', text);
         send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } });
         send({ type: 'agent_settled', aborted: false });
         active = false;
