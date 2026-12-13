@@ -1,0 +1,225 @@
+// The side panel on the right of the chat: a tab bar (Diff, then terminals) per session.
+// T1 shows placeholder tab contents; terminals arrive in T2 and the diff in T4.
+import { FileDiff, PanelRightClose, Plus, SquareTerminal, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
+
+export type PanelTab = { id: string; kind: 'diff' | 'terminal'; title: string };
+export type PanelState = { open: boolean; tabs: PanelTab[]; activeId: string | null; terminals: number };
+
+export const emptyPanel: PanelState = { open: false, tabs: [], activeId: null, terminals: 0 };
+export const MIN_CHAT = 420;
+export const MIN_PANEL = 360;
+const DEFAULT_SHARE = 0.45;
+const WIDTH_KEY = 'railyard.sidePanel.width';
+const STEP = 16;
+
+const show = (state: PanelState, activeId: string): PanelState => ({ ...state, open: true, activeId });
+
+/** Pure updates of one session's panel. */
+export const panel = {
+  /** Ctrl/Cmd+J and the + button: always a new terminal tab. */
+  addTerminal(state: PanelState): PanelState {
+    const number = state.terminals + 1;
+    const tab: PanelTab = { id: crypto.randomUUID(), kind: 'terminal', title: `Terminal ${number}` };
+    return { ...show(state, tab.id), tabs: [...state.tabs, tab], terminals: number };
+  },
+  /** The Terminal toolbar button: the open terminal tab, or a new one when there is none. */
+  showTerminal(state: PanelState): PanelState {
+    const active = state.tabs.find(({ id }) => id === state.activeId);
+    if (active?.kind === 'terminal') return show(state, active.id);
+    const last = [...state.tabs].reverse().find(({ kind }) => kind === 'terminal');
+    return last ? show(state, last.id) : panel.addTerminal(state);
+  },
+  /** The Diff toolbar button: the Diff tab, always first. */
+  showDiff(state: PanelState): PanelState {
+    const diff = state.tabs.find(({ kind }) => kind === 'diff');
+    if (diff) return show(state, diff.id);
+    const tab: PanelTab = { id: crypto.randomUUID(), kind: 'diff', title: 'Diff' };
+    return { ...show(state, tab.id), tabs: [tab, ...state.tabs] };
+  },
+  /** Ctrl/Cmd+\: shows or hides the panel. With no tabs it shows the Diff tab. */
+  toggle(state: PanelState): PanelState {
+    if (state.open) return { ...state, open: false };
+    return state.tabs.length ? { ...state, open: true } : panel.showDiff(state);
+  },
+  hide: (state: PanelState): PanelState => ({ ...state, open: false }),
+  select: (state: PanelState, id: string): PanelState => state.tabs.some((tab) => tab.id === id) ? show(state, id) : state,
+  close(state: PanelState, id: string): PanelState {
+    const index = state.tabs.findIndex((tab) => tab.id === id);
+    if (index < 0) return state;
+    const tabs = state.tabs.filter((tab) => tab.id !== id);
+    const activeId = state.activeId !== id ? state.activeId : (tabs[index] ?? tabs[index - 1])?.id ?? null;
+    return { ...state, tabs, activeId, open: state.open && tabs.length > 0 };
+  },
+  rename(state: PanelState, id: string, title: string): PanelState {
+    const name = title.trim().slice(0, 40);
+    if (!name) return state;
+    return { ...state, tabs: state.tabs.map((tab) => tab.id === id && tab.kind === 'terminal' ? { ...tab, title: name } : tab) };
+  },
+};
+
+function storedWidth() {
+  try {
+    const value = Number(window.localStorage.getItem(WIDTH_KEY));
+    return Number.isFinite(value) && value > 0 ? value : null;
+  } catch { return null; }
+}
+
+/**
+ * Measures the area the chat and panel share. The panel sits next to the chat when both fit
+ * their minimums, and is a sheet over the chat otherwise. The width chosen is remembered.
+ */
+export function usePanelLayout(area: RefObject<HTMLElement | null>) {
+  const [areaWidth, setAreaWidth] = useState(0);
+  const [preferred, setPreferred] = useState<number | null>(storedWidth);
+  useLayoutEffect(() => {
+    const element = area.current;
+    if (!element) return;
+    setAreaWidth(element.getBoundingClientRect().width);
+    const observer = new ResizeObserver(([entry]) => setAreaWidth(entry.contentRect.width));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const sheet = areaWidth < MIN_CHAT + MIN_PANEL;
+  const max = Math.max(MIN_PANEL, Math.floor(areaWidth - MIN_CHAT));
+  const clamp = (value: number) => Math.round(Math.min(max, Math.max(MIN_PANEL, value)));
+  const width = clamp(preferred ?? areaWidth * DEFAULT_SHARE);
+  function setWidth(value: number) {
+    const next = clamp(value);
+    setPreferred(next);
+    try { window.localStorage.setItem(WIDTH_KEY, String(next)); } catch {}
+  }
+  return { sheet, width, min: MIN_PANEL, max, setWidth };
+}
+
+type SidePanelProps = {
+  state: PanelState;
+  sessionTitle: string;
+  layout: ReturnType<typeof usePanelLayout>;
+  /** Bumped to move focus to the active tab, for example after a shortcut opened the panel. */
+  focusRequest: number;
+  onChange: (update: (state: PanelState) => PanelState) => void;
+  onHide: () => void;
+};
+
+export function SidePanel({ state, sessionTitle, layout, focusRequest, onChange, onHide }: SidePanelProps) {
+  const root = useRef<HTMLElement>(null);
+  const drag = useRef<{ x: number; width: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null);
+  const active = state.tabs.find(({ id }) => id === state.activeId) ?? state.tabs[0];
+
+  const focusTab = (id: string | undefined) => requestAnimationFrame(() => {
+    if (id) root.current?.querySelector<HTMLElement>(`[data-tab-id="${id}"]`)?.focus();
+  });
+  // Only a new request moves focus: remounting for another session does not.
+  const seenFocusRequest = useRef(focusRequest);
+  useEffect(() => {
+    if (focusRequest === seenFocusRequest.current) return;
+    seenFocusRequest.current = focusRequest;
+    focusTab(state.activeId ?? undefined);
+  }, [focusRequest]);
+
+  if (!state.open || !active) return null;
+
+  function select(id: string, focus = true) {
+    onChange((current) => panel.select(current, id));
+    if (focus) focusTab(id);
+  }
+
+  function close(id: string) {
+    const next = panel.close(state, id);
+    onChange((current) => panel.close(current, id));
+    if (!next.open) { onHide(); return; }
+    focusTab(next.activeId ?? undefined);
+  }
+
+  function finishRename(save: boolean) {
+    if (!renaming) return;
+    if (save) onChange((current) => panel.rename(current, renaming.id, renaming.value));
+    focusTab(renaming.id);
+    setRenaming(null);
+  }
+
+  function onTabKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>, tab: PanelTab, index: number) {
+    const last = state.tabs.length - 1;
+    const target = event.key === 'ArrowRight' ? (index === last ? 0 : index + 1)
+      : event.key === 'ArrowLeft' ? (index === 0 ? last : index - 1)
+        : event.key === 'Home' ? 0 : event.key === 'End' ? last : -1;
+    if (target >= 0) {
+      event.preventDefault();
+      select(state.tabs[target].id);
+    } else if (event.key === 'Delete') {
+      event.preventDefault();
+      close(tab.id);
+    } else if (event.key === 'F2' && tab.kind === 'terminal') {
+      event.preventDefault();
+      setRenaming({ id: tab.id, value: tab.title });
+    }
+  }
+
+  function onPanelKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
+    if (event.key === 'Escape' && layout.sheet && !event.defaultPrevented) {
+      event.preventDefault();
+      onHide();
+    }
+  }
+
+  return <section ref={root} id="side-panel" className={`side-panel${layout.sheet ? ' is-sheet' : ''}${dragging ? ' is-dragging' : ''}`}
+    aria-label={`Side panel for ${sessionTitle}`} style={layout.sheet ? undefined : { width: layout.width }} onKeyDown={onPanelKeyDown}>
+    {!layout.sheet && <div className="side-panel-resizer" role="separator" aria-label="Side panel width" aria-orientation="vertical" aria-controls="side-panel"
+      aria-valuemin={layout.min} aria-valuemax={layout.max} aria-valuenow={layout.width} tabIndex={0}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        drag.current = { x: event.clientX, width: layout.width };
+        setDragging(true);
+      }}
+      onPointerMove={(event) => { if (drag.current) layout.setWidth(drag.current.width + drag.current.x - event.clientX); }}
+      onLostPointerCapture={() => { drag.current = null; setDragging(false); }}
+      onKeyDown={(event) => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        // The handle is on the panel's left edge: moving it left widens the panel.
+        layout.setWidth(event.key === 'Home' ? layout.min : event.key === 'End' ? layout.max : layout.width + (event.key === 'ArrowLeft' ? STEP : -STEP));
+      }} />}
+    <div className="side-panel-bar">
+      <div className="side-panel-tabs" role="tablist" aria-label="Panel tabs">
+        {state.tabs.map((tab, index) => {
+          const selected = tab.id === active.id;
+          const Icon = tab.kind === 'diff' ? FileDiff : SquareTerminal;
+          return <div key={tab.id} role="none" className={`side-panel-tab${selected ? ' is-selected' : ''}`}>
+            {renaming?.id === tab.id ? <input className="side-panel-rename" aria-label={`Rename ${tab.title}`} value={renaming.value} maxLength={40} autoFocus
+              onFocus={(event) => event.currentTarget.select()}
+              onChange={(event) => setRenaming({ id: tab.id, value: event.target.value })}
+              onBlur={() => finishRename(true)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') { event.preventDefault(); finishRename(true); }
+                else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finishRename(false); }
+              }} />
+              : <button type="button" role="tab" id={`panel-tab-${tab.id}`} data-tab-id={tab.id} aria-selected={selected} aria-controls={`panel-tabpanel-${tab.id}`}
+                tabIndex={selected ? 0 : -1} title={tab.kind === 'terminal' ? `${tab.title} (double-click or F2 to rename)` : tab.title}
+                aria-keyshortcuts={tab.kind === 'terminal' ? 'Delete F2' : 'Delete'}
+                onClick={() => select(tab.id, false)} onKeyDown={(event) => onTabKeyDown(event, tab, index)}
+                onDoubleClick={() => { if (tab.kind === 'terminal') setRenaming({ id: tab.id, value: tab.title }); }}>
+                <Icon /><span>{tab.title}</span></button>}
+            <button type="button" className="side-panel-tab-close" aria-label={`Close ${tab.title}`} title={`Close ${tab.title}`}
+              tabIndex={selected ? 0 : -1} onClick={() => close(tab.id)}><X /></button>
+          </div>;
+        })}
+      </div>
+      <button type="button" className="side-panel-icon" aria-label="New terminal" title="New terminal (⌘/Ctrl+J)" aria-keyshortcuts="Control+J Meta+J"
+        onClick={() => { const next = panel.addTerminal(state); onChange(() => next); focusTab(next.activeId ?? undefined); }}><Plus /></button>
+      <button type="button" className="side-panel-icon side-panel-hide" aria-label="Close panel" title={layout.sheet ? 'Close panel (Esc)' : 'Hide panel (⌘/Ctrl+\\)'}
+        onClick={onHide}>{layout.sheet ? <X /> : <PanelRightClose />}</button>
+    </div>
+    {state.tabs.map((tab) => <div key={tab.id} role="tabpanel" id={`panel-tabpanel-${tab.id}`} aria-labelledby={`panel-tab-${tab.id}`}
+      className="side-panel-content" hidden={tab.id !== active.id} tabIndex={0}>
+      {tab.kind === 'diff'
+        ? <div className="side-panel-placeholder"><FileDiff /><p>Uncommitted changes, unpushed commits and the branch diff will appear here.</p></div>
+        : <div className="side-panel-placeholder"><SquareTerminal /><p>{tab.title} will open a shell in this session’s folder.</p></div>}
+    </div>)}
+  </section>;
+}

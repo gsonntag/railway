@@ -1,6 +1,8 @@
-import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, CircleCheck, Clock3, Folder, FolderUp, Laptop, MessageSquare, Pencil, Play, Plus, Radio, RotateCw, Server, Square, X } from 'lucide-react';
+import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, CircleCheck, Clock3, FileDiff, Folder, FolderUp, Laptop, MessageSquare, Pencil, Play, Plus, Radio, RotateCw, Server, Square, SquareTerminal, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { SidePanel, emptyPanel, panel, usePanelLayout } from './side-panel';
+import type { PanelState } from './side-panel';
 
 type TurnStatus = 'active' | 'done' | 'error' | 'stopped';
 type LocalTurn = {
@@ -86,6 +88,15 @@ export function LocalApp() {
   const [folderChooser, setFolderChooser] = useState<{ sessionId: string; hostId: string; path: string; listing: RemoteFolderListing | null; error: string; loading: boolean } | null>(null);
   const [auth, setAuth] = useState<{ key: string; status: 'checking' | PiAuthInfo['status']; provider?: string; source?: PiAuthInfo['source'] }>({ key: '', status: 'checking' });
   const sending = useRef(new Set<string>());
+  // The side panel's tabs, per session ID. A session without an entry has no tabs.
+  const [panels, setPanels] = useState<Record<string, PanelState>>({});
+  const panelsRef = useRef(panels);
+  const [panelFocus, setPanelFocus] = useState(0);
+  const chatArea = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const panelLayout = usePanelLayout(chatArea);
+  const panelSheet = useRef(panelLayout.sheet);
+  panelSheet.current = panelLayout.sheet;
   const selected = sessions.find(({ id }) => id === selectedId) ?? sessions[0];
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
@@ -306,14 +317,56 @@ export function LocalApp() {
 
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
-      if (!event.defaultPrevented && !event.isComposing && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'n') {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.key === 'Escape' && panelSheet.current && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+        // Esc closes the panel's sheet, unless a dialog is open over it.
+        const sessionId = selectedRef.current?.id;
+        if (sessionId && panelsRef.current[sessionId]?.open && !document.querySelector('[role="dialog"]')) {
+          event.preventDefault();
+          hidePanel();
+        }
+        return;
+      }
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      const key = event.key.toLowerCase();
+      if (key === 'n') {
         event.preventDefault();
         createSession();
+      } else if (key === 'j') {
+        event.preventDefault();
+        changePanel(panel.addTerminal);
+      } else if (key === '\\' || event.code === 'Backslash') {
+        event.preventDefault();
+        const sessionId = selectedRef.current?.id;
+        if (sessionId && panelsRef.current[sessionId]?.open) hidePanel();
+        else changePanel(panel.toggle);
       }
     };
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
   }, []);
+
+  function updatePanel(sessionId: string, update: (state: PanelState) => PanelState) {
+    panelsRef.current = { ...panelsRef.current, [sessionId]: update(panelsRef.current[sessionId] ?? emptyPanel) };
+    setPanels(panelsRef.current);
+  }
+
+  /** Changes the shown session's panel from a button or shortcut, and moves focus to its active tab. */
+  function changePanel(update: (state: PanelState) => PanelState) {
+    const sessionId = selectedRef.current?.id;
+    if (!sessionId) return;
+    updatePanel(sessionId, update);
+    setPanelFocus((count) => count + 1);
+  }
+
+  /** Hides the panel. Focus inside it goes back to the composer. */
+  function hidePanel() {
+    const sessionId = selectedRef.current?.id;
+    if (!sessionId) return;
+    const hadFocus = Boolean(document.activeElement?.closest('.side-panel'));
+    updatePanel(sessionId, panel.hide);
+    if (hadFocus) requestAnimationFrame(() => composer.current?.focus());
+  }
 
   function createSession() {
     const session = newSession(selectedRef.current?.hostId ? runtimesRef.current[LOCAL]?.models?.[0]?.id ?? '' : selectedRef.current?.modelId || runtimesRef.current[LOCAL]?.models?.[0]?.id || '');
@@ -585,6 +638,9 @@ export function LocalApp() {
   const hostConnecting = remote && selectedHost?.status === 'connecting';
   const editable = !selected.turns.length && !selected.saved;
   const machineName = selectedHost?.label ?? 'This computer';
+  const panelState = panels[selected.id] ?? emptyPanel;
+  const panelOpen = panelState.open && panelState.tabs.length > 0;
+  const activeTab = panelOpen ? panelState.tabs.find(({ id }) => id === panelState.activeId) : undefined;
 
   return <div className="workspace local-workspace" style={{ gridTemplateColumns: '240px minmax(0, 1fr)' }}>
     <aside className="sidebar">
@@ -648,7 +704,8 @@ export function LocalApp() {
       </ul></nav>
       <div className="sidebar-status"><Radio /><span>{localRuntime?.status === 'ready' ? `Pi ${localRuntime.version}` : 'Pi not ready'}</span><span className={`status-dot${localRuntime?.status === 'ready' ? '' : ' is-offline'}`} /></div>
     </aside>
-    <main className="chat local-chat">
+    <div className="chat-area" ref={chatArea}>
+    <main className="chat local-chat" inert={panelOpen && panelLayout.sheet}>
       <header className="session-header">
         <div className="session-heading"><MessageSquare /><h1>{selected.title}</h1></div>
         <div className="context">
@@ -661,6 +718,13 @@ export function LocalApp() {
           <span className="context-divider" />
           <button className="folder-trigger local-folder" title={selected.cwd ?? 'Choose a project folder'} disabled={!editable || hostDown}
             onClick={() => void chooseProject(selected.id)}><Folder /><span>{selected.cwd ? displayPath(selected.cwd) : 'Choose project'}</span><ChevronDown /></button>
+          <span className="context-divider" />
+          <div className="panel-buttons" role="group" aria-label="Side panel">
+            <button type="button" className="panel-button" aria-pressed={activeTab?.kind === 'terminal'} title="Show a terminal (⌘/Ctrl+J opens a new one)"
+              onClick={() => changePanel(panel.showTerminal)}><SquareTerminal /><span>Terminal</span></button>
+            <button type="button" className="panel-button" aria-pressed={activeTab?.kind === 'diff'} title="Show the diff (⌘/Ctrl+\\ shows or hides the panel)"
+              onClick={() => changePanel(panel.showDiff)}><FileDiff /><span>Diff</span></button>
+          </div>
         </div>
       </header>
       {(hostNotice || hostConnecting && selected.notice) ? <div className={`local-banner${hostNotice && selectedHost?.status === 'attention' ? ' is-error' : ''}`} role="status">
@@ -708,7 +772,7 @@ export function LocalApp() {
             </div>
           </li>)}</ol>
         </div>}
-        <textarea aria-label="Message" placeholder={remote ? `Message Pi on ${machineName}…` : 'Message Pi…'} value={selected.draft} rows={2}
+        <textarea ref={composer} aria-label="Message" placeholder={remote ? `Message Pi on ${machineName}…` : 'Message Pi…'} value={selected.draft} rows={2}
           onChange={(event) => updateSession(selected.id, (current) => ({ ...current, draft: event.target.value }))}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || event.altKey) return;
@@ -755,6 +819,10 @@ export function LocalApp() {
       <div className="composer-note"><span><kbd>↵</kbd> {isBusy ? 'send next' : 'send'}</span><span aria-hidden="true">·</span>
         {isBusy && <><span><kbd>Tab</kbd> queue</span><span aria-hidden="true">·</span></>}
         <span><kbd>⌘↵</kbd> new line</span></div>
+    </main>
+    <SidePanel key={selected.id} state={panelState} sessionTitle={selected.title} layout={panelLayout} focusRequest={panelFocus}
+      onChange={(update) => updatePanel(selected.id, update)} onHide={hidePanel} />
+    </div>
       {folderChooser && <div className="folder-chooser-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setFolderChooser(null); }}>
         <div className="folder-chooser" role="dialog" aria-modal="true" aria-label={`Choose a folder on ${hostLabel(folderChooser.hostId)}`}>
           <div className="folder-chooser-header"><Server /><h2>Choose a folder on {hostLabel(folderChooser.hostId)}</h2>
@@ -787,7 +855,6 @@ export function LocalApp() {
             if (result.direction === 'from_host') window.railyard?.inspect().then((info) => setRuntime(LOCAL, info)).catch(() => {});
           }} /> : null;
       })()}
-    </main>
   </div>;
 }
 
