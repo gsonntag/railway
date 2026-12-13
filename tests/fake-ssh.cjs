@@ -350,19 +350,30 @@ const corrupt = (process.env.RAILYARD_FAKE_SSH_CORRUPT === '1' || corruptOnce) &
 // RAILYARD_FAKE_SSH_STDIN_LOG=1 appends what each command (but a relay upload) got on stdin to
 // $RAILYARD_FAKE_SSH_ROOT/ssh-stdin.log, so tests can check what crossed the connection.
 const captureStdin = process.env.RAILYARD_FAKE_SSH_STDIN_LOG === '1' && !command.includes('railyard-upload');
-const piped = corrupt || captureStdin;
-const child = spawn('/bin/sh', ['-c', command], { cwd: home, env, stdio: [piped ? 'pipe' : 'inherit', 'inherit', 'inherit'], detached: true });
+// This machine's shared folders are not the host's: a Mac running the tests has Node.js (and
+// maybe Pi) in /opt/homebrew or /usr/local, where every host check looks. Absolute paths under
+// those two are rewritten to the host's own folder <host>/sys/opt/homebrew and
+// <host>/sys/usr/local (empty, unless a host below fills it), in the remote command and in
+// the script text an `sh -s` command reads from stdin (buffered until stdin ends). Other stdin
+// (uploads, the relay's protocol) passes untouched. The logs keep what Railyard sent.
+const sharedRoot = join(hostDir, 'sys');
+const hideShared = (text) => text.replace(/(?<![\w.~/-])\/(opt\/homebrew|usr\/local)(?![\w.-])/gu, (_, folder) => `${sharedRoot}/${folder}`);
+const rewriteStdin = /^sh -s(?: |$)/u.test(command) && !corrupt;
+const piped = corrupt || captureStdin || rewriteStdin;
+const child = spawn('/bin/sh', ['-c', hideShared(command)], { cwd: home, env, stdio: [piped ? 'pipe' : 'inherit', 'inherit', 'inherit'], detached: true });
 if (piped) {
   let first = true;
   const captured = [];
   child.stdin.on('error', () => {});
   process.stdin.on('data', (chunk) => {
     if (corrupt && first) { chunk = Buffer.from(chunk); chunk[chunk.length - 1] ^= 0xff; first = false; }
-    if (captureStdin) captured.push(chunk);
-    child.stdin.write(chunk);
+    if (captureStdin || rewriteStdin) captured.push(chunk);
+    if (!rewriteStdin) child.stdin.write(chunk);
   });
   process.stdin.on('end', () => {
-    if (captureStdin) fs.appendFileSync(join(root, 'ssh-stdin.log'), `${JSON.stringify({ pid: process.pid, command, stdin: Buffer.concat(captured).toString('utf8') })}\n`);
+    const text = Buffer.concat(captured).toString('utf8');
+    if (captureStdin) fs.appendFileSync(join(root, 'ssh-stdin.log'), `${JSON.stringify({ pid: process.pid, command, stdin: text })}\n`);
+    if (rewriteStdin) child.stdin.write(hideShared(text));
     child.stdin.end();
   });
 }

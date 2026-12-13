@@ -24,7 +24,8 @@ const cache = join(profile, 'sessions');
 // Terminals start the login shell from SHELL, with this HOME, so the prompt is predictable.
 const home = join(root, 'home');
 await Promise.all([mkdir(profile), mkdir(firstProject), mkdir(secondProject), mkdir(home)]);
-await writeFile(join(home, '.bash_profile'), "PS1='$ '\nunset HISTFILE\n");
+// set +H: bash 3.2 (macOS) would history-expand the "!" in `echo $!`.
+await writeFile(join(home, '.bash_profile'), "PS1='$ '\nunset HISTFILE\nset +H\n");
 // git reads only this temporary HOME's config (no system or XDG config), so the user's is untouched.
 await writeFile(join(home, '.gitconfig'), '[user]\n\tname = Smoke Test\n\temail = smoke@example.com\n[init]\n\tdefaultBranch = main\n');
 const gitEnv = { HOME: home, XDG_CONFIG_HOME: join(home, '.config'), GIT_CONFIG_NOSYSTEM: '1' };
@@ -109,7 +110,8 @@ async function checkTerminals(page, folder) {
   await first.click();
   await expect.poll(() => screen(page)).toContain('$');
   // Criterion 1: node-pty loaded in the packaged app, and the login shell runs in the folder.
-  assert.equal(await run(page, 'pwd'), folder);
+  // A long folder path (macOS's temp folder) wraps across rows: joined, as the path has no line breaks.
+  assert.equal((await run(page, 'pwd')).replace(/\n/gu, ''), folder);
   assert.equal(await run(page, 'echo $SHELL'), '/bin/bash');
   assert.equal(await run(page, 'shopt -q login_shell && echo login'), 'login');
   const shell = Number(await run(page, 'echo $$'));

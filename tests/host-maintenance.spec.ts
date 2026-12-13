@@ -104,7 +104,7 @@ test('Pi\'s environment: the fallback is explained, Reload environment fixes it,
   await tools(page).getByRole('button', { name: 'Test Pi' }).click();
   await expect(tools(page).getByRole('status')).toHaveText('Pi answered (Test Model): “Hello! How can I help?”');
   expect(await calls(page)).toEqual([['reloadEnvironment', HOST_ID], ['testPi', HOST_ID], ['testPi', HOST_ID]]);
-  await page.screenshot({ path: 'review/host-tools-850x560-linux.png', caret: 'hide' });
+  await page.screenshot({ path: `review/host-tools-850x560-${process.platform}.png`, caret: 'hide' });
 });
 
 test('Remove Railyard from this host asks first, says ~/.pi is left alone, and does nothing when declined', async ({ page }) => {
@@ -138,5 +138,5 @@ test('a relay that won\'t start shows ✕ with the last lines of relay.log', asy
   const log = step.getByLabel('Last lines of relay.log');
   await expect(log).toContainText('listen EADDRINUSE: address already in use');
   await expect(log).toBeInViewport();
-  await page.screenshot({ path: 'review/relay-stuck-850x560-linux.png', caret: 'hide' });
+  await page.screenshot({ path: `review/relay-stuck-850x560-${process.platform}.png`, caret: 'hide' });
 });

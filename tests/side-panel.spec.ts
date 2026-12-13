@@ -184,7 +184,7 @@ test('at 850 × 560 the panel is a sheet over the chat that Esc closes; at 1280 
   await expect(sidePanel(page).getByRole('button', { name: 'Close panel' })).toBeVisible();
   // The chat under the sheet can't be reached; the sidebar still can.
   expect(await page.locator('main.chat').evaluate((element) => (element as HTMLElement).inert)).toBe(true);
-  await page.screenshot({ path: 'review/side-panel-850x560-linux.png', caret: 'hide' });
+  await page.screenshot({ path: `review/side-panel-850x560-${process.platform}.png`, caret: 'hide' });
 
   await page.keyboard.press('Escape');
   await expect(sidePanel(page)).toHaveCount(0);
@@ -206,7 +206,7 @@ test('at 850 × 560 the panel is a sheet over the chat that Esc closes; at 1280 
   await page.keyboard.press('Escape');
   await expect(sidePanel(page)).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Message' })).toBeInViewport({ ratio: 1 });
-  await page.screenshot({ path: 'review/side-panel-1280x800-linux.png', caret: 'hide' });
+  await page.screenshot({ path: `review/side-panel-1280x800-${process.platform}.png`, caret: 'hide' });
 });
 
 test('keyboard only: tabs, + and close buttons work and have accessible names', async ({ page }) => {

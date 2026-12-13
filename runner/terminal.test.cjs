@@ -14,7 +14,8 @@ function fixture(t, backend) {
   const home = join(root, 'home');
   require('node:fs').mkdirSync(home);
   // A quiet, predictable prompt; history off so nothing typed lands in HOME.
-  writeFileSync(join(home, '.bash_profile'), "PS1='$ '\nunset HISTFILE\n");
+  // set +H: bash 3.2 (macOS) history-expands the "!" in `echo $!`.
+  writeFileSync(join(home, '.bash_profile'), "PS1='$ '\nunset HISTFILE\nset +H\n");
   const output = new Map();
   const exits = new Map();
   const waiters = new Set();
@@ -182,8 +183,9 @@ test('criterion 5: a flood pauses the PTY until the viewer acknowledges, and arr
     emit: (owner, event) => {
       if (event.type !== 'data') return;
       received += event.data.length;
-      const text = tail + event.data;
-      lines += text.split('y\r\n').length - 1;
+      // Without "\r": a macOS terminal sometimes shows a line as "y\r\r\n".
+      const text = (tail + event.data).replace(/\r/gu, '');
+      lines += text.split('y\n').length - 1;
       // Keep the last characters so a line or the marker split across batches still counts.
       tail = text.slice(text.lastIndexOf('\n') + 1).slice(-20);
       if (text.includes('FLOOD-DONE')) finished();
@@ -213,7 +215,7 @@ test('criterion 5: a flood pauses the PTY until the viewer acknowledges, and arr
   const timeout = setTimeout(finished, 60_000);
   await done;
   clearTimeout(timeout);
-  // yes prints "y\n", which the terminal shows as "y\r\n".
+  // yes prints "y\n", which the terminal shows as "y\r\n" (counted without the "\r").
   assert.equal(lines, 25_000_000, `every line arrived (${received} characters)`);
   assert.ok(maxInFlight <= HIGH_WATER + 64 * 1024 + 4096, `never more than the window in flight (${maxInFlight})`);
 });
@@ -369,8 +371,9 @@ test('script backend: a flood pauses at the high-water mark and arrives complete
     emit: (owner, event) => {
       if (event.type !== 'data') return;
       received += event.data.length;
-      const text = tail + event.data;
-      lines += text.split('y\r\n').length - 1;
+      // Without "\r": a macOS terminal sometimes shows a line as "y\r\r\n".
+      const text = (tail + event.data).replace(/\r/gu, '');
+      lines += text.split('y\n').length - 1;
       tail = text.slice(text.lastIndexOf('\n') + 1).slice(-20);
       if (text.includes('FLOOD-DONE')) finished();
       if (acking) setImmediate(() => service.ack(owner, event.terminalId, event.data.length));

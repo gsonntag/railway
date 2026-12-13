@@ -213,7 +213,6 @@ test('H6.1: each explain-only case has its own message', async (t) => {
     'me@relaystuck': ['relay_start', 'relay_start', /did not start, even after a second try/u],
     'me@damaged-twice': ['checksum', 'relay_install', /damaged in transfer twice/u],
   };
-  if (['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((path) => fs.existsSync(path))) { delete cases['me@nospace']; delete cases['me@nonode-riscv']; }
   // A relay folder that is a link (to a folder of the user's): never used or changed.
   await host('me@relaylink').run('true', '');
   const elsewhere = join(ctx.fixture.home('relaylink'), 'elsewhere');

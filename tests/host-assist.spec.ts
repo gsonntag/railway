@@ -155,7 +155,7 @@ test('a refused key: the button opens ssh-copy-id in a terminal tab, shown exact
   await expect(panel(page).locator('.xterm-rows')).toContainText("dev-box's password:");
   expect((await bridge(page)).calls).toEqual([['openFix', HOST_ID, 'copy_ssh_key', true]]);
   expect((await bridge(page)).inputs, 'Railyard typed nothing').toEqual([]);
-  await page.screenshot({ path: 'review/assisted-fix-850x560-linux.png', caret: 'hide' });
+  await page.screenshot({ path: `review/assisted-fix-850x560-${process.platform}.png`, caret: 'hide' });
 
   // The user types the password; only that reaches the terminal.
   await panel(page).locator('.xterm-helper-textarea').focus();

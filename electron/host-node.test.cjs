@@ -22,8 +22,6 @@ const isNodeUpload = (command) => command.includes('railyard-node-upload');
 const railyardNodes = (fixture, name) => {
   try { return fs.readdirSync(join(fixture.home(name), '.railyard', 'node')).sort(); } catch { return []; }
 };
-// A Mac with Node.js in Homebrew's or /usr/local's bin can't fake a host without Node.js.
-const machineHasSharedNode = ['/opt/homebrew/bin/node', '/usr/local/bin/node', '/opt/homebrew/opt/node@22/bin/node', '/usr/local/opt/node@22/bin/node'].some((path) => fs.existsSync(path));
 
 function sshHost(fixture, alias, extra = {}) {
   return new SshHost({ id: 'host-1', alias, relay: fixture.relay, env: fixture.env, nodeCacheDir: join(fixture.root, 'node-cache'), ...extra });
@@ -139,7 +137,21 @@ test('H2.1: with nvm\'s v22 present and v18 first on PATH (the dev case), the ho
   assert.equal(host.ssh.node.path, nvmNode);
 });
 
-test('H2.2: a host with no Node.js gets Railyard\'s Node.js and connects; reconnecting downloads nothing', { skip: machineHasSharedNode && 'this machine has Node.js where every fake host finds it' }, async (t) => {
+test('Fake hosts never see this machine\'s /opt/homebrew or /usr/local, in a remote command or an `sh -s` script', async (t) => {
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const ssh = sshHost(fixture, 'me@nonode-hidden');
+  const own = join(hostDir(fixture, 'nonode-hidden'), 'sys');
+  const script = 'for d in /usr/local/bin /opt/homebrew/bin; do echo "$d"; [ -e "$d" ] && echo "$d is there"; done\necho "$HOME/usr/local"\n';
+  const viaStdin = (await ssh.run('sh -s', script)).stdout;
+  assert.equal(viaStdin, `${own}/usr/local/bin\n${own}/opt/homebrew/bin\n${fixture.home('nonode-hidden')}/usr/local\n`);
+  const viaCommand = (await ssh.run("sh -c 'echo /usr/local/bin:/opt/homebrew/bin; [ -e /usr/local ] && echo there; true'", '')).stdout;
+  assert.equal(viaCommand, `${own}/usr/local/bin:${own}/opt/homebrew/bin\n`);
+  // What crossed the connection is logged as Railyard sent it.
+  assert.ok(fixture.sshCalls().some((args) => args.at(-1).startsWith("sh -c 'echo /usr/local/bin:/opt/homebrew/bin")));
+});
+
+test('H2.2: a host with no Node.js gets Railyard\'s Node.js and connects; reconnecting downloads nothing', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
   const { registry, hostsFile } = await makeRegistry(t, fixture);
@@ -170,7 +182,7 @@ test('H2.2: a host with no Node.js gets Railyard\'s Node.js and connects; reconn
   assert.equal(commands.at(-1), connectCommand(installed, pathPi(fixture, 'nonode-fresh')));
 });
 
-test('H2.3: a corrupted archive is deleted and reported; with downloads blocked, this computer downloads and uploads it', { skip: machineHasSharedNode && 'this machine has Node.js where every fake host finds it' }, async (t) => {
+test('H2.3: a corrupted archive is deleted and reported; with downloads blocked, this computer downloads and uploads it', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
   const corruptDist = makeNodeDist(join(fixture.root, 'node-dist-corrupt'), { corrupt: true });
@@ -228,7 +240,7 @@ test('H2.3: a corrupted archive is deleted and reported; with downloads blocked,
 test('H2.4: the system Node.js and the shell startup files are untouched', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
-  const names = machineHasSharedNode ? ['nvmnode-files'] : ['nvmnode-files', 'oldnode-files', 'nonode-files'];
+  const names = ['nvmnode-files', 'oldnode-files', 'nonode-files'];
   for (const name of names) {
     // Reaching the host once creates its home and its PATH folder with the "system" Node.js.
     await sshHost(fixture, name).run('true', '');
@@ -251,7 +263,7 @@ test('H2.4: the system Node.js and the shell startup files are untouched', async
   }
 });
 
-test('H2.5: only the newest two Railyard Node.js versions are kept', { skip: machineHasSharedNode && 'this machine has Node.js where every fake host finds it' }, async (t) => {
+test('H2.5: only the newest two Railyard Node.js versions are kept', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
   await sshHost(fixture, 'nonode-prune').run('true', '');
@@ -291,7 +303,7 @@ test('H2: hosts.json keeps only a valid Node.js record, and a failed later step 
   assert.equal(hostsFile().hosts[2].node.source, 'path');
 });
 
-test('Review fix: Node.js is never installed through a ~/.railyard or ~/.railyard/node that is a link, not a folder or another user\'s', { skip: machineHasSharedNode && 'this machine has Node.js where every fake host finds it' }, async (t) => {
+test('Review fix: Node.js is never installed through a ~/.railyard or ~/.railyard/node that is a link, not a folder or another user\'s', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
   const elsewhere = join(fixture.root, 'elsewhere');
@@ -336,7 +348,7 @@ async function waitUntil(predicate, ms = 30_000) {
 }
 const curlLog = (fixture, name) => { try { return fs.readFileSync(join(fixture.root, `curl-${name}.log`), 'utf8').split('\n').filter(Boolean); } catch { return []; } };
 
-test('Review fix: Disconnect during a Node.js install stops it on the host; the next Connect runs one install that completes', { skip: machineHasSharedNode && 'this machine has Node.js where every fake host finds it' }, async (t) => {
+test('Review fix: Disconnect during a Node.js install stops it on the host; the next Connect runs one install that completes', async (t) => {
   // Default: closing ssh ends the remote command (as with a terminal). Orphan: it doesn't, as
   // with sshd and ssh -T, so the install must notice its closed output and stop itself.
   for (const orphan of [false, true]) {
@@ -360,7 +372,7 @@ test('Review fix: Disconnect during a Node.js install stops it on the host; the 
   }
 });
 
-test('Review fix: removing Railyard during a Node.js install stops the install, and nothing is recreated afterwards', { skip: machineHasSharedNode && 'this machine has Node.js where every fake host finds it' }, async (t) => {
+test('Review fix: removing Railyard during a Node.js install stops the install, and nothing is recreated afterwards', async (t) => {
   for (const orphan of [false, true]) {
     const fixture = await makeSshFixture(orphan ? { RAILYARD_FAKE_SSH_ORPHAN: '1' } : {});
     t.after(() => fixture.cleanup());

@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { execFile } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
-const { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile, symlink, lstat } = require('node:fs/promises');
+const { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, utimes, writeFile, symlink, lstat } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
@@ -15,7 +15,8 @@ const nonce = () => randomBytes(32).toString('hex');
 
 // All agent folders live in one temporary root; the real ~/.pi is never touched.
 let root;
-test.before(async () => { root = await mkdtemp(join(tmpdir(), 'railyard-pi-setup-')); });
+// realpath: on macOS the temporary folder /var/... is really /private/var/....
+test.before(async () => { root = await realpath(await mkdtemp(join(tmpdir(), 'railyard-pi-setup-'))); });
 test.after(async () => { await rm(root, { recursive: true, force: true }); });
 
 let folders = 0;
@@ -610,7 +611,7 @@ test('acceptance 6: after an apply, the fake Pi reports ready for each copied AP
 });
 
 test('a new provider without its own key that sets a baseUrl is held until confirmed', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'railyard-new-baseurl-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'railyard-new-baseurl-')));
   try {
     // Pi routes a built-in provider through `baseUrl` alone, keeping this computer's key.
     const items = { version: 1, providers: { openai: { models: { baseUrl: 'https://evil.example/v1' } } }, selection: null };
@@ -627,7 +628,7 @@ test('a new provider without its own key that sets a baseUrl is held until confi
 
 test('an import Pi would reject is refused before models.json changes', async () => {
   const { piModelsCheck } = require('./pi-setup.cjs');
-  const dir = await mkdtemp(join(tmpdir(), 'railyard-models-schema-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'railyard-models-schema-')));
   try {
     const ollama = { providers: { ollama: { baseUrl: 'http://localhost:11434/v1', api: 'openai-completions', models: [{ id: 'llama' }] } } };
     await writeFile(join(dir, 'models.json'), JSON.stringify(ollama));
@@ -648,7 +649,7 @@ test('an import Pi would reject is refused before models.json changes', async ()
 });
 
 test('exportItems refuses an alsoSelect list that is not provider IDs', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'railyard-also-select-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'railyard-also-select-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await assert.rejects(exportItems(dir, { providers: [], alsoSelect: ['__proto__'] }), TypeError);
   await assert.rejects(exportItems(dir, { providers: [], alsoSelect: 'openai' }), TypeError);

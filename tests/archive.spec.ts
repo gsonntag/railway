@@ -275,7 +275,7 @@ test('keyboard only with accessible names; the layout at 850×560 with 30 archiv
   await expect(page.getByRole('button', { name: 'Undo' })).toBeInViewport();
   await toggle(page).scrollIntoViewIfNeeded();
   await page.mouse.move(0, 0);
-  await page.screenshot({ path: 'review/archive-850x560-linux.png', caret: 'hide' });
+  await page.screenshot({ path: `review/archive-850x560-${process.platform}.png`, caret: 'hide' });
 
   await nav(page).getByRole('button', { name: 'Unarchive all' }).focus();
   await page.keyboard.press('Enter');

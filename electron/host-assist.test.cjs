@@ -245,8 +245,10 @@ test('H5: Pi account sign-in and git are assisted with the recorded Pi and the h
   await assert.rejects(registry.assistedCommand(added.id, 'install_git'), /doesn't need this fix/u);
   const plain = await registry.add('me@plain-h5', 'Plain');
   assert.equal(plain.status, 'connected');
-  const release = fs.readFileSync('/etc/os-release', 'utf8');
-  if (/^ID(?:_LIKE)?=.*(?:ubuntu|debian)/mu.test(release)) {
+  // The fake host is this machine, so its OS is this machine's.
+  if (process.platform === 'darwin') {
+    assert.equal((await registry.assistedCommand(plain.id, 'install_git')).display, `${T} me@plain-h5 xcode-select --install`);
+  } else if (/^ID(?:_LIKE)?=.*(?:ubuntu|debian)/mu.test(fs.readFileSync('/etc/os-release', 'utf8'))) {
     assert.equal((await registry.assistedCommand(plain.id, 'install_git')).display, `${T} me@plain-h5 sudo apt-get install git`);
   }
   await assert.rejects(registry.assistedCommand(plain.id, 'copy_ssh_key'), /doesn't need this fix/u);

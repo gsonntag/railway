@@ -208,7 +208,7 @@ test('a step with a one-click fix shows ⚠ and its button, reachable by keyboar
     expect(box!.x + box!.width).toBeLessThanOrEqual(850);
     expect(box!.y + box!.height).toBeLessThanOrEqual(560);
   }
-  await page.screenshot({ path: 'review/host-checklist-850x560-linux.png', caret: 'hide' });
+  await page.screenshot({ path: `review/host-checklist-850x560-${process.platform}.png`, caret: 'hide' });
 
   // The passed checks open from the keyboard too.
   await passed.focus();
@@ -294,7 +294,7 @@ test('an unknown host key: the button says what happens, shows the fingerprint t
   const trust = group.getByRole('button', { name: 'Trust and connect' });
   const decline = group.getByRole('button', { name: 'Don’t trust' });
   await fitsOnScreen(page, [group.getByText(FINGERPRINT, { exact: true }), trust, decline]);
-  await page.screenshot({ path: 'review/host-key-850x560-linux.png', caret: 'hide' });
+  await page.screenshot({ path: `review/host-key-850x560-${process.platform}.png`, caret: 'hide' });
 
   await decline.click();
   await expect(group).toBeHidden();

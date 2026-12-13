@@ -31,8 +31,6 @@ test('H1.1: every R4.5 case gives its own message, unchanged, on the right step'
     'foreign-owner': ['foreign_folder', 'relay_files', 'failed'],
     nosignin: ['pi_signin', 'pi_signin', 'action'],
   };
-  // As in R4.5: a Mac with Node in Homebrew's or /usr/local's bin cannot fake a host without Node.
-  if (['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((path) => fs.existsSync(path))) delete cases.nospace;
   const messages = new Set();
   for (const [name, [code, stepId, status]] of Object.entries(cases)) {
     const alias = `me@${name}`;
@@ -161,7 +159,6 @@ test('H1.3: running only the checks leaves every fixture host\'s files byte-iden
     'refused-key': { host_key: 'ok', sign_in: 'action' },
     unreachable: { reach: 'failed', host_key: 'pending' },
   };
-  if (['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((path) => fs.existsSync(path))) for (const name of ['nonode', 'oldnode', 'nodl', 'nospace']) delete expected[name];
   for (const name of names) {
     const alias = `me@${name}`;
     // Give each reachable host a home with the files a real one has: shell startup files, a

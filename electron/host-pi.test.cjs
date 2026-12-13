@@ -23,8 +23,6 @@ const piOps = (commands) => commands.map((command) => / - (busy|install|update-n
 const railyardPi = (fixture, name) => join(fixture.home(name), '.railyard', 'pi', FIXTURE_PI, 'node_modules', '.bin', 'pi');
 const readVersion = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).version;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// A Mac with Node.js in Homebrew's or /usr/local's bin can't fake a host without Node.js.
-const machineHasSharedNode = ['/opt/homebrew/bin/node', '/usr/local/bin/node', '/opt/homebrew/opt/node@22/bin/node', '/usr/local/opt/node@22/bin/node'].some((path) => fs.existsSync(path));
 // The same for Pi: the host check always looks in Homebrew's and /usr/local's bin.
 const machineHasSharedPi = ['/opt/homebrew/bin/pi', '/usr/local/bin/pi'].some((path) => fs.existsSync(path));
 
@@ -368,7 +366,7 @@ test('H3.4: a supported Pi anywhere in the search list is used as is', { skip: m
   }
   // A Pi that runs only with Node.js on PATH ("#!/usr/bin/env node") on a host without any:
   // after Railyard's Node.js is installed, the Pi step looks again and finds it works.
-  if (!machineHasSharedNode) {
+  {
     const ssh = sshHost(fixture, 'dev@nonode-envpi');
     const result = await ssh.connect();
     ssh.close();

@@ -496,7 +496,7 @@ test('layout at 850 × 560 (sheet) and 1280 × 800, and a long title truncates b
   await page.keyboard.type('Use three for b');
   await expect(page.locator('.side-panel')).toHaveClass(/is-sheet/u);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(850);
-  await page.screenshot({ path: 'review/diff-850x560-linux.png', caret: 'hide' });
+  await page.screenshot({ path: `review/diff-850x560-${process.platform}.png`, caret: 'hide' });
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await expect(page.locator('.side-panel')).not.toHaveClass(/is-sheet/u);
@@ -513,7 +513,7 @@ test('layout at 850 × 560 (sheet) and 1280 × 800, and a long title truncates b
   expect(geometry.ellipsis).toBe('ellipsis');
   await page.getByRole('separator', { name: 'Side panel width' }).press('Home');
   await page.getByRole('textbox', { name: 'Commit message' }).focus();
-  await page.screenshot({ path: 'review/diff-1280x800-linux.png', caret: 'hide' });
+  await page.screenshot({ path: `review/diff-1280x800-${process.platform}.png`, caret: 'hide' });
 });
 
 test('Let AI write it fills the box, the edited text is what gets committed', async ({ page }) => {

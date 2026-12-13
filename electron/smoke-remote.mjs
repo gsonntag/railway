@@ -88,7 +88,10 @@ async function quit() {
 
 const sshCalls = async () => { try { return (await readFile(sshLog, 'utf8')).trim().split('\n').filter(Boolean).length; } catch { return 0; } };
 const relayEvents = async (sessionId) => (await readFile(join(relayDir, 'sessions', sessionId, 'events.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
-const sshChildren = (pid) => { try { return execFileSync('pgrep', ['-a', '-P', String(pid)], { encoding: 'utf8' }).split('\n').filter((line) => /ssh/u.test(line)); } catch { return []; } };
+// The ssh processes Railyard started, by process ID. pgrep -f matches the whole command line on
+// both procps (Linux) and macOS; macOS has no -a, and procps' -l prints only the name ("node"
+// for the fake ssh script).
+const sshChildren = (pid) => { try { return execFileSync('pgrep', ['-f', '-P', String(pid), 'ssh'], { encoding: 'utf8' }).split('\n').filter((line) => line.trim()); } catch { return []; } };
 // The session list's rows (not the Archive buttons beside them, nor the Archived section).
 const rows = (page) => page.getByRole('navigation', { name: 'Local sessions' }).locator('.local-session-list .session-row');
 // A1: the Archived section's toggle, and hashes of files archiving must leave alone.
@@ -386,7 +389,8 @@ try {
   const hostWork = join(hostHome, 'work');
   const hostOrigin = join(hostHome, 'origin.git');
   await writeFile(join(hostHome, '.gitconfig'), '[user]\n\tname = Host User\n\temail = host@example.com\n[init]\n\tdefaultBranch = main\n');
-  await writeFile(join(hostHome, '.bash_profile'), "PS1='$ '\nunset HISTFILE\n");
+  // set +H: bash 3.2 (macOS) would history-expand a "!".
+  await writeFile(join(hostHome, '.bash_profile'), "PS1='$ '\nunset HISTFILE\nset +H\n");
   const hostGit = (cwd, ...args) => execFileSync('git', args, { cwd, env: { ...process.env, HOME: hostHome, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   hostGit(hostHome, 'init', '-q', '--bare', hostOrigin);
   hostGit(hostWork, 'init', '-q');
@@ -405,8 +409,9 @@ try {
   // The shell's first prompt arrives even though it is printed while the terminal starts.
   await expect.poll(() => screen(page), { timeout: 20_000 }).toContain('$');
   // Criterion 1: the shell runs on the host, in the session's folder.
-  assert.equal(await run(page, 'pwd'), hostWork);
-  assert.equal(await run(page, 'echo "$HOME"'), hostHome);
+  // A long folder path (macOS's temp folder) wraps across rows: joined, as the path has no line breaks.
+  assert.equal((await run(page, 'pwd')).replace(/\n/gu, ''), hostWork);
+  assert.equal((await run(page, 'echo "$HOME"')).replace(/\n/gu, ''), hostHome);
   assert.ok(Number(await run(page, 'tput cols')) > 20);
   // Criterion 2: quit with a counter running; relaunch, and the tab is back, still counting.
   await page.keyboard.type('for i in $(seq 1000); do echo "tick-$i"; sleep 1; done');
