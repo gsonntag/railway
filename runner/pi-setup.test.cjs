@@ -653,3 +653,8 @@ test('exportItems refuses an alsoSelect list that is not provider IDs', async (t
   await assert.rejects(exportItems(dir, { providers: [], alsoSelect: ['__proto__'] }), TypeError);
   await assert.rejects(exportItems(dir, { providers: [], alsoSelect: 'openai' }), TypeError);
 });
+
+test('agentDir reads a file:// PI_CODING_AGENT_DIR the way Pi does', () => {
+  assert.equal(agentDir({ PI_CODING_AGENT_DIR: 'file:///srv/pi%20agent' }, '/home/u'), '/srv/pi agent');
+  assert.equal(agentDir({ PI_CODING_AGENT_DIR: '~/pi' }, '/home/u'), '/home/u/pi');
+});

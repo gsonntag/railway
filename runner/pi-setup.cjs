@@ -17,6 +17,7 @@ const { createHmac, randomBytes } = require('node:crypto');
 const { chmod, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } = require('node:fs/promises');
 const { homedir } = require('node:os');
 const { basename, dirname, join, resolve } = require('node:path');
+const { fileURLToPath } = require('node:url');
 
 const SUMMARY_VERSION = 1;
 const FILES = { auth: 'auth.json', models: 'models.json', settings: 'settings.json' };
@@ -38,6 +39,8 @@ function agentDir(env = process.env, home = homedir()) {
   if (!configured) return join(home, '.pi', 'agent');
   if (configured === '~') return home;
   if (configured.startsWith('~/')) return join(home, configured.slice(2));
+  // Pi turns a file:// URL into a path (and fails on one it can't convert, as this does).
+  if (/^file:\/\//u.test(configured)) return resolve(fileURLToPath(configured));
   return resolve(configured);
 }
 
