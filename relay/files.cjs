@@ -33,4 +33,29 @@ function createLogger(path, maxBytes = LOG_MAX_BYTES) {
   };
 }
 
-module.exports = { relayPaths, secureFolder, createLogger, InsecureFolderError, LOG_MAX_BYTES };
+// The daemon's stdout and stderr are relay.log as it was when the daemon started. After any
+// relay process rotates the log, point them at the new relay.log so output never keeps going
+// to relay.log.1. POSIX open() returns the lowest free descriptor, so closing 1 and opening
+// gives 1 back; if something else took it meanwhile, the new descriptor is closed again and
+// the next call retries. Descriptors that are not the rotated log are left alone.
+function followLog(path) {
+  let target;
+  try { target = fs.statSync(path); } catch { return; }
+  for (const fd of [1, 2]) {
+    let current = null;
+    try { current = fs.fstatSync(fd); } catch {}
+    if (current) {
+      if (!current.isFile() || (current.ino === target.ino && current.dev === target.dev)) continue;
+      let rotated;
+      try { rotated = fs.statSync(`${path}.1`); } catch { continue; }
+      if (current.ino !== rotated.ino || current.dev !== rotated.dev) continue;
+      try { fs.closeSync(fd); } catch { continue; }
+    }
+    try {
+      const opened = fs.openSync(path, 'a', 0o600);
+      if (opened !== fd) fs.closeSync(opened);
+    } catch {}
+  }
+}
+
+module.exports = { followLog, relayPaths, secureFolder, createLogger, InsecureFolderError, LOG_MAX_BYTES };

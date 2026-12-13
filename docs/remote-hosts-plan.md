@@ -317,7 +317,7 @@ Every commit passed `npm run typecheck`, `npm test` and `npm run test:browser`. 
 - `RAILYARD_SSH_CONFIG` (passed to `ssh -F`) was added for tests and advanced use.
 - The host check and the relay launcher add common user install folders (Pi's bin, `~/.local/bin`, Homebrew and others) to `PATH`, because non-interactive SSH often lacks them.
 - A host is disconnected after a short grace period once none of its sessions is open or working and the user has not connected it by hand.
-- Rotating `relay.log` leaves the running daemon's inherited standard streams on the rotated file; the relay's own log lines go to the new file.
+- After `relay.log` rotates, the daemon moves its standard output and error to the new file the next time it logs (fixed after review; at first they stayed on the rotated file).
 - The fake Pi gained streamed chunks, a session-file stand-in (only when `RAILYARD_FAKE_SESSION_FILES=1`), and protection so a stopped turn's output cannot leak into the next one.
 - R7 includes a fix to R5 code: the idle disconnect after a catch-up was scheduled while the catch-up still counted as running, so an auto-reconnected host never let go.
 - The `saved-sessions` review fixes announced during this work (Pi exit forgetting the session, `closedByRailyard`, the newer-index rule, `realpath` in `smoke.mjs`, fake Pi crash and accept delay) were not on the remote when checked. Only the session ID rule was matched here (`relay/protocol.cjs`), and `smoke-remote.mjs` uses `realpath`. The Pi-exit and `closedByRailyard` changes must be ported into `runner/pi-runner.cjs` when that branch is merged, since `LocalServer` now delegates to it.

@@ -7,7 +7,7 @@ const { dirname, isAbsolute, join } = require('node:path');
 const { PiRunner, canonicalDirectory, sessionTitle } = require('../runner/pi-runner.cjs');
 const { PROTOCOL_VERSION, LineReader, RequestError, parseRequest, settledState } = require('./protocol.cjs');
 const { SessionLog } = require('./session-log.cjs');
-const { relayPaths, secureFolder, createLogger } = require('./files.cjs');
+const { followLog, relayPaths, secureFolder, createLogger } = require('./files.cjs');
 const { RELAY_VERSION } = require('./version.cjs');
 const { loginPolicy } = require('./system.cjs');
 
@@ -46,12 +46,14 @@ class RelayRunner extends PiRunner {
 }
 
 class RelayDaemon {
-  constructor({ home, env = process.env, idleExitMs, piIdleMs, onExit = (code) => process.exit(code) } = {}) {
+  constructor({ home, env = process.env, idleExitMs, piIdleMs, followStdio = false, onExit = (code) => process.exit(code) } = {}) {
     this.paths = relayPaths(home);
     this.idleExitMs = idleExitMs ?? envMs('RAILYARD_RELAY_IDLE_EXIT_MS', 30 * MINUTE);
     this.piIdleMs = piIdleMs ?? envMs('RAILYARD_RELAY_PI_IDLE_MS', 15 * MINUTE);
     this.onExit = onExit;
-    this.log = createLogger(this.paths.log);
+    const write = createLogger(this.paths.log);
+    // Run as the daemon process, its stdout and stderr follow relay.log across rotations.
+    this.log = followStdio ? (message) => { write(message); followLog(this.paths.log); } : write;
     this.sessionLog = new SessionLog(this.paths.sessions);
     this.runner = new RelayRunner({ env, emit: (event) => this.onRunnerEvent(event) }, this.sessionLog);
     this.clients = new Set();

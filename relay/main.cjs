@@ -15,7 +15,7 @@ async function main(argv, script) {
   }
   if (command === 'daemon') {
     const { RelayDaemon } = require('./daemon.cjs');
-    const daemon = new RelayDaemon();
+    const daemon = new RelayDaemon({ followStdio: true });
     process.on('SIGTERM', () => daemon.shutdown('SIGTERM'));
     process.on('SIGINT', () => daemon.shutdown('SIGINT'));
     process.on('SIGHUP', () => {});

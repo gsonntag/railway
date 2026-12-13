@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
@@ -86,4 +86,40 @@ test('the daemon, and Pi under it, get only an allowlisted environment', async (
     for (const name of ['SSH_AUTH_SOCK', 'SSH_CONNECTION', 'DISPLAY', 'SOME_SECRET_TOKEN']) assert.ok(!envNames.includes(name), `${name} does not reach Pi`);
     for (const name of ['PATH', 'HOME']) assert.ok(envNames.includes(name), `${name} reaches Pi`);
   }
+});
+
+test('after relay.log rotates, the daemon’s stdout and stderr go to the new relay.log', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const relayDir = join(fixture.home, '.railyard', 'relay');
+  fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(join(fixture.home, '.railyard'), 0o700);
+  const logPath = join(relayDir, 'relay.log');
+  const trigger = join(fixture.root, 'write-now');
+  const preload = join(fixture.root, 'output.cjs');
+  fs.writeFileSync(preload, `const fs = require('node:fs');
+const timer = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(trigger)})) return;
+  clearInterval(timer);
+  process.stdout.write('STDOUT-AFTER-ROTATION\\n');
+  process.stderr.write('STDERR-AFTER-ROTATION\\n');
+}, 50);
+timer.unref();\n`);
+  // Started as connect starts it: detached, standard streams appended to relay.log.
+  const out = fs.openSync(logPath, 'a', 0o600);
+  const daemon = spawn(process.execPath, ['--require', preload, fixture.script, 'daemon'], { env: fixture.env(), stdio: ['ignore', out, out], detached: true });
+  fs.closeSync(out);
+  fixture.track(daemon.pid);
+  await waitFor(() => fs.existsSync(join(relayDir, 'relay.sock')));
+
+  // Rotation, as any relay process does it when the log passes its limit.
+  fs.renameSync(logPath, `${logPath}.1`);
+  const connection = await connectLocal(fixture);
+  t.after(connection.close);
+  assert.equal(connection.hello.pid, daemon.pid);
+  fs.writeFileSync(trigger, '');
+  await waitFor(() => fs.existsSync(logPath) && /STDERR-AFTER-ROTATION/u.test(fs.readFileSync(logPath, 'utf8')), { message: 'output lands in the current relay.log' });
+  assert.match(fs.readFileSync(logPath, 'utf8'), /STDOUT-AFTER-ROTATION/u);
+  assert.doesNotMatch(fs.readFileSync(`${logPath}.1`, 'utf8'), /AFTER-ROTATION/u);
+  assert.equal((fs.statSync(logPath).mode & 0o777), 0o600);
 });
