@@ -67,7 +67,7 @@ try {
   await setFolderDialogResult(firstProject);
   await page.getByRole('button', { name: 'Choose project folder' }).click();
   const message = page.getByRole('textbox', { name: 'Message', exact: true });
-  await expect(page.getByText('Pi can read, edit, and run commands', { exact: false })).toBeVisible();
+  await expect(page.getByText('Pi is ready to work in', { exact: false })).toBeVisible();
   await message.fill('Write the first fixture');
   await page.keyboard.press('Enter');
   await expect(page.getByText('Fake Pi completed: Write the first fixture (turn 1)')).toBeVisible();

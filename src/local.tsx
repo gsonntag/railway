@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, CircleCheck, Clock3, Folder, Laptop, MessageSquare, Pencil, Play, Plus, Radio, ShieldAlert, Square } from 'lucide-react';
+import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, CircleCheck, Clock3, Folder, Laptop, MessageSquare, Pencil, Play, Plus, Radio, Square } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
 type TurnStatus = 'active' | 'done' | 'error' | 'stopped';
@@ -240,7 +240,7 @@ export function LocalApp() {
     const turn: LocalTurn = {
       id: newId(), prompt, modelId: session.modelId,
       modelName: runtime.models?.find(({ id }) => id === session.modelId)?.name ?? session.modelId,
-      effort: session.effort || 'medium', text: '', activity: 'Starting Pi…', status: 'active',
+      effort: session.effort || 'medium', text: '', activity: 'Working…', status: 'active',
     };
     if (!session.cwd) {
       updateSession(session.id, (current) => ({ ...current, notice: 'Choose a project folder before sending a message.' }));
@@ -353,7 +353,6 @@ export function LocalApp() {
             onClick={() => void chooseProject(selected.id)}><Folder /><span>{selected.cwd ? displayPath(selected.cwd) : 'Choose project'}</span><ChevronDown /></button>
         </div>
       </header>
-      <div className="trust-notice"><ShieldAlert /><span>Pi can read, edit, and run commands in this project as your user. The folder is not a sandbox.</span></div>
       {selected.notice && <div className={`local-banner${selected.phase === 'failed' ? ' is-error' : ''}`} role="status">{selected.notice}</div>}
       {runtime.status !== 'ready' && <div className="runtime-banner" role="status"><strong>{runtime.status === 'missing' ? 'Install Pi to start a local session.' : runtime.status === 'no-models' ? 'No Pi models are scoped.' : runtime.status === 'unsupported' ? 'Pi needs attention.' : 'Looking for Pi…'}</strong><span>{runtime.message}</span></div>}
       <div className={`transcript${selected.turns.length === 0 ? ' is-empty' : ''}`} role="region" aria-label="Conversation" tabIndex={selected.turns.length ? 0 : undefined}>
@@ -367,7 +366,7 @@ export function LocalApp() {
             <div className="user-message"><div className="message-meta"><span>You</span>{turn.delivery && <small className="simulated-tag">{turn.delivery === 'next' ? 'Next' : 'Queued'}</small>}<small>{turn.modelName} · {turn.effort}</small></div>
               <div className="prompt">{turn.prompt}</div></div>
             <div className="assistant-message"><div className="assistant-avatar"><Laptop /></div><div className="response">
-              <div className="message-meta"><span>Pi</span>{turn.status === 'done' && <small className="simulated-tag"><Check /> Complete</small>}</div>
+              <div className="message-meta"><span>Pi</span></div>
               <div className="activity" role={turn.status === 'active' ? 'status' : undefined}>
                 {turn.status === 'done' ? <CircleCheck /> : turn.status === 'active' ? <span className="pending-dot" /> : <span className="status-mark">{turn.status === 'error' ? '!' : 'Ⅱ'}</span>}
                 {turn.status === 'active' ? turn.activity : turn.status === 'error' ? 'This response did not finish.' : turn.status === 'stopped' ? 'Stopped' : 'Completed'}

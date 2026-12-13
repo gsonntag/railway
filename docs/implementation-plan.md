@@ -68,6 +68,7 @@ Extend the existing Forge packaging and desktop smoke scripts to the native host
 - The installed Pi 1.9.1 CLI was exercised without making a model request: RPC model discovery returned the three models in Pi's current scope, and a selected scoped model returned five thinking levels. No real provider request or account sign-in was tested.
 - Ubuntu x64: the Electron package was cross-built on macOS and its Linux executable and bundled application files were inspected. The app has **not** been launched on Ubuntu; native Ubuntu smoke verification is still needed.
 - Automated checks on macOS: type-check, local-runner and workspace-state tests, browser-preview tests, production build, and packaged Electron smoke all passed.
+- Follow-up UI changes after first use: the in-app trust banner was removed at the user's request (the README still states that the project folder is not a sandbox); a reply's progress line says "Working…" instead of "Starting Pi…", because Pi starts only once per session; and the duplicate "Complete" badge was removed. A real Pi request through the local backend (GPT-6.2 Sol via an Azure API key, thinking level low) edited a file in a throwaway project and answered a context-dependent follow-up.
 
 ## References
 

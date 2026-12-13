@@ -165,7 +165,7 @@ select option { background: #24262b; color: var(--text); }
   :root { --gutter: 19px; }
   .session-header { padding-inline: 15px; }
   .response { max-width: 100%; }
-  .trust-notice, .runtime-banner, .local-banner { padding-inline: 15px; }
+  .runtime-banner, .local-banner { padding-inline: 15px; }
   .credential-status span { max-width: 105px; }
 }
 @media (max-height: 625px) {
@@ -178,8 +178,6 @@ select option { background: #24262b; color: var(--text); }
 .local-chat .session-header { min-height: 54px; }
 .local-folder { max-width: min(35vw, 340px); }
 .local-folder:disabled { cursor: default; opacity: .8; }
-.trust-notice { display: flex; align-items: center; gap: 7px; min-height: 34px; flex: none; padding: 6px 19px; color: #c4bda9; background: #29271f; border-bottom: 1px solid #39352a; font-size: 11px; line-height: 1.4; }
-.trust-notice svg { width: 14px; height: 14px; color: #d4c49c; }
 .runtime-banner, .local-banner { flex: none; display: flex; align-items: baseline; gap: 8px; padding: 8px 19px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 11px; line-height: 1.45; }
 .runtime-banner strong { color: var(--text); white-space: nowrap; }
 .local-banner { color: #d5c896; background: #29271f; }
