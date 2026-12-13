@@ -270,7 +270,8 @@ test('a relay log shorter than the saved cursor is rebuilt from the start', asyn
   const settledTurns = () => readRelayLog().filter((record) => record.event.type === 'settled').length;
   for (const [index, message] of ['First turn', 'Second turn'].entries()) {
     await ctx.registry.prompt({ sessionId, turnId: `turn-${index + 1}`, message, modelId: MODEL, thinkingLevel: 'low' });
-    await waitFor(() => settledTurns() === index + 1 && ctx.store.get(sessionId).state === 'idle');
+    // Wait for the turn's last event (its state change), not just its settlement.
+    await waitFor(() => settledTurns() === index + 1 && readRelayLog().at(-1).event.type === 'state' && ctx.store.remoteCursor(sessionId) === readRelayLog().at(-1).seq);
   }
   const cursor = ctx.store.remoteCursor(sessionId);
   assert.equal(cursor, readRelayLog().at(-1).seq);
