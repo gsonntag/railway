@@ -3,6 +3,7 @@
 // a fixed script sent over stdin with no values at all; the relay's answers are checked here
 // field by field, since the host is not trusted.
 const { cleanErrorMessage } = require('../relay/protocol.cjs');
+const { RAILYARD_SESSION } = require('./host-node.cjs');
 
 // ---- Relay folder ----------------------------------------------------------------------
 
@@ -100,7 +101,10 @@ function checkTestPi(value) {
 // ~/.railyard: the relay, Railyard's Node.js and Railyard's Pi. Refuses a ~/.railyard that is a
 // symbolic link, not a folder, or not the user's. Only a process whose command line is the
 // relay daemon's is signalled. ~/.pi is never touched: rm -rf does not follow links.
-// Prints result=<ok|missing|link|notdir|foreign|running|failed>.
+// Holds the host's setup lock (electron/host-node.cjs RAILYARD_SESSION), so an install still
+// running there (from another computer, or one that hasn't noticed its connection closed) ends
+// before anything is deleted and can't put files back afterwards.
+// Prints result=<ok|missing|link|notdir|foreign|running|busy|failed>.
 const REMOVE_SCRIPT = `
 d="$HOME/.railyard"
 if [ -L "$d" ]; then echo "result=link"; exit 0; fi
@@ -109,6 +113,11 @@ if [ ! -d "$d" ]; then echo "result=notdir"; exit 0; fi
 set -f
 set -- $(ls -ldn "$d" 2>/dev/null)
 [ "$3" = "$(id -u)" ] || { echo "result=foreign"; exit 0; }
+set +f
+${RAILYARD_SESSION}
+railyard_watch
+railyard_lock
+set -f
 r="$d/relay"
 if [ -d "$r" ] && [ ! -L "$r" ] && [ -f "$r/relay.pid" ] && [ ! -L "$r/relay.pid" ]; then
   pid=; IFS= read -r pid < "$r/relay.pid" 2>/dev/null
@@ -136,6 +145,7 @@ function removeFailure(result, label) {
     notdir: `~/.railyard on ${label} is not a folder, so Railyard deleted nothing there. Check what it is, then remove it yourself if it is Railyard's.`,
     foreign: `~/.railyard on ${label} belongs to another user, which can mean someone tampered with it. Railyard deleted nothing there. Check who owns it (ls -ld ~/.railyard) before you remove it.`,
     running: `The relay on ${label} did not stop, so Railyard deleted nothing there. Retry in a moment.`,
+    busy: `A Railyard setup is still running on ${label} (from another computer, or a connection that just closed), so Railyard deleted nothing there. Retry in a minute.`,
     failed: `Railyard stopped the relay on ${label} but could not delete all of ~/.railyard there. Check that folder's permissions, then retry.`,
   };
   return failures[result] ?? `Railyard could not remove itself from ${label}. Check that "ssh ${label}" works in a terminal, then retry.`;

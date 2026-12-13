@@ -199,9 +199,14 @@ function unsafeFolder(alias, values) {
   return new HostError(`${dir} on ${alias} is not a folder (it is a link or a file), so Railyard won't install anything there or change it. Move it out of the way there, then retry.`, 'not_folder');
 }
 
+// The host's setup lock was held by a live process for a minute (another computer's Railyard,
+// or an install that hasn't yet noticed its connection closed).
+const setupBusy = (alias) => new HostError(`Setup is already running for ${alias}, from another Railyard or a connection that just closed. Wait a minute, then retry.`, 'setup_busy');
+
 const factsOf = (values) => ({ os: values.os, osVersion: values.osVersion, arch: values.arch, node: values.node, pi: values.pi, relay: values.relay });
 const lines = (stdout, key, max = 40) => String(stdout).split('\n').map((line) => new RegExp(`^${key}=(.{1,2200})$`, 'u').exec(line.trim())?.[1]).filter(Boolean).slice(0, max);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const HOST_LOCKS = new Map();
 
 class SshHost extends EventEmitter {
   // relay: { source, version, sha256 } of the bundled relay.
@@ -229,27 +234,70 @@ class SshHost extends EventEmitter {
     this.recordedPi = recordedPi;
     // The Pi the relay runs: { path, version, source, onPath, installed, updated, from }.
     this.pi = null;
+    // The ssh processes of run() still going.
+    this.runs = new Set();
+  }
+
+  cancelledError() {
+    return new HostError(`Connecting to ${this.alias} was cancelled.`, 'cancelled');
+  }
+
+  // One setup, install or removal at a time per host in this process (hosts by ID, else alias),
+  // whichever SshHost runs it. Others wait their turn. The host keeps its own lock too.
+  async withHostLock(fn) {
+    const key = this.id ?? this.alias;
+    const previous = HOST_LOCKS.get(key) ?? Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const mine = previous.then(() => gate);
+    HOST_LOCKS.set(key, mine);
+    await previous;
+    try {
+      if (this.cancelled) throw this.cancelledError();
+      return await fn();
+    } finally {
+      release();
+      if (HOST_LOCKS.get(key) === mine) HOST_LOCKS.delete(key);
+    }
   }
 
   // Runs one remote command with `input` on stdin. stdout is kept up to `maxStdout` bytes;
   // `truncated` says whether there was more.
+  // Each run's ssh is tracked until it ends, so cancel() and close() stop it: killing ssh
+  // closes the session, and the host-side install scripts stop when their output closes
+  // (RAILYARD_SESSION in electron/host-node.cjs).
   run(remoteCommand, input, timeout = CHECK_TIMEOUT_MS, maxStdout = 65_536) {
+    if (this.cancelled) return Promise.reject(this.cancelledError());
     return new Promise((resolve, reject) => {
       const child = spawn(this.sshPath, sshArgs(this.alias, remoteCommand, this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(this.env), windowsHide: true });
+      this.runs.add(child);
+      child.stop = () => {
+        clearTimeout(timer);
+        child.kill('SIGTERM');
+        child.stdout.destroy();
+        child.stderr.destroy();
+        reject(this.cancelledError());
+      };
       const chunks = [];
       let size = 0;
       let truncated = false;
       let stderr = '';
-      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new HostError(`${this.alias} did not answer in time. Check that "ssh ${this.alias}" works in a terminal, then retry.`, 'timeout')); }, timeout);
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        child.stdout.destroy();
+        child.stderr.destroy();
+        reject(new HostError(`${this.alias} did not answer in time. Check that "ssh ${this.alias}" works in a terminal, then retry.`, 'timeout'));
+      }, timeout);
       child.stdout.on('data', (chunk) => {
         if (size + chunk.length > maxStdout) { truncated = true; chunk = chunk.subarray(0, Math.max(0, maxStdout - size)); }
         size += chunk.length;
         if (chunk.length) chunks.push(chunk);
       });
       child.stderr.on('data', (chunk) => { if (stderr.length < 65_536) stderr += chunk; });
-      child.on('error', () => { clearTimeout(timer); reject(new HostError('Railyard could not run ssh. Install OpenSSH on this computer, then retry.', 'no_ssh')); });
+      child.on('error', () => { clearTimeout(timer); this.runs.delete(child); reject(new HostError('Railyard could not run ssh. Install OpenSSH on this computer, then retry.', 'no_ssh')); });
       child.on('close', (code) => {
         clearTimeout(timer);
+        this.runs.delete(child);
         if (code === 255) reject(sshFailure(this.alias, stderr));
         else resolve({ code, stdout: Buffer.concat(chunks).toString('utf8'), truncated });
       });
@@ -327,6 +375,7 @@ class SshHost extends EventEmitter {
       result = await install('uploaded');
     }
     if (result.result === 'unsafe') throw unsafeFolder(this.alias, result);
+    if (result.result === 'busy') throw setupBusy(this.alias);
     if (result.result === 'checksum') {
       throw new HostError(uploaded
         ? `The Node.js archive copied to ${this.alias} was damaged in transfer and was deleted. Retry to copy it again.`
@@ -375,7 +424,7 @@ class SshHost extends EventEmitter {
     if (choice.update) {
       await this.waitForIdlePi(onWait, stopIfCancelled);
       const updated = await this.updatePi(choice.update, choice.release).catch((error) => {
-        if (['cancelled', 'not_folder', 'foreign_folder'].includes(error?.code)) throw error;
+        if (['cancelled', 'not_folder', 'foreign_folder', 'setup_busy'].includes(error?.code)) throw error;
         return null;
       });
       if (updated) return updated;
@@ -406,6 +455,7 @@ class SshHost extends EventEmitter {
     const { stdout } = await this.run(command, piHostInput(candidate.kind === 'managed' ? null : { packageJson: release.packageJson, packageLock: release.packageLock }), PI_INSTALL_TIMEOUT_MS);
     const result = parseKeyValues(stdout);
     if (result.result === 'unsafe') throw unsafeFolder(this.alias, result);
+    if (result.result === 'busy') throw setupBusy(this.alias);
     if (result.result !== 'ok' || !isSupportedVersion(result.version ?? '')) return null;
     this.pi = { path: candidate.path, version: result.version, source: candidate.kind, onPath: candidate.onPath, updated: true, from: candidate.version };
     this.facts = { ...this.facts, pi: this.pi.version, piPath: this.pi.path };
@@ -423,6 +473,7 @@ class SshHost extends EventEmitter {
       space: [`${this.alias} ran out of disk space while installing Pi. Free some space in your home folder there, then retry.`, 'pi_space'],
     };
     if (result.result === 'unsafe') throw unsafeFolder(this.alias, result);
+    if (result.result === 'busy') throw setupBusy(this.alias);
     if (failures[result.result]) throw new HostError(...failures[result.result]);
     if (result.result !== 'ok' || !validPiPath(result.path)) {
       throw new HostError(`Railyard could not install Pi ${plan.version} in ~/.railyard/pi on ${this.alias}. Check that your home folder there is writable, then retry.`, 'pi_install');
@@ -498,10 +549,11 @@ class SshHost extends EventEmitter {
   // { removed: true, existed } or throws a HostError saying why nothing was removed.
   async removeRailyard() {
     this.close();
-    const { stdout } = await this.run('sh -s', maintenance.REMOVE_SCRIPT, 60_000);
+    // The host's lock may make it wait up to a minute for an install still running there.
+    const { stdout } = await this.withHostLock(() => this.run('sh -s', maintenance.REMOVE_SCRIPT, 120_000));
     const result = parseKeyValues(stdout).result;
     if (result === 'ok' || result === 'missing') return { removed: true, existed: result === 'ok' };
-    throw new HostError(maintenance.removeFailure(result, this.alias), `remove_${['link', 'notdir', 'foreign', 'running', 'failed'].includes(result) ? result : 'failed'}`);
+    throw new HostError(maintenance.removeFailure(result, this.alias), `remove_${['link', 'notdir', 'foreign', 'running', 'busy', 'failed'].includes(result) ? result : 'failed'}`);
   }
 
   // H6, over the open relay connection: how Pi's environment was resolved, resolving it again,
@@ -692,10 +744,10 @@ class SshHost extends EventEmitter {
   // Checks the host and installs the relay once per SshHost, without opening the relay
   // connection, so it works while Pi on the host is not signed in or has no models.
   prepareRelay() {
-    this.prepared ??= (async () => {
+    this.prepared ??= this.withHostLock(async () => {
       await this.check();
       await this.install();
-    })().catch((error) => {
+    }).catch((error) => {
       this.prepared = null;
       throw error;
     });
@@ -735,7 +787,7 @@ class SshHost extends EventEmitter {
     // cancel() during a connect stops it at the next step instead of opening the relay anyway.
     const stopIfCancelled = () => { if (this.cancelled) throw new HostError(`Connecting to ${this.alias} was cancelled.`, 'cancelled'); };
     const { runSetup } = require('./host-setup.cjs');
-    const result = await runSetup(this, { stopIfCancelled, onProgress: (steps) => this.emit('setup', steps) });
+    const result = await this.withHostLock(() => runSetup(this, { stopIfCancelled, onProgress: (steps) => this.emit('setup', steps) }));
     // H6: whether Pi got the login shell's environment (only the status, never the variables).
     const environment = await this.environmentStatus().catch(() => null);
     return { uploaded: result.uploaded, hello: result.hello, facts: this.facts, runtime: result.runtime, steps: result.steps, node: this.node, pi: this.pi, environment };
@@ -758,7 +810,7 @@ class SshHost extends EventEmitter {
         const hello = await this.open();
         if (this.pi && Array.isArray(hello?.features) && hello.features.includes('use_pi')) {
           await this.request('use_pi', { path: this.pi.path, reload: Boolean(this.pi.updated) }, CHECK_TIMEOUT_MS).catch(() => {
-            this.close();
+            this.closeRelay();
             throw new HostError(`The relay on ${this.alias} could not switch to Pi ${this.pi.version} at ${this.pi.path}. Retry to connect again.`, 'pi_switch');
           });
         }
@@ -796,7 +848,7 @@ class SshHost extends EventEmitter {
   }
 
   open() {
-    this.close();
+    this.closeRelay();
     const child = spawn(this.sshPath, sshArgs(this.alias, connectCommand(this.nodePath(), this.piPath()), this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(this.env), windowsHide: true });
     let stderr = '';
     child.stderr.on('data', (chunk) => { if (stderr.length < 65_536) stderr += chunk; });
@@ -829,7 +881,7 @@ class SshHost extends EventEmitter {
       return hello;
     }, async (error) => {
       await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 2_000))]);
-      this.close();
+      this.closeRelay();
       if (exitCode === 255) throw sshFailure(this.alias, stderr);
       throw this.relayFailure(error);
     });
@@ -871,7 +923,15 @@ class SshHost extends EventEmitter {
     this.close();
   }
 
+  // Closes the relay connection and stops every ssh command still running (an install
+  // included: it stops on the host too).
   close() {
+    for (const run of [...this.runs]) run.stop();
+    this.runs.clear();
+    this.closeRelay();
+  }
+
+  closeRelay() {
     const { child, client } = this;
     this.client = null;
     this.child = null;

@@ -325,3 +325,88 @@ test('Review fix: Node.js is never installed through a ~/.railyard or ~/.railyar
     if (name.endsWith('file')) assert.equal(fs.readFileSync(join(home, ...(name === 'nonode-topfile' ? ['.railyard'] : ['.railyard', 'node'])), 'utf8'), 'mine\n');
   }
 });
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitUntil(predicate, ms = 30_000) {
+  const deadline = Date.now() + ms;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('Timed out');
+    await sleep(50);
+  }
+}
+const curlLog = (fixture, name) => { try { return fs.readFileSync(join(fixture.root, `curl-${name}.log`), 'utf8').split('\n').filter(Boolean); } catch { return []; } };
+
+test('Review fix: Disconnect during a Node.js install stops it on the host; the next Connect runs one install that completes', { skip: machineHasSharedNode && 'this machine has Node.js where every fake host finds it' }, async (t) => {
+  // Default: closing ssh ends the remote command (as with a terminal). Orphan: it doesn't, as
+  // with sshd and ssh -T, so the install must notice its closed output and stop itself.
+  for (const orphan of [false, true]) {
+    const fixture = await makeSshFixture(orphan ? { RAILYARD_FAKE_SSH_ORPHAN: '1' } : {});
+    t.after(() => fixture.cleanup());
+    const { registry } = await makeRegistry(t, fixture);
+    const name = `nonode-slow-${orphan ? 'orphan' : 'hangup'}`;
+    const adding = registry.add(`dev@${name}`, 'Slow');
+    await waitUntil(() => curlLog(fixture, name).includes('start'));
+    const id = registry.list().find((host) => host.alias === `dev@${name}`).id;
+    registry.disconnect(id);
+    const info = await registry.connect(id);
+    await adding;
+    assert.equal(info.status, 'connected', `${name}: ${info.message}`);
+    // Long enough for anything the first install left running to finish.
+    await sleep(5_000);
+    assert.deepEqual(curlLog(fixture, name).filter((line) => line === 'end'), ['end'], `${name}: only one install ran to the end`);
+    assert.deepEqual(railyardNodes(fixture, name), [FIXTURE_VERSION], `${name}: no archive, unpack folder or lock left`);
+    assert.deepEqual(fs.readdirSync(join(fixture.home(name), '.railyard')).sort(), ['node', 'relay'], name);
+    registry.disconnect(id);
+  }
+});
+
+test('Review fix: removing Railyard during a Node.js install stops the install, and nothing is recreated afterwards', { skip: machineHasSharedNode && 'this machine has Node.js where every fake host finds it' }, async (t) => {
+  for (const orphan of [false, true]) {
+    const fixture = await makeSshFixture(orphan ? { RAILYARD_FAKE_SSH_ORPHAN: '1' } : {});
+    t.after(() => fixture.cleanup());
+    const { registry } = await makeRegistry(t, fixture);
+    const name = `nonode-slow-remove-${orphan ? 'orphan' : 'hangup'}`;
+    const adding = registry.add(`dev@${name}`, 'Slow');
+    await waitUntil(() => curlLog(fixture, name).includes('start'));
+    const id = registry.list().find((host) => host.alias === `dev@${name}`).id;
+    const removed = await registry.removeRailyard(id, { confirm: true });
+    await adding;
+    assert.equal(removed.code, 'removed', `${name}: ${removed.message}`);
+    await sleep(5_000);
+    assert.equal(fs.existsSync(join(fixture.home(name), '.railyard')), false, `${name}: nothing recreated`);
+    assert.deepEqual(curlLog(fixture, name).filter((line) => line === 'end'), [], `${name}: the install never finished`);
+  }
+});
+
+test('Review fix: one setup at a time per host, on the host too: a live lock holder makes an install wait, then report busy; a dead one\'s lock is taken over', async (t) => {
+  const { execFileSync, spawn } = require('node:child_process');
+  const { NODE_INSTALL_SCRIPT } = require('./host-node.cjs');
+  const { piHostInput, piRelease } = require('./host-pi.cjs');
+  const { makePiDist } = require('../tests/ssh-helpers.cjs');
+  const root = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-lock-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  const lock = join(home, '.railyard', '.setup.lock');
+  fs.mkdirSync(lock, { recursive: true, mode: 0o700 });
+  const holder = spawn('sleep', ['30'], { stdio: 'ignore' });
+  t.after(() => holder.kill('SIGKILL'));
+  fs.writeFileSync(join(lock, 'pid'), String(holder.pid));
+  const env = { HOME: home, PATH: process.env.PATH, RAILYARD_SETUP_LOCK_WAIT_S: '1' };
+  const node = (op) => execFileSync('sh', ['-s', '--', op, 'v22.99.0', 'node-v22.99.0-linux-x64.tar.xz', '0'.repeat(64), 'file:///nonexistent/node-v22.99.0-linux-x64.tar.xz'], { input: NODE_INSTALL_SCRIPT, env, encoding: 'utf8' });
+  const release = piRelease({ RAILYARD_TEST_PI_DIST: makePiDist(join(root, 'pi-dist')) });
+  const pi = () => execFileSync(process.execPath, ['-', 'install', Buffer.from(JSON.stringify({ node: process.execPath, version: release.version, packageSha256: release.packageSha256, lockSha256: release.lockSha256, remove: [] })).toString('base64url')],
+    { input: piHostInput({ packageJson: release.packageJson, packageLock: release.packageLock }), env, encoding: 'utf8' });
+  assert.match(node('download'), /^result=busy$/mu);
+  assert.match(pi(), /^result=busy$/mu);
+  assert.equal(fs.readFileSync(join(lock, 'pid'), 'utf8'), String(holder.pid), 'the holder keeps its lock');
+  assert.deepEqual(fs.readdirSync(join(home, '.railyard')).sort(), ['.setup.lock'], 'nothing else touched');
+  // The holder is gone: its lock is stale and taken over, then released.
+  holder.kill('SIGKILL');
+  await new Promise((resolve) => holder.once('exit', resolve));
+  assert.match(node('download'), /^result=download$/mu);
+  assert.equal(fs.existsSync(lock), false, 'released');
+  fs.mkdirSync(lock);
+  fs.writeFileSync(join(lock, 'pid'), String(holder.pid));
+  assert.match(pi(), /^result=ok$/mu);
+  assert.equal(fs.existsSync(lock), false, 'released');
+});

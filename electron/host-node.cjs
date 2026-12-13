@@ -89,17 +89,54 @@ const RAILYARD_DIR_GUARD = 'railyard_dir() { if [ ! -e "$1" ] && [ ! -L "$1" ]; 
   + 'if [ -L "$1" ]; then k=link; elif [ ! -d "$1" ]; then k=notdir; else set -f; set -- "$1" "$2" $(ls -ldn "$1" 2>/dev/null); set +f; '
   + '[ "$5" = "$(id -u)" ] && return 0; k=foreign; fi; echo "result=unsafe"; echo "unsafe=$k"; echo "unsafeDir=$2"; exit 0; }';
 
+// Shell, for scripts that change Railyard's files on a host (installs, removal). Defines:
+//   railyard_watch  ends this ssh session's work when the connection is gone. sshd without a
+//                   terminal (ssh -T) does not stop a command when the client goes away, so a
+//                   background loop writes an empty line every second (the key=value reader
+//                   skips them); once the output is closed, the write fails and it sends TERM to
+//                   the session's process group (everything this command started).
+//   railyard_lock   one setup at a time per host, across connections and computers: the folder
+//                   ~/.railyard/.setup.lock holding its owner's process ID. A live owner is waited
+//                   for (up to RAILYARD_SETUP_LOCK_WAIT_S, default 60 s), then result=busy; a dead
+//                   one's lock is taken over. Released on exit.
+// Call railyard_lock only once ~/.railyard is checked (railyard_dir).
+const RAILYARD_SESSION = `
+railyard_watcher=; railyard_locked=
+trap 'if [ -n "$railyard_watcher" ]; then kill "$railyard_watcher" 2>/dev/null; fi; if [ -n "$railyard_locked" ]; then rm -rf "$railyard_locked"; fi' EXIT
+trap 'exit 1' HUP INT TERM PIPE
+railyard_watch() {
+  ( trap - TERM; while sleep 1; do (printf '\\n') 2>/dev/null || break; done; kill -TERM 0 2>/dev/null ) &
+  railyard_watcher=$!
+}
+railyard_lock() {
+  l="$HOME/.railyard/.setup.lock"; w=0
+  while ! mkdir -m 700 "$l" 2>/dev/null; do
+    p=; IFS= read -r p < "$l/pid" 2>/dev/null
+    case "$p" in ''|*[!0-9]*) p= ;; esac
+    if [ -n "$p" ] && [ "$p" -gt 1 ] && kill -0 "$p" 2>/dev/null; then :
+    elif [ -n "$p" ] || [ "$w" -ge 3 ]; then rm -rf "$l"; continue; fi
+    w=$((w + 1)); [ "$w" -le "\${RAILYARD_SETUP_LOCK_WAIT_S:-60}" ] || { echo "result=busy"; exit 0; }
+    sleep 1
+  done
+  echo "$$" > "$l/pid"; railyard_locked=$l
+}
+`;
+
 // Sent on stdin to `sh -s -- <mode> <version> <archive> <sha256> <url> [old versions...]`.
 // mode "download": fetch the archive on the host. mode "uploaded": this computer has uploaded
 // it already. Checks the SHA-256 (deleting the archive on a mismatch), unpacks it next to the
 // others, checks that its node runs and prints the pinned version, moves it into place and
-// removes the old versions named. Prints result=<ok|nodl|download|checksum|unpack|broken|failed|unsafe>.
+// removes the old versions named, holding the host's setup lock. Prints
+// result=<ok|nodl|download|checksum|unpack|broken|failed|unsafe|busy>.
 const NODE_INSTALL_SCRIPT = `
 umask 077
 mode=$1; version=$2; file=$3; expected=$4; url=$5; shift 5
 base="$HOME/.railyard/node"; archive="$base/.$file.partial"; tmp="$base/.unpack-$version-$$"
 ${RAILYARD_DIR_GUARD}
+${RAILYARD_SESSION}
 railyard_dir "$HOME/.railyard" .railyard
+railyard_watch
+railyard_lock
 railyard_dir "$base" .railyard/node
 chmod 700 "$HOME/.railyard" "$base" 2>/dev/null
 rm -rf "$base"/.unpack-*
@@ -335,7 +372,7 @@ function relayCommand(nodePath, extraPath, args, piPath = null) {
 }
 
 module.exports = {
-  RAILYARD_DIR_GUARD,
+  RAILYARD_DIR_GUARD, RAILYARD_SESSION,
   NODE_RELEASE, NODE_CHECK_SCRIPT, NODE_INSTALL_SCRIPT, NODE_UPLOAD_COMMAND, NODE_INSTALL_TIMEOUT_MS, NODE_SPACE_NEEDED_KB, MIN_NODE,
   nodeRelease, selectNode, nodeInstallPlan, checkNodeBuild, localArchive, describeNode, relayCommand, validNodePath, parseVersion, compareVersions, VERSION_PATTERN,
 };

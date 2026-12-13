@@ -293,7 +293,41 @@ function railyardDir(dir, name) {
   out({ result: 'unsafe', unsafe: kind, unsafeDir: name });
   return false;
 }
-const railyardPiDir = () => railyardDir(path.dirname(base), '.railyard') && railyardDir(base, '.railyard/pi');
+// The host's setup lock and the watch for a closed connection, as RAILYARD_SESSION in
+// electron/host-node.cjs does them for shell scripts (same folder, same process ID file).
+let lockDir = null;
+let watcher = null;
+function lock() {
+  const dir = path.join(home, '.railyard', '.setup.lock');
+  const wait = Number(process.env.RAILYARD_SETUP_LOCK_WAIT_S) > 0 ? Number(process.env.RAILYARD_SETUP_LOCK_WAIT_S) : 60;
+  for (let waited = 0; ;) {
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+      fs.writeFileSync(path.join(dir, 'pid'), String(process.pid));
+      lockDir = dir;
+      return true;
+    } catch (error) { if (error.code !== 'EEXIST') throw error; }
+    let pid = 0;
+    try { const text = fs.readFileSync(path.join(dir, 'pid'), 'utf8').trim(); if (/^\d{1,10}$/u.test(text)) pid = Number(text); } catch {}
+    let alive = false;
+    if (pid > 1) { try { process.kill(pid, 0); alive = true; } catch (error) { alive = error.code === 'EPERM'; } }
+    if (!alive && (pid || waited >= 3)) { fs.rmSync(dir, { recursive: true, force: true }); continue; }
+    if (++waited > wait) { out({ result: 'busy' }); return false; }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+  }
+}
+function watch() {
+  // A shell beside this process writes an empty line every second; when the connection is
+  // gone that fails, and it sends TERM to the session's process group (this Node.js and npm).
+  watcher = require('node:child_process').spawn('/bin/sh', ['-c', "trap - TERM; while sleep 1; do (printf '\\n') 2>/dev/null || break; done; kill -TERM 0 2>/dev/null"], { stdio: ['ignore', 'inherit', 'ignore'] });
+  watcher.unref();
+}
+process.on('exit', () => {
+  try { watcher?.kill('SIGKILL'); } catch {}
+  if (lockDir) fs.rmSync(lockDir, { recursive: true, force: true });
+});
+for (const signal of ['SIGTERM', 'SIGHUP', 'SIGINT']) process.on(signal, () => process.exit(1));
+const railyardPiDir = () => railyardDir(path.dirname(base), '.railyard') && lock() && railyardDir(base, '.railyard/pi');
 const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 const sri = (data) => 'sha512-' + crypto.createHash('sha512').update(data).digest('base64');
 
@@ -423,6 +457,7 @@ function updateNpm() {
 }
 
 function updateManaged() {
+  if (!railyardDir(path.dirname(base), '.railyard') || !lock()) return;
   const result = spawnSync(args.pi, ['update', '--self'], { stdio: ['ignore', 'ignore', 'ignore'], timeout: 9 * 60000, env: { ...process.env, PATH: nodeFirst() } });
   const version = piVersion(args.pi);
   out({ result: result.status === 0 && version ? 'ok' : 'failed', version });
@@ -430,9 +465,9 @@ function updateManaged() {
 
 try {
   if (op === 'busy') busy();
-  else if (op === 'install') install();
-  else if (op === 'update-npm') updateNpm();
-  else if (op === 'update-managed') updateManaged();
+  else if (op === 'install') { watch(); install(); }
+  else if (op === 'update-npm') { watch(); updateNpm(); }
+  else if (op === 'update-managed') { watch(); updateManaged(); }
   else out({ result: 'failed' });
 } catch {
   out({ result: 'failed' });

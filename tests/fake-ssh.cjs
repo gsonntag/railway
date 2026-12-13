@@ -33,6 +33,7 @@
 // Hosts without any Node.js (Pi there is a standalone stand-in that doesn't need one on PATH):
 //   nonode*       downloads with curl            nodl*      no curl or wget
 //   noinet*       curl fails (no internet)       nospace*   10 MB free in the home folder
+//   nonode-slow*  curl takes 3 s more and logs start/end to $RAILYARD_FAKE_SSH_ROOT/curl-<name>.log
 // Pi (H3). Railyard's own Pi installs from RAILYARD_TEST_PI_DIST (tests/ssh-helpers.cjs makePiDist):
 //   oldpi-npm*    the `dev` case with Pi 1.0.4 installed by npm: v18 first on PATH, nvm's
 //                 v22.22.2 with the npm global Pi (and an npm) in its prefix, not on PATH
@@ -268,6 +269,12 @@ for (const tool of ['sh', 'bash', 'cat', 'tail', 'mkdir', 'mv', 'rm', 'ln', 'chm
   ...(name.startsWith('nodl') || name.startsWith('noinet') ? [] : ['curl'])]) {
   for (const dir of ['/usr/bin', '/bin']) if (fs.existsSync(join(dir, tool))) { link(join(dir, tool), tool); break; }
 }
+// nonode-slow*: curl takes 3 s more, and logs "start" and "end" to $RAILYARD_FAKE_SSH_ROOT/curl-<name>.log.
+if (name.startsWith('nonode-slow')) {
+  const realCurl = ['/usr/bin/curl', '/bin/curl'].find((path) => fs.existsSync(path));
+  try { if (fs.lstatSync(join(bin, 'curl')).isSymbolicLink()) fs.unlinkSync(join(bin, 'curl')); } catch {}
+  script(join(bin, 'curl'), `#!/bin/sh\necho start >> '${join(root, `curl-${name}.log`)}'\nsleep 3\n'${realCurl}' "$@"; s=$?\necho end >> '${join(root, `curl-${name}.log`)}'\nexit $s\n`);
+}
 if (name.startsWith('noinet')) script(join(bin, 'curl'), '#!/bin/sh\necho "curl: (6) Could not resolve host: nodejs.org" >&2\nexit 6\n');
 if (lowSpace) script(join(bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/sda1 1000000 989760 10240 99% /"\n');
 if (name.startsWith('oldnode')) {
@@ -359,8 +366,13 @@ if (piped) {
     child.stdin.end();
   });
 }
-// Closing the connection ends the remote command, as sshd does.
-const hangUp = () => { try { process.kill(-child.pid, 'SIGHUP'); } catch {} try { process.kill(-child.pid, 'SIGKILL'); } catch {} process.exit(255); };
+// Closing the connection ends the remote command, as sshd does with a terminal. With
+// RAILYARD_FAKE_SSH_ORPHAN=1 it doesn't, as sshd without one (ssh -T): the remote command keeps
+// running and only finds out when it next writes to its closed output.
+const hangUp = () => {
+  if (process.env.RAILYARD_FAKE_SSH_ORPHAN !== '1') { try { process.kill(-child.pid, 'SIGHUP'); } catch {} try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
+  process.exit(255);
+};
 process.on('SIGTERM', hangUp);
 process.on('SIGINT', hangUp);
 child.on('exit', (code, signal) => process.exit(code ?? (signal ? 255 : 0)));
