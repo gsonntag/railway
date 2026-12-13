@@ -4,7 +4,7 @@ import { FileDiff, PanelRightClose, Plus, SquareTerminal, X } from 'lucide-react
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import { TerminalView, closeTerminal, terminalBusy, useUnseenOutput } from './terminal-view';
-import { DiffTab } from './diff-view';
+import { DiffTab, bridgeMessageWriter } from './diff-view';
 
 export type PanelTab = { id: string; kind: 'diff' | 'terminal'; title: string };
 export type PanelState = { open: boolean; tabs: PanelTab[]; activeId: string | null; terminals: number };
@@ -241,7 +241,7 @@ export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settl
     {state.tabs.map((tab) => <div key={tab.id} role="tabpanel" id={`panel-tabpanel-${tab.id}`} aria-labelledby={`panel-tab-${tab.id}`}
       className="side-panel-content" hidden={tab.id !== active.id} tabIndex={0}>
       {tab.kind === 'diff'
-        ? <DiffTab sessionId={sessionId} visible={tab.id === active.id} ready={ready} remote={remote} settled={settled} />
+        ? <DiffTab sessionId={sessionId} visible={tab.id === active.id} ready={ready} remote={remote} settled={settled} writeMessage={remote ? undefined : bridgeMessageWriter()} />
         : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote} ready={ready} />}
     </div>)}
     {confirming && <div className="side-panel-confirm" role="alertdialog" aria-modal="true" aria-labelledby="side-panel-confirm-title" aria-describedby="side-panel-confirm-text"

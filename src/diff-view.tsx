@@ -19,6 +19,24 @@ const drafts = new Map<string, string>();
 /** The hook for "Let AI write it" (T5): resolves to a message for the session's uncommitted diff. */
 export type CommitMessageWriter = (sessionId: string, signal: AbortSignal) => Promise<string>;
 
+/** "Let AI write it" through the app's bridge, or undefined when the bridge has no such call. */
+export function bridgeMessageWriter(): CommitMessageWriter | undefined {
+  const git = window.railyard?.git;
+  if (!git?.commitMessage || !git.cancelCommitMessage) return undefined;
+  const { commitMessage, cancelCommitMessage } = git;
+  return async (sessionId, signal) => {
+    const requestId = crypto.randomUUID();
+    const cancel = () => { void cancelCommitMessage(requestId).catch(() => {}); };
+    if (signal.aborted) throw new Error('Cancelled.');
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      return (await commitMessage(sessionId, requestId)).message;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
+  };
+}
+
 type ViewState = { data: GitDiff | null; error: string };
 const emptyViews = (): Record<GitView, ViewState> => ({ uncommitted: { data: null, error: '' }, unpushed: { data: null, error: '' }, branch: { data: null, error: '' } });
 const STATUS_LETTERS: Record<GitDiffFile['status'], string> = { added: 'A', modified: 'M', deleted: 'D', renamed: 'R', copied: 'C', typechange: 'T', unmerged: 'U', unknown: '?' };
@@ -316,7 +334,7 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
           {generating && <button type="button" className="diff-action" onClick={() => generating.abort()}>Cancel</button>}
         </div>
         <textarea ref={messageBox} aria-label="Commit message" placeholder="Describe the change" rows={4} value={message}
-          disabled={committing} onChange={(event) => updateMessage(event.target.value)}
+          disabled={committing} readOnly={Boolean(generating)} onChange={(event) => updateMessage(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void commit(); }
           }} />

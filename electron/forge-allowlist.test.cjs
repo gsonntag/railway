@@ -39,7 +39,7 @@ function packaged(path) {
 
 test('every file the packaged app loads is in the forge allowlist', () => {
   const files = [...new Set([...requiredFiles([packageJson.main, 'electron/preload.cjs']), ...RUNTIME_FILES])];
-  for (const expected of ['electron/main.cjs', 'electron/hosts.cjs', 'electron/ssh-host.cjs', 'electron/terminal-handlers.cjs', 'runner/pi-runner.cjs', 'runner/terminal.cjs', 'relay/client.cjs', 'relay/protocol.cjs']) {
+  for (const expected of ['electron/main.cjs', 'electron/hosts.cjs', 'electron/ssh-host.cjs', 'electron/terminal-handlers.cjs', 'runner/pi-runner.cjs', 'runner/terminal.cjs', 'runner/commit-message.cjs', 'relay/client.cjs', 'relay/protocol.cjs']) {
     assert.ok(files.includes(expected), `${expected} is found by following require()`);
   }
   const missing = files.filter((file) => !packaged(file));

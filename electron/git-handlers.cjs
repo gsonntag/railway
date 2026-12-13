@@ -6,6 +6,8 @@
 const { assertWorkspaceFrame } = require('./bridge-guard.cjs');
 const { createFolderLookup } = require('./session-folder.cjs');
 const git = require('../runner/git.cjs');
+const { writeCommitMessage, CommitMessageError } = require('../runner/commit-message.cjs');
+const { findPi } = require('../runner/pi-runner.cjs');
 
 const MESSAGE_LIMIT = 1024 * 1024;
 
@@ -88,6 +90,104 @@ function createGitHandlers({ store, server, gitOptions = {} }) {
   }]));
 }
 
+// Errors that are already short and free of paths, diffs and replies pass through; anything
+// else becomes a fixed message.
+function safeError(error) {
+  if (error instanceof CommitMessageError || error instanceof git.GitError) return new Error(error.message);
+  if (error instanceof Error && /^(?:Send a first|This session|A message|Too many|Invalid |AI commit messages|That project folder)/u.test(error.message)) return error;
+  return new Error('The message could not be written.');
+}
+
+const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/u;
+const MAX_REQUESTS = 8;
+
+function requestId(value) {
+  if (typeof value !== 'string' || !REQUEST_ID.test(value)) throw new Error('Invalid request.');
+  return value;
+}
+
+/**
+ * "Let AI write it" (git:commit-message) and its cancel. The renderer names the session and a
+ * request ID it made up; main finds the folder and the session's model, so no model, path or
+ * prompt comes from the window. Requests belong to the window (owner) that started them: only
+ * it can cancel them, and they end when it reloads or closes. The diff and the message are never
+ * logged, and the call touches no Pi session file, chat transcript or session cache.
+ *
+ * Handlers take the owner (the sender's webContents) first; registerOwnedHandlers supplies it.
+ * @param {object} options
+ * @param {{ get(id: string): any }} [options.store] the session cache (read only)
+ * @param {{ sessions?: Map<string, { cwd?: string }>, models?: { id: string }[], inspect?(): Promise<any>,
+ *   executablePath?: string, env?: NodeJS.ProcessEnv, catalog?: any }} [options.server] the local Pi runner
+ * @param {object} [options.gitOptions] passed to runner/git.cjs (tests set env here)
+ * @param {(pid: number) => void} [options.onSpawn] for tests: the Pi process ID
+ */
+function createCommitMessageHandlers({ store, server, gitOptions = {}, timeoutMs, onSpawn }) {
+  const sessionFolder = createFolderLookup({
+    store,
+    server,
+    messages: { remote: 'AI commit messages for remote sessions are not available yet.', none: 'Send a first message in this session to see its changes.' },
+  });
+  /** @type {Map<string, { owner: unknown, sessionId: string, controller: AbortController }>} */
+  const running = new Map();
+
+  async function sessionModel(sessionId) {
+    const modelId = store?.get(sessionId)?.modelId;
+    if (typeof modelId !== 'string' || !modelId) throw new Error('Send a first message in this session so it has a model.');
+    if (!server?.models?.some(({ id }) => id === modelId) && typeof server?.inspect === 'function') await server.inspect().catch(() => {});
+    if (!server?.models?.some(({ id }) => id === modelId)) throw new Error('This session’s model is no longer available in Pi. Pick another model in the chat first.');
+    return modelId;
+  }
+
+  return {
+    'git:commit-message': async (owner, sessionId, id) => {
+      let key;
+      let cwd;
+      try {
+        key = requestId(id);
+        cwd = await sessionFolder(sessionId);
+        if (running.has(key)) throw new Error('Invalid request.');
+        if ([...running.values()].some((entry) => entry.sessionId === sessionId)) throw new Error('A message is already being written for this session.');
+        if (running.size >= MAX_REQUESTS) throw new Error('Too many messages are being written. Try again in a moment.');
+      } catch (error) {
+        throw safeError(error);
+      }
+      const controller = new AbortController();
+      running.set(key, { owner, sessionId, controller });
+      try {
+        const modelId = await sessionModel(sessionId);
+        if (controller.signal.aborted) throw new CommitMessageError('cancelled', 'Writing the message was cancelled.');
+        const executable = server?.catalog?.process?.spawnfile || await findPi(server?.executablePath, server?.env?.PATH ?? process.env.PATH ?? '');
+        return { message: await writeCommitMessage({ cwd, executable, env: server?.env ?? process.env, modelId, signal: controller.signal, gitOptions, timeoutMs, onSpawn }) };
+      } catch (error) {
+        throw safeError(error);
+      } finally {
+        running.delete(key);
+      }
+    },
+    'git:cancel-commit-message': async (owner, id) => {
+      const entry = running.get(requestId(id));
+      if (!entry || entry.owner !== owner) return { cancelled: false };
+      entry.controller.abort();
+      return { cancelled: true };
+    },
+    /** Cancels every request a window started (it reloaded or closed), or every one. */
+    cancelOwner(owner) {
+      for (const entry of running.values()) if (owner === undefined || entry.owner === owner) entry.controller.abort();
+    },
+  };
+}
+
+/** Registers handlers that take the sender's webContents first, after the frame check. */
+function registerOwnedHandlers(ipcMain, handlers, getWindow) {
+  for (const [channel, operation] of Object.entries(handlers)) {
+    if (!channel.includes(':')) continue;
+    ipcMain.handle(channel, async (event, ...args) => {
+      assertWorkspaceFrame(event, getWindow());
+      return operation(event.sender, ...args);
+    });
+  }
+}
+
 function registerGitHandlers(ipcMain, handlers, getWindow) {
   for (const [channel, operation] of Object.entries(handlers)) {
     ipcMain.handle(channel, async (event, ...args) => {
@@ -97,4 +197,4 @@ function registerGitHandlers(ipcMain, handlers, getWindow) {
   }
 }
 
-module.exports = { createGitHandlers, registerGitHandlers };
+module.exports = { createGitHandlers, registerGitHandlers, createCommitMessageHandlers, registerOwnedHandlers };

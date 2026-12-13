@@ -8,7 +8,7 @@ const { LocalServer } = require('./local-server.cjs');
 const { SessionStore } = require('./session-store.cjs');
 const { HostRegistry } = require('./hosts.cjs');
 const { createTerminalHandlers, registerTerminalHandlers } = require('./terminal-handlers.cjs');
-const { createGitHandlers, registerGitHandlers } = require('./git-handlers.cjs');
+const { createGitHandlers, registerGitHandlers, createCommitMessageHandlers, registerOwnedHandlers } = require('./git-handlers.cjs');
 const { TerminalService } = require('../runner/terminal.cjs');
 
 const origin = 'railyard://workspace';
@@ -22,6 +22,7 @@ let localServer;
 let sessionStore;
 let hostRegistry;
 let terminals;
+let commitMessages;
 let closingServer = false;
 
 function serveBundle(browserSession) {
@@ -73,8 +74,14 @@ function createWindow() {
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   // A window's terminals end with it, and when its page loads again (they could not be reached).
   const contents = window.webContents;
-  contents.on('did-start-loading', () => terminals?.closeOwner(contents).catch(() => {}));
-  contents.once('destroyed', () => terminals?.closeOwner(contents).catch(() => {}));
+  contents.on('did-start-loading', () => {
+    terminals?.closeOwner(contents).catch(() => {});
+    commitMessages?.cancelOwner(contents);
+  });
+  contents.once('destroyed', () => {
+    terminals?.closeOwner(contents).catch(() => {});
+    commitMessages?.cancelOwner(contents);
+  });
   window.once('ready-to-show', () => window.show());
   return window.loadURL(`${origin}/`);
 }
@@ -101,6 +108,10 @@ app.whenReady().then(async () => {
   registerTerminalHandlers(ipcMain, createTerminalHandlers({ terminals, store: sessionStore, server: localServer }), () => mainWindow);
   // The Diff tab's git operations, by session ID. Diffs and commit messages are never logged.
   registerGitHandlers(ipcMain, createGitHandlers({ store: sessionStore, server: localServer }), () => mainWindow);
+  // "Let AI write it": one Pi call with no session and no tools, using the session's model.
+  // Only the window that started a request can cancel it, and its requests end with it.
+  commitMessages = createCommitMessageHandlers({ store: sessionStore, server: localServer });
+  registerOwnedHandlers(ipcMain, commitMessages, () => mainWindow);
   registerLocalHandlers(ipcMain, createLocalHandlers({
     server: localServer,
     store: sessionStore,
@@ -122,6 +133,7 @@ app.on('before-quit', (event) => {
   if (!localServer || closingServer) return;
   event.preventDefault();
   closingServer = true;
+  commitMessages?.cancelOwner();
   // Remote work keeps running on its host: closing only ends the SSH connections.
   // Local terminals end with Railyard, with everything started in them.
   Promise.allSettled([

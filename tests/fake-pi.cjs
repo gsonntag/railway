@@ -122,7 +122,49 @@ process.stdin.on('data', (chunk) => {
   }
 });
 
+// With RAILYARD_FAKE_LOG_REQUESTS=1, each RPC request's type and settings are logged too (never
+// a prompt's text), so tests can check the model and thinking level a call used.
+function logRequest(request) {
+  if (process.env.RAILYARD_FAKE_LOG_REQUESTS !== '1') return;
+  const { type, provider, modelId, level } = request;
+  log({ request: { type, ...(provider ? { provider } : {}), ...(modelId ? { modelId } : {}), ...(level ? { level } : {}) } });
+}
+
+// "Let AI write it": a prompt starting with runner/commit-message.cjs's instruction gets a commit
+// message back. RAILYARD_FAKE_COMMIT_MESSAGE replaces the reply, RAILYARD_FAKE_COMMIT_DELAY_MS
+// delays it (default 50), and RAILYARD_FAKE_COMMIT_FAIL=1 makes the turn fail as a provider error
+// would. Like Pi, a run without --no-session leaves a session file in the agent folder.
+const COMMIT_INSTRUCTION = 'Write a git commit message for the uncommitted changes below.';
+async function commitMessageTurn(request) {
+  respond(request, { disposition: 'started' });
+  if (!args.includes('--no-session')) {
+    const folder = join(agentDir(), 'sessions', 'railyard-fake-commit');
+    require('node:fs').mkdirSync(folder, { recursive: true });
+    appendFileSync(join(folder, `${process.pid}.jsonl`), `${JSON.stringify({ role: 'user', bytes: request.message.length })}\n`);
+  }
+  if (process.env.RAILYARD_FAKE_LOG_REQUESTS === '1') {
+    log({ commitPrompt: { bytes: Buffer.byteLength(request.message), cut: request.message.includes('was cut at 64 KiB') } });
+  }
+  await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_COMMIT_DELAY_MS || 50)));
+  if (process.env.RAILYARD_FAKE_COMMIT_FAIL === '1') {
+    send({ type: 'message_end', message: { role: 'assistant', stopReason: 'error' } });
+    send({ type: 'agent_settled', aborted: false });
+    return;
+  }
+  const files = /^Changed files \((\d+)\):$/mu.exec(request.message)?.[1] ?? '0';
+  const reply = process.env.RAILYARD_FAKE_COMMIT_MESSAGE
+    ?? `\`\`\`\nfeat: update the project files\n\nWritten by the fake Pi from ${files} changed ${files === '1' ? 'file' : 'files'}.\n\`\`\``;
+  const middle = Math.ceil(reply.length / 2);
+  for (const delta of [reply.slice(0, middle), reply.slice(middle)]) {
+    if (delta) send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } });
+  }
+  send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } });
+  send({ type: 'agent_settled', aborted: false });
+}
+
 async function handle(request) {
+  logRequest(request);
+  if (request.type === 'prompt' && typeof request.message === 'string' && request.message.startsWith(COMMIT_INSTRUCTION)) return commitMessageTurn(request);
   switch (request.type) {
     case 'get_available_models':
       if (process.env.RAILYARD_FAKE_RPC === 'malformed') return process.stdout.write('not-json\n');

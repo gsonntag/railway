@@ -230,6 +230,11 @@ declare global {
     commit(sessionId: string, message: string): Promise<{ result: 'committed' | 'nothing_to_commit'; commit?: string; branch?: string | null }>;
     /** Pushes the current branch to its upstream, or publishes it to origin. Never forces. */
     push(sessionId: string): Promise<{ result: 'pushed'; branch: string; remote: string; remoteBranch: string; setUpstream: boolean; upToDate: boolean }>;
+    /** Pi writes a commit message for the uncommitted changes with the session's model (no Pi
+     *  session, no tools). `requestId` is any new ID (8-64 letters, digits and dashes). */
+    commitMessage?(sessionId: string, requestId: string): Promise<{ message: string }>;
+    /** Stops a commitMessage request this window started; its promise then rejects. */
+    cancelCommitMessage?(requestId: string): Promise<{ cancelled: boolean }>;
   }
 
   interface Window {

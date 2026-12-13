@@ -46,6 +46,10 @@ const api = Object.freeze({
     branches: (sessionId) => ipcRenderer.invoke('git:branches', sessionId),
     commit: (sessionId, message) => ipcRenderer.invoke('git:commit', sessionId, message),
     push: (sessionId) => ipcRenderer.invoke('git:push', sessionId),
+    // "Let AI write it": main finds the session's model and diff. The request ID (made up by the
+    // renderer) lets this window cancel it.
+    commitMessage: (sessionId, requestId) => ipcRenderer.invoke('git:commit-message', sessionId, requestId),
+    cancelCommitMessage: (requestId) => ipcRenderer.invoke('git:cancel-commit-message', requestId),
   }),
   onEvent: (callback) => {
     if (typeof callback !== 'function') throw new TypeError('An event callback is required.');

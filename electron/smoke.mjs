@@ -212,6 +212,26 @@ async function checkDiff(page, setFolder) {
   assert.equal(git(origin, 'rev-parse', 'feature'), git(work, 'rev-parse', 'HEAD'));
   assert.equal(git(work, 'rev-parse', '--abbrev-ref', '@{upstream}').trim(), 'origin/feature');
   await page.screenshot({ path: join(import.meta.dirname, '..', 'review', `diff-smoke-1280x800-${platform}.png`), caret: 'hide' });
+
+  // Side panel T5: Let AI write it fills the box from a one-off Pi call; the edited text is committed.
+  await writeFile(join(work, 'notes.txt'), 'railyard-diff-secret\n');
+  await diff.getByRole('button', { name: 'Refresh diff' }).click();
+  await expect(section(/^Uncommitted/u).getByRole('button', { name: /^notes\.txt/u })).toBeVisible();
+  const startsBefore = (await readFile(argsLog, 'utf8')).trim().split('\n').length;
+  await diff.getByRole('button', { name: 'Commit…' }).click();
+  await diff.getByRole('button', { name: 'Let AI write it' }).click();
+  const box = diff.getByRole('textbox', { name: 'Commit message' });
+  await expect(box).toHaveValue('feat: update the project files\n\nWritten by the fake Pi from 1 changed file.');
+  const edited = 'feat: add notes railyard-commit-secret\n\nEdited after Pi wrote it.';
+  await box.fill(edited);
+  await diff.getByRole('button', { name: 'Commit', exact: true }).click();
+  await expect(section(/^Uncommitted/u)).toContainText('No uncommitted changes.');
+  assert.equal(git(work, 'log', '-1', '--format=%B'), `${edited}\n`);
+  const piRuns = (await readFile(argsLog, 'utf8')).trim().split('\n').slice(startsBefore).map((line) => JSON.parse(line)).filter((entry) => Array.isArray(entry.args));
+  assert.equal(piRuns.length, 1, 'one Pi call wrote the message');
+  for (const flag of ['--no-session', '--no-tools', '--no-context-files']) assert.ok(piRuns[0].args.includes(flag), `the call used ${flag}`);
+  assert.ok(!JSON.stringify(piRuns[0].args).includes('railyard-diff-secret'), 'the diff is not in argv');
+  await assert.rejects(stat(join(home, '.pi', 'agent', 'sessions')), 'no Pi session file was written');
 }
 
 const sessionRows = (page) => page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button');
@@ -233,7 +253,7 @@ try {
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
   assert.deepEqual(bridgeKeys, ['checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'startSession', 'stopSession', 'terminals', 'thinkingLevels']);
   assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.terminals).sort()), ['ack', 'busy', 'close', 'input', 'onEvent', 'open', 'resize']);
-  assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.git).sort()), ['branches', 'commit', 'diff', 'push', 'status']);
+  assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.git).sort()), ['branches', 'cancelCommitMessage', 'commit', 'commitMessage', 'diff', 'push', 'status']);
   const resources = await page.evaluate(() => ({
     scripts: [...document.querySelectorAll('script[src]')].map((script) => script.src),
     styles: [...document.styleSheets].map((sheet) => sheet.href),
@@ -433,8 +453,9 @@ try {
     const content = await readFile(file).catch(() => Buffer.alloc(0));
     assert.ok(!content.includes('railyard-terminal-secret'), `${file} holds no terminal data`);
     assert.ok(!content.includes('railyard-commit-secret'), `${file} holds no commit message`);
+    assert.ok(!content.includes('Written by the fake Pi') && !content.includes('railyard-diff-secret'), `${file} holds no AI message or diff`);
   }
-  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, no shell left after quit), and the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main).`);
+  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, no shell left after quit), and the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit).`);
 } finally {
   try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
 }

@@ -7,7 +7,8 @@ const fs = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
-const { createGitHandlers, registerGitHandlers } = require('./git-handlers.cjs');
+const { createGitHandlers, registerGitHandlers, createCommitMessageHandlers, registerOwnedHandlers } = require('./git-handlers.cjs');
+const { SessionStore } = require('./session-store.cjs');
 
 const SESSION = '0f8fad5b-d9cb-469f-a165-70867728950e';
 const UNSAVED = '7c9e6679-7425-40de-944b-e07fc1f90ae7';
@@ -141,5 +142,140 @@ test('registered handlers check the frame before running', async () => {
   assert.deepEqual(seen, [[SESSION]]);
   await assert.rejects(registered.get('git:status')({ sender: contents, senderFrame: { url: 'https://example.com/' } }, SESSION), /not available/);
   await assert.rejects(registered.get('git:status')({ sender: {}, senderFrame: mainFrame }, SESSION), /not available/);
+  assert.equal(seen.length, 1);
+});
+
+// "Let AI write it": git:commit-message and its cancel, with the fake Pi, a real session cache
+// in a temporary folder, and a temporary PI_CODING_AGENT_DIR.
+function setupMessages(t, piEnv = {}) {
+  const base = setup(t);
+  const { root, work } = base;
+  const agentDir = join(root, 'agent');
+  fs.mkdirSync(agentDir);
+  const pi = join(root, 'pi');
+  fs.copyFileSync(join(__dirname, '..', 'tests', 'fake-pi.cjs'), pi);
+  fs.chmodSync(pi, 0o755);
+  const log = join(root, 'pi.log');
+  const cacheDir = join(root, 'cache');
+  const store = new SessionStore({ dir: cacheDir });
+  store.load();
+  t.after(() => store.close());
+  store.createSession({ id: SESSION, host: { kind: 'local' }, title: 'Project', cwd: work, modelId: 'test/test-model', effort: 'high' });
+  store.addTurn(SESSION, { id: 'turn-1', prompt: 'Change things', text: 'Done.', status: 'done', modelId: 'test/test-model', effort: 'high' });
+  store.createSession({ id: REMOTE, host: { kind: 'ssh', id: 'h1' }, title: 'Remote', cwd: '/srv/app', modelId: 'test/test-model' });
+  store.createSession({ id: PLAIN, host: { kind: 'local' }, title: 'No model', cwd: work });
+  const piEnvFull = { PATH: process.env.PATH, HOME: join(root, 'home'), PI_CODING_AGENT_DIR: agentDir, RAILYARD_FAKE_ARGS_LOG: log, RAILYARD_FAKE_LOG_REQUESTS: '1', ...piEnv };
+  const server = { sessions: new Map(), models: [{ id: 'test/test-model', name: 'Test Model', provider: 'test' }], executablePath: pi, env: piEnvFull };
+  const pids = [];
+  const handlers = createCommitMessageHandlers({ store, server, gitOptions: { env: gitEnv(root) }, onSpawn: (pid) => pids.push(pid) });
+  const gitHandlers = createGitHandlers({ store, server, gitOptions: { env: gitEnv(root) } });
+  const snapshot = () => Object.fromEntries(fs.readdirSync(cacheDir).sort().map((name) => [name, fs.readFileSync(join(cacheDir, name), 'utf8')]));
+  const records = () => fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  return { ...base, agentDir, store, server, handlers, gitHandlers, snapshot, records, pids };
+}
+
+function gitEnv(root) {
+  return { PATH: process.env.PATH, HOME: join(root, 'home'), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), LANG: 'C.UTF-8' };
+}
+
+const alive = (pid) => {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+const OWNER = { name: 'window 1' };
+const OTHER = { name: 'window 2' };
+
+test('git:commit-message writes a message with the session model; the edited text is what gets committed', async (t) => {
+  const { work, run, handlers, gitHandlers, agentDir, snapshot, records, store } = setupMessages(t);
+  fs.writeFileSync(join(work, 'feature.txt'), 'new feature secret-diff-text\n');
+  const before = snapshot();
+  const transcript = store.readTranscript(SESSION);
+  const { message } = await handlers['git:commit-message'](OWNER, SESSION, 'request-0001');
+  assert.equal(message, 'feat: update the project files\n\nWritten by the fake Pi from 1 changed file.');
+
+  const started = records().filter((record) => Array.isArray(record.args));
+  assert.equal(started.length, 1);
+  assert.ok(started[0].args.includes('--no-session') && started[0].args.includes('--no-tools'));
+  assert.doesNotMatch(JSON.stringify(started[0].args), /secret-diff-text|feature\.txt/u);
+  assert.deepEqual(records().filter((record) => record.request?.type?.startsWith('set_')).map((record) => record.request),
+    [{ type: 'set_model', provider: 'test', modelId: 'test-model' }, { type: 'set_thinking_level', level: 'low' }], 'the session model, low thinking (not the session\'s high)');
+  // No Pi session file, and the chat transcript and session cache are untouched.
+  assert.equal(fs.existsSync(join(agentDir, 'sessions')), false);
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual(store.readTranscript(SESSION), transcript);
+
+  const edited = `${message.split('\n')[0]} (edited)\n\nEdited by hand.`;
+  assert.equal((await gitHandlers['git:commit'](SESSION, edited)).result, 'committed');
+  assert.equal(run(work, 'log', '-1', '--format=%B'), `${edited}\n`);
+});
+
+test('git:commit-message refuses remote sessions, sessions without a model, unknown models and bad request IDs', async (t) => {
+  const { work, handlers, server, root } = setupMessages(t);
+  fs.writeFileSync(join(work, 'x.txt'), 'x\n');
+  await assert.rejects(handlers['git:commit-message'](OWNER, REMOTE, 'request-0002'), /^Error: AI commit messages for remote sessions are not available yet\.$/u);
+  await assert.rejects(handlers['git:commit-message'](OWNER, PLAIN, 'request-0003'), /so it has a model/u);
+  await assert.rejects(handlers['git:commit-message'](OWNER, UNSAVED, 'request-0004'), /Send a first message/u);
+  for (const bad of ['short', '', null, 7, '../x/../y', 'x'.repeat(65), 'has space here']) await assert.rejects(handlers['git:commit-message'](OWNER, SESSION, bad), /Invalid request/u);
+  for (const bad of [work, '../etc', null]) await assert.rejects(handlers['git:commit-message'](OWNER, bad, 'request-0005'), /Invalid session/u);
+  server.models = [{ id: 'other/model', name: 'Other', provider: 'other' }];
+  let inspected = 0;
+  server.inspect = async () => { inspected++; };
+  await assert.rejects(handlers['git:commit-message'](OWNER, SESSION, 'request-0006'), /no longer available in Pi/u);
+  assert.equal(inspected, 1, 'the catalog is read again first');
+  assert.equal(fs.existsSync(join(root, 'pi.log')), false, 'Pi never ran');
+});
+
+test('cancel kills the Pi process, only for the window that started it', async (t) => {
+  const { work, handlers, pids } = setupMessages(t, { RAILYARD_FAKE_COMMIT_DELAY_MS: '30000' });
+  fs.writeFileSync(join(work, 'x.txt'), 'x\n');
+  const pending = handlers['git:commit-message'](OWNER, SESSION, 'request-0007');
+  pending.catch(() => {});
+  const started = Date.now();
+  while (!pids.length && Date.now() - started < 5000) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(pids.length, 1);
+  assert.ok(alive(pids[0]));
+  await assert.rejects(handlers['git:commit-message'](OWNER, SESSION, 'request-0008'), /already being written/u);
+  assert.deepEqual(await handlers['git:cancel-commit-message'](OTHER, 'request-0007'), { cancelled: false }, 'another window cannot cancel it');
+  assert.deepEqual(await handlers['git:cancel-commit-message'](OWNER, 'request-9999'), { cancelled: false });
+  await assert.rejects(handlers['git:cancel-commit-message'](OWNER, 'bad id'), /Invalid request/u);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(alive(pids[0]));
+  assert.deepEqual(await handlers['git:cancel-commit-message'](OWNER, 'request-0007'), { cancelled: true });
+  await assert.rejects(pending, /^Error: Writing the message was cancelled\.$/u);
+  assert.equal(alive(pids[0]), false, 'the Pi process is gone');
+
+  // A window that reloads or closes cancels its own requests only.
+  const mine = handlers['git:commit-message'](OWNER, SESSION, 'request-0010');
+  mine.catch(() => {});
+  while (pids.length < 2 && Date.now() - started < 10000) await new Promise((resolve) => setTimeout(resolve, 10));
+  handlers.cancelOwner(OTHER);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(alive(pids[1]));
+  handlers.cancelOwner(OWNER);
+  await assert.rejects(mine, /cancelled/u);
+  assert.equal(alive(pids[1]), false);
+});
+
+test('a Pi failure becomes one short line', async (t) => {
+  const { work, handlers } = setupMessages(t, { RAILYARD_FAKE_COMMIT_FAIL: '1' });
+  await assert.rejects(handlers['git:commit-message'](OWNER, SESSION, 'request-0011'), /^Error: There are no uncommitted changes to describe\.$/u);
+  fs.writeFileSync(join(work, 'x.txt'), 'x\n');
+  await assert.rejects(handlers['git:commit-message'](OWNER, SESSION, 'request-0012'), /^Error: Pi could not write a message\. Check the model’s sign-in and try again\.$/u);
+  const broken = createCommitMessageHandlers({ store: { get: () => { throw new TypeError('secret detail /home/me'); } } });
+  await assert.rejects(broken['git:commit-message'](OWNER, SESSION, 'request-0013'), /^Error: The message could not be written\.$/u);
+});
+
+test('owned handlers check the frame and pass the sender as the owner', async () => {
+  const registered = new Map();
+  const ipcMain = { handle: (channel, handler) => registered.set(channel, handler) };
+  const seen = [];
+  registerOwnedHandlers(ipcMain, { 'git:cancel-commit-message': async (...args) => { seen.push(args); return { cancelled: true }; }, cancelOwner() {} }, () => window);
+  assert.deepEqual([...registered.keys()], ['git:cancel-commit-message'], 'only IPC channels are registered');
+  const mainFrame = { url: 'railyard://workspace/' };
+  const contents = { mainFrame };
+  const window = { webContents: contents };
+  assert.deepEqual(await registered.get('git:cancel-commit-message')({ sender: contents, senderFrame: mainFrame }, 'request-0001'), { cancelled: true });
+  assert.equal(seen[0][0], contents);
+  assert.equal(seen[0][1], 'request-0001');
+  await assert.rejects(registered.get('git:cancel-commit-message')({ sender: contents, senderFrame: { url: 'https://example.com/' } }, 'request-0001'), /not available/);
   assert.equal(seen.length, 1);
 });

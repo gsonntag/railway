@@ -16,12 +16,17 @@ type FakeGit = {
   commitResult: 'committed' | 'nothing_to_commit' | string;
   pushError: string;
   statusError: string;
+  /** "Let AI write it": the reply, or an error, after aiDelayMs unless cancelled first. */
+  aiReply: string;
+  aiError: string;
+  aiDelayMs: number;
+  cancelled: string[];
   emit: (event: PiEvent) => void;
 };
 
-async function openApp(page: Page, scenario: Scenario, size = { width: 1280, height: 800 }, title = 'Local project') {
+async function openApp(page: Page, scenario: Scenario, size = { width: 1280, height: 800 }, title = 'Local project', ai = false) {
   await page.setViewportSize(size);
-  await page.addInitScript(({ localId, remoteId, hostId, scenario: kind, title: sessionTitle }) => {
+  await page.addInitScript(({ localId, remoteId, hostId, scenario: kind, title: sessionTitle, ai: withAi }) => {
     const lines = (count: number, prefix: string) => Array.from({ length: count }, (_, index) => ({ type: 'add' as const, text: `${prefix} line ${index + 1}`, newLine: index + 1 }));
     const file = (path: string, extra: Partial<GitDiffFile> = {}): GitDiffFile => ({
       status: 'modified', path, oldPath: null, additions: 2, deletions: 1, binary: false, truncated: false, omitted: false,
@@ -37,11 +42,13 @@ async function openApp(page: Page, scenario: Scenario, size = { width: 1280, hei
     const empty = (view: GitView, extra = {}): GitDiff => ({ view, files: [], truncated: false, notes: [], ...extra });
     const repo = (extra = {}): GitStatus => ({ repo: true, branch: 'feature', detached: false, empty: false, head: 'a'.repeat(40), upstream: null, upstreamGone: false, ahead: 0, behind: 0, changes: 0, hasOrigin: true, base: { name: 'origin/main', source: 'origin_head' }, baseError: null, ...extra });
     let listener: ((event: PiEvent) => void) | null = null;
+    const cancels = new Map<string, () => void>();
     const fake: FakeGit = {
       calls: [], status: kind === 'not_repo' ? { repo: false } : repo(),
       diffs: { uncommitted: empty('uncommitted'), unpushed: empty('unpushed', { commits: [], upstream: null }), branch: empty('branch', { base: { name: 'origin/main', source: 'origin_head' } }) },
       branches: { local: ['feature', 'main', 'release'], remote: ['origin/main'], truncated: false },
       commitResult: 'committed', pushError: '', statusError: '',
+      aiReply: 'feat: add the AI-written change\n\nExplain why.', aiError: '', aiDelayMs: 50, cancelled: [],
       emit: (event) => listener?.(event),
     };
     if (kind === 'changes') {
@@ -117,9 +124,29 @@ async function openApp(page: Page, scenario: Scenario, size = { width: 1280, hei
           fake.diffs.unpushed = empty('unpushed', { commits: [], upstream: 'origin/feature' });
           return { result: 'pushed', branch: 'feature', remote: 'origin', remoteBranch: 'feature', setUpstream: true, upToDate: false };
         },
+        ...(withAi ? {
+          commitMessage: (sessionId: string, requestId: string) => {
+            fake.calls.push(['commitMessage', sessionId, requestId]);
+            return new Promise((resolve, reject) => {
+              const timer = setTimeout(() => {
+                if (fake.aiError) reject(new Error(`Error invoking remote method 'git:commit-message': Error: ${fake.aiError}`));
+                else resolve({ message: fake.aiReply });
+              }, fake.aiDelayMs);
+              cancels.set(requestId, () => { clearTimeout(timer); reject(new Error("Error invoking remote method 'git:commit-message': Error: Writing the message was cancelled.")); });
+            });
+          },
+          cancelCommitMessage: async (requestId: string) => {
+            fake.calls.push(['cancelCommitMessage', requestId]);
+            fake.cancelled.push(requestId);
+            const cancel = cancels.get(requestId);
+            cancels.delete(requestId);
+            cancel?.();
+            return { cancelled: Boolean(cancel) };
+          },
+        } : {}),
       },
     };
-  }, { localId: LOCAL_ID, remoteId: REMOTE_ID, hostId: HOST_ID, scenario, title });
+  }, { localId: LOCAL_ID, remoteId: REMOTE_ID, hostId: HOST_ID, scenario, title, ai });
   await page.goto('/');
   await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
   await selectSession(page, title);
@@ -134,7 +161,7 @@ const git = (page: Page) => page.evaluate(() => {
   const { emit: _emit, ...rest } = (window as unknown as { __git: FakeGit }).__git;
   return rest;
 });
-const setGit = (page: Page, values: Partial<Omit<FakeGit, 'calls' | 'emit'>>) => page.evaluate((next) => Object.assign((window as unknown as { __git: FakeGit }).__git, next), values);
+const setGit = (page: Page, values: Partial<Omit<FakeGit, 'calls' | 'emit' | 'cancelled'>>) => page.evaluate((next) => Object.assign((window as unknown as { __git: FakeGit }).__git, next), values);
 const statusCalls = async (page: Page) => (await git(page)).calls.filter(([name]) => name === 'status').length;
 const header = (page: Page) => page.getByRole('group', { name: 'Side panel' });
 const diffPanel = (page: Page) => page.getByRole('tabpanel', { name: 'Diff' });
@@ -413,4 +440,75 @@ test('layout at 850 × 560 (sheet) and 1280 × 800, and a long title truncates b
   await page.getByRole('separator', { name: 'Side panel width' }).press('Home');
   await page.getByRole('textbox', { name: 'Commit message' }).focus();
   await page.screenshot({ path: 'review/diff-1280x800-linux.png', caret: 'hide' });
+});
+
+test('Let AI write it fills the box, the edited text is what gets committed', async ({ page }) => {
+  await openApp(page, 'changes', undefined, undefined, true);
+  await openDiff(page);
+  await diffPanel(page).getByRole('button', { name: 'Commit…' }).click();
+  const box = diffPanel(page).getByRole('group', { name: 'Commit all changes' });
+  const message = box.getByRole('textbox', { name: 'Commit message' });
+  await setGit(page, { aiDelayMs: 300 });
+  await box.getByRole('button', { name: 'Let AI write it' }).click();
+  // While Pi writes: the button says so, the box is read-only and Cancel is offered.
+  await expect(box.getByRole('button', { name: 'Writing…' })).toBeDisabled();
+  await expect(message).toHaveAttribute('readonly', '');
+  await expect(box.getByRole('button', { name: 'Cancel' }).first()).toBeVisible();
+  await expect(message).toHaveValue('feat: add the AI-written change\n\nExplain why.');
+  await expect(message).toBeFocused();
+  await expect(message).not.toHaveAttribute('readonly', '');
+  await expect(box.getByRole('button', { name: 'Writing…' })).toHaveCount(0);
+  const calls = (await git(page)).calls.filter(([name]) => name === 'commitMessage');
+  expect(calls).toHaveLength(1);
+  expect(calls[0][1]).toBe(LOCAL_ID);
+  expect(calls[0][2]).toMatch(/^[0-9a-f-]{36}$/u);
+  // The user edits the message before committing.
+  await message.fill('feat: add the change, edited\n\nExplain why, by hand.');
+  await box.getByRole('button', { name: 'Commit', exact: true }).click();
+  await expect(box).toHaveCount(0);
+  expect((await git(page)).calls.filter(([name]) => name === 'commit')).toEqual([['commit', LOCAL_ID, 'feat: add the change, edited\n\nExplain why, by hand.']]);
+});
+
+test('Let AI write it can be cancelled, and a failure leaves the box empty with a short message', async ({ page }) => {
+  await openApp(page, 'changes', undefined, undefined, true);
+  await openDiff(page);
+  await diffPanel(page).getByRole('button', { name: 'Commit…' }).click();
+  const box = diffPanel(page).getByRole('group', { name: 'Commit all changes' });
+  const message = box.getByRole('textbox', { name: 'Commit message' });
+  const write = box.getByRole('button', { name: 'Let AI write it' });
+
+  await setGit(page, { aiDelayMs: 10_000 });
+  await write.click();
+  await expect(box.getByRole('button', { name: 'Writing…' })).toBeVisible();
+  // The first Cancel is the one beside "Writing…"; the second closes the box.
+  await box.getByRole('button', { name: 'Cancel' }).first().click();
+  await expect(write).toBeEnabled();
+  await expect(message).toHaveValue('');
+  await expect(diffPanel(page).getByRole('alert')).toHaveCount(0);
+  const state = await git(page);
+  const requestId = state.calls.find(([name]) => name === 'commitMessage')?.[2];
+  expect(state.cancelled).toEqual([requestId]);
+
+  await setGit(page, { aiDelayMs: 20, aiError: 'Pi could not write a message. Check the model’s sign-in and try again.\nprovider: long detail that is not shown' });
+  await write.click();
+  await expect(diffPanel(page).getByRole('alert')).toHaveText('Pi could not write a message. Check the model’s sign-in and try again.');
+  await expect(message).toHaveValue('');
+  await expect(box.getByRole('button', { name: 'Commit', exact: true })).toBeDisabled();
+  await expect(write).toBeEnabled();
+
+  // Closing the box while Pi writes cancels the request too.
+  await setGit(page, { aiDelayMs: 10_000, aiError: '' });
+  await write.click();
+  await expect(box.getByRole('button', { name: 'Writing…' })).toBeVisible();
+  await message.press('Escape');
+  await expect(box).toHaveCount(0);
+  await expect.poll(async () => (await git(page)).cancelled.length).toBe(2);
+});
+
+test('remote sessions offer no AI message and make no calls', async ({ page }) => {
+  await openApp(page, 'changes', undefined, undefined, true);
+  await selectSession(page, 'Remote project');
+  await openDiff(page);
+  await expect(diffPanel(page)).toContainText('The Diff tab for remote sessions is not available yet.');
+  expect((await git(page)).calls).toEqual([]);
 });
