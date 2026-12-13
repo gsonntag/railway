@@ -1,7 +1,7 @@
 // A relay protocol client over any pair of streams: a child process running
 // `railyard-relay connect` locally in tests, or over SSH in Railyard.
 const { EventEmitter } = require('node:events');
-const { LineReader, PROTOCOL_VERSION } = require('./protocol.cjs');
+const { ID_PATTERN, LineReader, PROTOCOL_VERSION } = require('./protocol.cjs');
 
 const MAX_INCOMING_LINE = 8 * 1024 * 1024;
 
@@ -40,7 +40,8 @@ class RelayClient extends EventEmitter {
       clearTimeout(pending.timer);
       if (message.ok) pending.resolve(message.data);
       else pending.reject(new RelayError(typeof message.error === 'string' ? message.error : 'The relay could not complete that request.', message.code, { restarting: message.restarting === true, relayVersion: message.relayVersion, protocol: message.protocol }));
-    } else if (message?.type === 'event' && typeof message.sessionId === 'string' && Number.isSafeInteger(message.seq) && message.event && typeof message.event.type === 'string') {
+    } else if (message?.type === 'event' && typeof message.sessionId === 'string' && ID_PATTERN.test(message.sessionId) && Number.isSafeInteger(message.seq) && message.seq >= 1
+      && message.event && typeof message.event === 'object' && typeof message.event.type === 'string') {
       this.emit('event', message);
     } else if (message?.type === 'fatal') {
       this.close(new RelayError(typeof message.error === 'string' ? message.error : 'The relay could not start.', typeof message.code === 'string' ? message.code : 'fatal'));

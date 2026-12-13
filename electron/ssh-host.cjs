@@ -218,13 +218,13 @@ class SshHost extends EventEmitter {
 
   // Pi on the host must have models in scope and be signed in for at least the first of them.
   async verifyPi() {
-    const runtime = await this.request('inspect', {}, CHECK_TIMEOUT_MS);
+    const runtime = checkRuntime(await this.request('inspect', {}, CHECK_TIMEOUT_MS));
     if (runtime?.status !== 'ready' || !runtime.models?.length) {
       throw new HostError(runtime?.status === 'no-models'
         ? `Pi on ${this.alias} has no models in its current scope. Enable models in Pi there, then retry.`
         : `Pi on ${this.alias} is not ready. Check that "ssh ${this.alias} pi --version" works, then retry.`, 'pi_not_ready');
     }
-    const auth = await this.request('check_auth', { modelId: runtime.models[0].id }, CHECK_TIMEOUT_MS);
+    const auth = checkAuthInfo(await this.request('check_auth', { modelId: runtime.models[0].id }, CHECK_TIMEOUT_MS));
     if (auth?.status !== 'ready') {
       throw new HostError(`Pi on ${this.alias} is not signed in. Run "ssh ${this.alias}", start pi and sign in with /login (or add an API key), then retry.`, 'pi_signin');
     }
@@ -310,4 +310,58 @@ class SshHost extends EventEmitter {
   }
 }
 
-module.exports = { SshHost, HostError, validateAlias, sshArgs, sshFailure, checkFacts, parseKeyValues, SSH_OPTIONS, CONNECT_COMMAND };
+
+// ---- Responses from a host ---------------------------------------------------------
+// A host is not trusted: every response is checked and copied field by field before use.
+const RUNTIME_STATUSES = new Set(['ready', 'missing', 'no-models', 'unsupported']);
+const AUTH_STATUSES = new Set(['ready', 'not_ready', 'invalid']);
+const AUTH_SOURCES = new Set(['sign-in', 'api-key']);
+const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const isRecord = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const shortText = (value, max = 500) => typeof value === 'string' && value.length <= max;
+const invalidResponse = (what) => new HostError(`The host sent an invalid ${what}.`, 'invalid_response');
+
+function checkRuntime(value) {
+  if (!isRecord(value) || !RUNTIME_STATUSES.has(value.status)) throw invalidResponse('Pi status');
+  const result = { status: value.status };
+  if (value.version !== undefined) {
+    if (!shortText(value.version, 64)) throw invalidResponse('Pi status');
+    result.version = value.version;
+  }
+  if (value.message !== undefined) {
+    if (!shortText(value.message, 1000)) throw invalidResponse('Pi status');
+    result.message = value.message;
+  }
+  if (value.models !== undefined) {
+    if (!Array.isArray(value.models) || value.models.length > 2000) throw invalidResponse('model list');
+    result.models = value.models.map((model) => {
+      if (!isRecord(model) || !shortText(model.id, 300) || !model.id || !shortText(model.name, 300) || !shortText(model.provider, 200)) throw invalidResponse('model list');
+      return { id: model.id, name: model.name, provider: model.provider };
+    });
+  }
+  return result;
+}
+
+function checkAuthInfo(value) {
+  if (!isRecord(value) || !AUTH_STATUSES.has(value.status)) throw invalidResponse('sign-in status');
+  if (value.provider !== undefined && !shortText(value.provider, 200)) throw invalidResponse('sign-in status');
+  if (value.source !== undefined && !AUTH_SOURCES.has(value.source)) throw invalidResponse('sign-in status');
+  return { status: value.status, ...(value.provider !== undefined ? { provider: value.provider } : {}), ...(value.source !== undefined ? { source: value.source } : {}) };
+}
+
+function checkLevels(value) {
+  if (!isRecord(value) || !Array.isArray(value.levels) || !value.levels.length || !value.levels.every((level) => EFFORTS.has(level))) throw invalidResponse('list of thinking levels');
+  return [...value.levels];
+}
+
+const remotePath = (value) => typeof value === 'string' && value.startsWith('/') && value.length <= 4096 && !value.includes('\0');
+function checkListing(value) {
+  if (!isRecord(value) || !remotePath(value.path) || !remotePath(value.home) || !(value.parent === null || remotePath(value.parent))
+    || !Array.isArray(value.entries) || value.entries.length > 10_000
+    || !value.entries.every((name) => typeof name === 'string' && name && name.length <= 255 && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\0'))) {
+    throw invalidResponse('folder list');
+  }
+  return { path: value.path, parent: value.parent, home: value.home, entries: [...value.entries] };
+}
+
+module.exports = { checkRuntime, checkAuthInfo, checkLevels, checkListing, SshHost, HostError, validateAlias, sshArgs, sshFailure, checkFacts, parseKeyValues, SSH_OPTIONS, CONNECT_COMMAND };

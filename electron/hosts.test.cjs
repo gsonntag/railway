@@ -219,3 +219,41 @@ test('disconnecting or removing a host while it connects leaves no connection be
   assert.equal(remote.connected, false);
   await waitFor(() => sshChildren().length === 0, 5_000, 'no ssh is left running after removing a connecting host');
 });
+
+test('relay events and responses from a host are checked before use', async (t) => {
+  const { RelayClient } = require('../relay/client.cjs');
+  const { PassThrough } = require('node:stream');
+  const input = new PassThrough();
+  const client = new RelayClient(input, new PassThrough());
+  const seen = [];
+  client.on('event', (event) => seen.push(event.sessionId));
+  for (const sessionId of ['../escape', '__proto__', '', 'x'.repeat(81), 'ok-session']) {
+    input.write(`${JSON.stringify({ type: 'event', sessionId, seq: 1, event: { type: 'text', turnId: 't1', text: 'hi' } })}\n`);
+  }
+  input.write(`${JSON.stringify({ type: 'event', sessionId: 'ok-session', seq: 0, event: { type: 'text' } })}\n`);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(seen, ['ok-session'], 'only events for valid session IDs with seq ≥ 1 are passed on');
+
+  const ctx = await setup(t);
+  const added = await ctx.registry.add('dev@india', 'India');
+  const host = ctx.registry.hosts.get(added.id);
+  // A malformed event never throws out of the event handler, and is skipped without a gap.
+  for (const event of [null, { type: 'text', turnId: 5, text: 'x' }, { type: 'settled' }, 'text']) {
+    assert.doesNotThrow(() => host.emit('relay-event', { sessionId: 'never-seen', seq: 1, event }));
+  }
+  const reply = (data) => { host.request = async () => data; };
+  reply({ status: 'ready', models: 'all of them' });
+  await assert.rejects(ctx.registry.inspect(added.id), (error) => error.code === 'invalid_response');
+  reply({ status: 'ready', models: [{ id: 'a/b', name: 'B', provider: 'a', extra: '<img>' }], version: '1.9.1' });
+  assert.deepEqual(await ctx.registry.inspect(added.id), { status: 'ready', models: [{ id: 'a/b', name: 'B', provider: 'a' }], version: '1.9.1' });
+  reply({ levels: ['low', 'rm -rf'] });
+  await assert.rejects(ctx.registry.thinkingLevels(added.id, 'a/b'), (error) => error.code === 'invalid_response');
+  reply({ levels: ['low', 'high'] });
+  assert.deepEqual(await ctx.registry.thinkingLevels(added.id, 'a/b'), ['low', 'high']);
+  reply({ path: '/home/dev', parent: '/home', home: '/home/dev', entries: ['ok', '../up'] });
+  await assert.rejects(ctx.registry.listDirectories(added.id), (error) => error.code === 'invalid_response');
+  reply({ path: '/home/dev', parent: '/home', home: '/home/dev', entries: ['ok', 'src'] });
+  assert.deepEqual(await ctx.registry.listDirectories(added.id), { path: '/home/dev', parent: '/home', home: '/home/dev', entries: ['ok', 'src'] });
+  reply({ status: 'ready', provider: 42 });
+  await assert.rejects(ctx.registry.checkAuth(added.id, 'a/b'), (error) => error.code === 'invalid_response');
+});

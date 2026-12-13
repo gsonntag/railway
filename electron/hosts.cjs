@@ -6,8 +6,8 @@ const { randomUUID } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const { join } = require('node:path');
-const { SshHost, HostError, validateAlias } = require('./ssh-host.cjs');
-const { turnFromStarted, settledStatus, settledState } = require('../relay/protocol.cjs');
+const { SshHost, HostError, validateAlias, checkRuntime, checkAuthInfo, checkLevels, checkListing } = require('./ssh-host.cjs');
+const { ID_PATTERN, turnFromStarted, settledStatus, settledState } = require('../relay/protocol.cjs');
 const { sessionTitle, validateId } = require('../runner/pi-runner.cjs');
 
 const HOSTS_VERSION = 1;
@@ -311,7 +311,7 @@ class HostRegistry {
     const host = this.remote(hostId);
     const params = path === undefined || path === null || path === '' ? {} : { path: validateRemotePath(path) };
     await host.connect();
-    return host.request('list_directories', params);
+    return checkListing(await host.request('list_directories', params));
   }
 
   // ---- Pi on a host --------------------------------------------------------------
@@ -320,18 +320,18 @@ class HostRegistry {
     const host = this.host(hostId);
     if (host === this.local) return host.inspect();
     if (!host.connected) throw new HostError(`Railyard is not connected to ${host.record.label}.`, 'disconnected');
-    host.runtime = await host.request('inspect');
+    host.runtime = checkRuntime(await host.request('inspect'));
     return host.runtime;
   }
 
   checkAuth(hostId, modelId) {
     const host = this.host(hostId);
-    return host === this.local ? host.checkAuth(modelId) : host.request('check_auth', { modelId });
+    return host === this.local ? host.checkAuth(modelId) : host.request('check_auth', { modelId }).then(checkAuthInfo);
   }
 
   async thinkingLevels(hostId, modelId) {
     const host = this.host(hostId);
-    return host === this.local ? host.thinkingLevels(modelId) : (await host.request('thinking_levels', { modelId })).levels;
+    return host === this.local ? host.thinkingLevels(modelId) : checkLevels(await host.request('thinking_levels', { modelId }));
   }
 
   // ---- Sessions ------------------------------------------------------------------
@@ -457,7 +457,15 @@ class HostRegistry {
     host.scheduleRetry(this.retryBase, this.retryMax, () => !this.closed && this.hosts.get(host.id) === host && this.openHostId === host.id);
   }
 
-  onRelayEvent(host, { sessionId, seq, event }) {
+  // Events come from an untrusted host: a malformed one is skipped and never throws out of here.
+  onRelayEvent(host, message) {
+    try {
+      this.applyRelayEvent(host, message);
+    } catch {}
+  }
+
+  applyRelayEvent(host, { sessionId, seq, event }) {
+    if (typeof sessionId !== 'string' || !Number.isSafeInteger(seq) || !event || typeof event !== 'object') return;
     if (this.store?.get(sessionId) ? this.sessionHost(sessionId) !== host : this.sessionHosts.get(sessionId) !== host.id) return;
     const cursor = this.cursor(sessionId);
     if (seq <= cursor) return; // Already applied.
@@ -468,6 +476,11 @@ class HostRegistry {
       return;
     }
     this.cursors.set(sessionId, seq);
+    if (!validEvent(event)) {
+      // Skip it but keep the cursor moving, so the next event is not taken for a gap.
+      try { this.store?.setCursor(sessionId, seq); } catch {}
+      return;
+    }
     this.applyToCache(host, sessionId, seq, event);
     this.forward(sessionId, event);
     if (event.type === 'settled' || event.type === 'state') this.scheduleIdle(host);
@@ -559,6 +572,19 @@ class HostRegistry {
     for (const timer of this.idleTimers.values()) clearTimeout(timer);
     for (const host of this.hosts.values()) host.disconnect();
     await this.local.close();
+  }
+}
+
+const isTurnId = (value) => typeof value === 'string' && ID_PATTERN.test(value);
+const isString = (value) => typeof value === 'string';
+function validEvent(event) {
+  switch (event.type) {
+    case 'turn_started': return isTurnId(event.turnId) && isString(event.prompt) && isString(event.modelId) && isString(event.effort);
+    case 'text': return isTurnId(event.turnId) && isString(event.text);
+    case 'activity': return isTurnId(event.turnId) && isString(event.label);
+    case 'settled': return isTurnId(event.turnId);
+    case 'state': return isString(event.state);
+    default: return isString(event.type);
   }
 }
 
