@@ -88,8 +88,9 @@ test('H0: a failed turn\'s settled event carries Pi\'s error into the session lo
   assert.equal(turn.errorMessage, settled.errorMessage);
   // relay.log says the turn failed, and nothing of Pi's error. The connection's own output
   // (the protocol on stdout aside) carries none of it either.
-  const relayLog = fs.readFileSync(join(fixture.home, '.railyard', 'relay', 'relay.log'), 'utf8');
-  assert.match(relayLog, /turn settled \(failed\)/u);
+  // The daemon sends the events before it writes this line, so wait for it rather than read once.
+  const relayLogPath = join(fixture.home, '.railyard', 'relay', 'relay.log');
+  const relayLog = await waitFor(() => { const text = fs.readFileSync(relayLogPath, 'utf8'); return /turn settled \(failed\)/u.test(text) && text; }, { message: 'relay.log never said the turn failed' });
   assert.doesNotMatch(relayLog, /marker-h0-relay|Azure|zzzz/u);
   assert.doesNotMatch(consoleText.split('\n').filter((line) => !line.startsWith('{')).join('\n'), /marker-h0-relay/u);
   // A failure without a message from Pi logs no errorMessage field.
