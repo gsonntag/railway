@@ -384,6 +384,27 @@ Evidence after building it:
 | 5. No terminal data, diff or message in relay.log, event log or cache | passed | passed (profile and relay folder scanned for markers) | passed | not run |
 | 6. Two Railyard windows on one terminal, both see output, both type | passed (two relay clients; two windows in main; two registries) | not run (the packaged app has one window) | passed (two Railyard registries on the same terminal) | not run |
 
+### Review fixes
+
+A reviewer subagent read the whole side-panel diff. It found no shell, path or git-argument injection, no ownership bypass and nothing logged. Its confirmed findings were fixed, each with a test that fails without the fix:
+
+1. **Push to an upstream with another name** (fc9d930). A branch made with `git checkout -b my-feature origin/main` pushed onto `origin/main`, which plain `git push` refuses. Push now refuses with `upstream_mismatch`, and the Unpushed section shows why instead of a Push button.
+2. **Nested repositories were hidden but committed** (f927dc3). They are now listed as "Repository" entries, committed as a link.
+3. **A carriage return before `diff --git` cut a file's diff short** (9d053dc). The patch is now split only after a newline.
+4. **A malformed git reply from a host could unmount the app** (acef1ee). Main checks each reply field by field, and each panel tab has an error boundary.
+5. **Output from closed terminals piled up in the renderer** (f31dbba). Closed IDs are remembered and their output dropped; the early buffer is bounded; nothing is sent once closing starts.
+6. **Emoji cut in two** in large remote pastes and at the ring buffer's start (32762c0).
+
+Plausible findings, not fixed:
+- **The enclosing repository is used.** A session folder inside a home-folder "dotfiles" repo shows that repo's untracked files, and "Let AI write it" would send their contents (up to 64 KiB) to the model provider. It needs such a repo and a click.
+- **An early cancel can be lost.** Cancelling within milliseconds of "Let AI write it" may leave Pi running until it finishes or times out (120 s). The result is discarded.
+- **Output can be lost on reattach.** Live lines arriving with the `terminal_attach` reply may be dropped from the redraw.
+- **Relay terminals need `ps`.** On a host without procps every terminal fails after 5 s with a generic message.
+
+### End-to-end check with real Pi
+
+**Not run.** It needs a throwaway or low-limit API key to copy to the host with the Pi setup copy, and none was available. The pieces it would chain were each checked on the real-SSH container (Pi setup copy in `pi-setup-sync-plan.md`; terminals, Diff, commit and push in T6), with a fake Pi standing in for the model.
+
 ### Not run
 
 - **A macOS host**, and with it the BSD form of `script`. No macOS host was reachable.
