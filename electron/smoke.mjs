@@ -132,6 +132,15 @@ try {
   await page.getByRole('button', { name: 'Resume queue' }).click();
   await expect(page.getByText('Fake Pi completed: Run after failure (turn 3)')).toBeVisible();
 
+  // A Pi crash fails that reply; the next message starts Pi again in the same session.
+  await message.fill('simulate crash');
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Pi stopped unexpectedly. Send a message to start it again', { exact: false })).toBeVisible();
+  await message.fill('After the crash');
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Fake Pi completed: After the crash (turn 1)')).toBeVisible();
+  await expect(page.locator('.local-banner')).toHaveCount(0);
+
   const viewport = () => page.evaluate(() => [innerWidth, innerHeight]);
   const resize = (width, height) => app.evaluate(({ BrowserWindow }, size) => {
     BrowserWindow.getAllWindows()[0].setContentSize(...size);

@@ -72,6 +72,11 @@ async function handle(request) {
       aborting = false;
       setImmediate(async () => {
         if (aborting) return;
+        if (request.message === 'simulate crash') {
+          send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Partial' } });
+          setTimeout(() => process.exit(1), 50);
+          return;
+        }
         if (request.message === 'simulate failure') {
           await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_DELAY_MS || 100)));
           send({ type: 'message_end', message: { role: 'assistant', stopReason: 'error' } });

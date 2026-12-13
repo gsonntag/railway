@@ -44,6 +44,7 @@ const newSession = (modelId = ''): LocalSession => ({
   saved: false, transcript: 'loaded', lastState: null, updatedAt: '',
 });
 const interruptedNotice = 'Pi was working on this when Railyard closed. That work was stopped.';
+const stoppedSession = 'This Pi session has stopped. Send your message again to restart it.';
 const unreadableNotice = 'This session’s saved transcript could not be read.';
 const restoredSession = (entry: SavedSession): LocalSession => ({
   ...newSession(entry.modelId ?? ''), id: entry.id, title: entry.title, cwd: entry.cwd, effort: entry.effort ?? 'medium',
@@ -92,7 +93,7 @@ export function LocalApp() {
       return;
     }
     if (event.type === 'exit') {
-      updateSession(event.sessionId, (session) => ({ ...session, phase: 'failed', queuePaused: true, lastState: 'failed', notice: 'Pi exited unexpectedly. Start a new session to continue.' }));
+      updateSession(event.sessionId, (session) => ({ ...session, runnerStarted: false, phase: 'failed', queuePaused: true, notice: 'Pi stopped unexpectedly. Send a message to start it again; the conversation continues.' }));
       return;
     }
     if (event.type !== 'settled') return;
@@ -278,6 +279,7 @@ export function LocalApp() {
           turns: alreadyDisplayed ? current.turns.map((entry) => entry.id === turn.id ? { ...entry, status: 'error' } : entry) : current.turns,
           queue: fromQueue && !alreadyDisplayed ? [turn, ...current.queue] : current.queue,
           activeTurnId: alreadyDisplayed ? null : current.activeTurnId,
+          runnerStarted: errorMessage(error) === stoppedSession ? false : current.runnerStarted,
           phase: errorMessage(error) === 'Pi session startup was stopped.' ? 'paused' : 'failed',
           queuePaused: true,
           notice: errorMessage(error) === 'Pi session startup was stopped.' ? 'Pi stopped. Your message remains in the composer.' : errorMessage(error),
