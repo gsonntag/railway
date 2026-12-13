@@ -182,6 +182,20 @@ class SessionStore {
     } else this.scheduleFlush(id);
   }
 
+  // A remote session whose relay log went back in time: drop the cached turns and cursor so
+  // they are rebuilt from the relay's log.
+  resetRemote(id) {
+    validateSessionId(id);
+    const entry = this.entries.get(id);
+    if (this.closed || !entry) return;
+    const transcript = this.transcriptForWrite(id);
+    transcript.turns = [];
+    transcript.lastSeq = 0;
+    entry.lastSeq = 0;
+    transcript.dirty = true;
+    this.flush(id);
+  }
+
   // Marks one session's current work as stopped by Railyard, for example when its window closes.
   interruptSession(id) {
     validateSessionId(id);

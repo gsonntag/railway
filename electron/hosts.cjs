@@ -426,7 +426,17 @@ class HostRegistry {
   subscribe(host, sessionId) {
     if (this.syncing.has(sessionId)) return this.syncing.get(sessionId);
     this.live.delete(sessionId);
-    const pending = host.request('subscribe', { sessionId, afterSeq: this.cursor(sessionId) }).then((result) => {
+    const request = (afterSeq) => host.request('subscribe', { sessionId, afterSeq }).then((result) => {
+      // The host's log is behind what the cache has seen (its relay folder was replaced or
+      // restored): forget the cached turns and cursor, and rebuild them from the start.
+      if (afterSeq > 0 && Number.isSafeInteger(result?.lastSeq) && result.lastSeq < afterSeq) {
+        this.cursors.set(sessionId, 0);
+        try { this.store?.resetRemote(sessionId); } catch {}
+        return request(0);
+      }
+      return result;
+    });
+    const pending = request(this.cursor(sessionId)).then((result) => {
       if (typeof result?.cwd === 'string') this.remoteCwd.set(sessionId, result.cwd);
       this.live.add(sessionId);
       const entry = this.store?.get(sessionId);

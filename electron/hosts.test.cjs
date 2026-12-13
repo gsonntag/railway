@@ -257,3 +257,46 @@ test('relay events and responses from a host are checked before use', async (t) 
   reply({ status: 'ready', provider: 42 });
   await assert.rejects(ctx.registry.checkAuth(added.id, 'a/b'), (error) => error.code === 'invalid_response');
 });
+
+test('a relay log shorter than the saved cursor is rebuilt from the start', async (t) => {
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '100' } });
+  const host = await ctx.registry.add('dev@juliet', 'Juliet');
+  const sessionId = 'remote-reset';
+  fs.mkdirSync(join(ctx.fixture.home('juliet'), 'work'));
+  ctx.registry.openSession(sessionId, host.id);
+  await ctx.registry.startSession({ sessionId, hostId: host.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  const logFile = join(ctx.fixture.relayDir('juliet'), 'sessions', sessionId, 'events.jsonl');
+  const readRelayLog = () => fs.readFileSync(logFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const settledTurns = () => readRelayLog().filter((record) => record.event.type === 'settled').length;
+  for (const [index, message] of ['First turn', 'Second turn'].entries()) {
+    await ctx.registry.prompt({ sessionId, turnId: `turn-${index + 1}`, message, modelId: MODEL, thinkingLevel: 'low' });
+    await waitFor(() => settledTurns() === index + 1 && ctx.store.get(sessionId).state === 'idle');
+  }
+  const cursor = ctx.store.remoteCursor(sessionId);
+  assert.equal(cursor, readRelayLog().at(-1).seq);
+
+  // The host's relay log goes back in time: only the first turn is left (a restored backup,
+  // or the relay folder replaced). The daemon is stopped while the log is rewritten.
+  ctx.registry.disconnect(host.id);
+  const pidFile = join(ctx.fixture.relayDir('juliet'), 'relay.pid');
+  const daemon = Number(fs.readFileSync(pidFile, 'utf8'));
+  process.kill(daemon, 'SIGKILL');
+  await waitFor(() => { try { process.kill(daemon, 0); return false; } catch { return true; } });
+  const records = readRelayLog();
+  const firstEnd = records.findIndex((record) => record.event.type === 'settled');
+  const kept = records.slice(0, records.findIndex((record, index) => index > firstEnd && record.event.type === 'state') + 1);
+  fs.writeFileSync(logFile, `${kept.map((record) => JSON.stringify(record)).join('\n')}\n`);
+  const metaFile = join(ctx.fixture.relayDir('juliet'), 'sessions', sessionId, 'meta.json');
+  fs.writeFileSync(metaFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(metaFile, 'utf8')), lastSeq: kept.at(-1).seq, state: 'idle' }));
+  assert.ok(kept.at(-1).seq < cursor);
+
+  // Reconnecting rebuilds the transcript from seq 0, and a new turn is applied, not skipped.
+  await ctx.registry.connect(host.id);
+  await waitFor(() => ctx.store.remoteCursor(sessionId) === kept.at(-1).seq, 10_000, 'the cursor follows the shorter log');
+  await ctx.registry.prompt({ sessionId, turnId: 'turn-3', message: 'Third turn', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => settledTurns() === 2 && ctx.store.get(sessionId).state === 'idle' && ctx.store.remoteCursor(sessionId) === readRelayLog().at(-1).seq, 10_000);
+  ctx.store.flush(sessionId);
+  const cached = ctx.store.readTranscript(sessionId).turns;
+  assert.deepEqual(cached.map((turn) => turn.prompt), ['First turn', 'Third turn']);
+  assert.equal(hash(cached), hash(turnsFromEvents(readRelayLog().map((record) => record.event))));
+});
