@@ -3,8 +3,9 @@ const { readdirSync } = require('node:fs');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 
-const { assertWorkspaceFrame } = require('./bridge-guard.cjs');
+const { createLocalHandlers, registerLocalHandlers } = require('./ipc-handlers.cjs');
 const { LocalServer } = require('./local-server.cjs');
+const { SessionStore } = require('./session-store.cjs');
 
 const origin = 'railyard://workspace';
 const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -12,6 +13,7 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'railyard', privileges: { standa
 
 let mainWindow;
 let localServer;
+let sessionStore;
 let closingServer = false;
 
 function serveBundle(browserSession) {
@@ -65,31 +67,27 @@ function createWindow() {
   return window.loadURL(`${origin}/`);
 }
 
-function registerLocalHandlers() {
-  const handle = (channel, operation) => ipcMain.handle(channel, async (event, ...args) => {
-    assertWorkspaceFrame(event, mainWindow);
-    return operation(...args);
-  });
-  handle('local:inspect', () => localServer.inspect());
-  handle('local:check-auth', (modelId) => localServer.checkAuth(modelId));
-  handle('local:thinking-levels', (modelId) => localServer.thinkingLevels(modelId));
-  handle('local:choose-project', async () => {
-    const result = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory', 'createDirectory'] });
-    return result.canceled ? null : localServer.selectProject(result.filePaths[0]);
-  });
-  handle('local:start-session', (options) => localServer.startSession(options));
-  handle('local:prompt', (options) => localServer.prompt(options));
-  handle('local:stop-session', (sessionId) => localServer.stopSession(sessionId));
-}
-
 app.whenReady().then(async () => {
   serveBundle(session.fromPartition('railyard-preview'));
+  sessionStore = new SessionStore({
+    dir: join(app.getPath('userData'), 'sessions'),
+    onError: (error) => console.error('Could not update the Railyard session cache:', error.message),
+  });
+  sessionStore.load();
   localServer = new LocalServer({
+    store: sessionStore,
     emit: (event) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('local:event', event);
     },
   });
-  registerLocalHandlers();
+  registerLocalHandlers(ipcMain, createLocalHandlers({
+    server: localServer,
+    store: sessionStore,
+    chooseFolder: async () => {
+      const result = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory', 'createDirectory'] });
+      return result.canceled ? null : result.filePaths[0];
+    },
+  }), () => mainWindow);
   await createWindow();
   app.on('activate', () => {
     if (!BrowserWindow.getAllWindows().length) createWindow().catch(fail);

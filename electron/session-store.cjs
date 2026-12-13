@@ -154,6 +154,18 @@ class SessionStore {
     else this.scheduleFlush(id);
   }
 
+  // Marks one session's current work as stopped by Railyard, for example when its window closes.
+  interruptSession(id) {
+    validateSessionId(id);
+    const entry = this.entries.get(id);
+    if (this.closed || !entry) return;
+    const transcript = this.transcriptForWrite(id);
+    for (const turn of transcript.turns) if (turn.status === 'active') turn.status = 'stopped';
+    transcript.dirty = true;
+    this.flush(id);
+    this.updateSession(id, { state: 'interrupted' });
+  }
+
   flush(id) {
     const timer = this.timers.get(id);
     if (timer !== undefined) {

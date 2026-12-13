@@ -124,11 +124,14 @@ class PiRpc {
 }
 
 class LocalServer {
-  constructor({ executablePath = process.env.RAILYARD_PI_PATH, env = process.env, platform = process.platform, emit = () => {} } = {}) {
+  constructor({ executablePath = process.env.RAILYARD_PI_PATH, env = process.env, platform = process.platform, emit = () => {}, store = null } = {}) {
     this.executablePath = executablePath;
     this.env = { ...env, PATH: buildPath(env.PATH) };
     this.platform = platform;
     this.emit = emit;
+    // Optional session cache (electron/session-store.cjs). Main records into it
+    // from the same Pi events it forwards to the renderer.
+    this.store = store;
     this.sessions = new Map();
     this.startingSessions = new Set();
     this.startingPromises = new Map();
@@ -298,9 +301,19 @@ class LocalServer {
     const model = this.models.find(({ id }) => id === modelId);
     if (!model) throw new Error('Choose a model provided by Pi.');
     if (!SAFE_EFFORTS.has(thinkingLevel)) throw new Error('Choose a supported thinking level.');
-    const selectedDirectory = this.projects.get(projectId);
-    if (!selectedDirectory) throw new Error('Choose a project folder before starting a session.');
-    const directory = await canonicalDirectory(selectedDirectory);
+    const saved = this.store?.get(sessionId);
+    let directory;
+    if (projectId === undefined) {
+      // A saved session: the folder comes from the cache, never from the renderer.
+      if (!saved || saved.host?.kind !== 'local') throw new Error('Choose a project folder before starting a session.');
+      directory = await canonicalDirectory(saved.cwd);
+      if (directory !== saved.cwd) throw new Error('That project folder is unavailable. Choose it again and retry.');
+    } else {
+      const selectedDirectory = this.projects.get(projectId);
+      if (!selectedDirectory) throw new Error('Choose a project folder before starting a session.');
+      directory = await canonicalDirectory(selectedDirectory);
+      if (saved && saved.cwd !== directory) throw new Error('A session cannot change its project folder.');
+    }
     if (this.sessions.has(sessionId)) {
       const existing = this.sessions.get(sessionId);
       if (existing.cwd !== directory) throw new Error('A session cannot change its project folder.');
@@ -331,7 +344,7 @@ class LocalServer {
       }
       // A resumed Pi session keeps the name it was given on its first message.
       const state = await worker.request('get_state').catch(() => null);
-      const named = typeof state?.sessionName === 'string' && state.sessionName.length > 0;
+      const named = Boolean(saved) || (typeof state?.sessionName === 'string' && state.sessionName.length > 0);
       if (this.cancelledStarts.delete(sessionId)) throw new Error('Pi session startup was stopped.');
       this.sessions.set(sessionId, { worker, cwd: directory, named, activeTurn: null, hasPrompt: false, configuring: false, stopRequested: false, stopping: false, turnFailed: false, processFailed: false, authenticatedModels: new Set([modelId]) });
       return { sessionId };
@@ -343,7 +356,7 @@ class LocalServer {
 
   async prompt(options) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('Invalid prompt options.');
-    const { sessionId, turnId, message, modelId, thinkingLevel } = options;
+    const { sessionId, turnId, message, modelId, thinkingLevel, delivery } = options;
     if (this.closing) throw new Error('Railyard is closing.');
     validateId(sessionId, 'session');
     if (this.cancelledPrompts.delete(sessionId)) return { accepted: false, aborted: true };
@@ -354,8 +367,11 @@ class LocalServer {
     if (session.activeTurn || session.configuring) throw new Error('Pi is already working on this session.');
     if (!this.models.some(({ id }) => id === modelId)) throw new Error('Choose a model provided by Pi.');
     if (!SAFE_EFFORTS.has(thinkingLevel)) throw new Error('Choose a supported thinking level.');
+    if (delivery !== undefined && delivery !== 'next' && delivery !== 'queued') throw new Error('Invalid message delivery.');
 
     session.activeTurn = turnId;
+    // Collects this turn's output until Pi accepts the prompt and it can be recorded.
+    session.record = { turnId, text: '', activity: 'Working…', recorded: false, final: null };
     session.hasPrompt = true;
     session.configuring = true;
     session.stopRequested = false;
@@ -381,7 +397,9 @@ class LocalServer {
       }
 
       session.configuring = false;
+      const startedAt = new Date().toISOString();
       await session.worker.request('prompt', { message }, 15_000);
+      this.recordAccepted(sessionId, session, { turnId, message, modelId, thinkingLevel, delivery, startedAt });
       if (!session.named) {
         session.named = true;
         session.worker.request('set_session_name', { name: sessionTitle(message) }).catch(() => {});
@@ -425,17 +443,58 @@ class LocalServer {
     } finally { session.stopping = false; }
   }
 
+  recordAccepted(sessionId, session, { turnId, message, modelId, thinkingLevel, delivery, startedAt }) {
+    const record = session.record;
+    if (!this.store || record?.turnId !== turnId) return;
+    try {
+      const fields = { modelId, effort: thinkingLevel, state: record.final?.state ?? 'working' };
+      if (this.store.get(sessionId)) this.store.updateSession(sessionId, fields);
+      else this.store.createSession({ id: sessionId, host: { kind: 'local' }, title: sessionTitle(message), cwd: session.cwd, ...fields });
+      this.store.addTurn(sessionId, {
+        id: turnId, prompt: message, modelId, modelName: this.models.find(({ id }) => id === modelId)?.name ?? modelId,
+        effort: thinkingLevel, ...(delivery ? { delivery } : {}), text: record.text, activity: record.activity,
+        status: record.final?.status ?? 'active', startedAt, ...(record.final ? { settledAt: record.final.settledAt } : {}),
+      });
+      record.recorded = true;
+    } catch {}
+  }
+
+  // Records a turn's final status and the session's last known state.
+  recordSettled(sessionId, session, turnId, status, state) {
+    const record = session.record;
+    if (!this.store || record?.turnId !== turnId) return;
+    const settledAt = new Date().toISOString();
+    if (!record.recorded) {
+      record.final = { status, state, settledAt };
+      return;
+    }
+    try {
+      this.store.updateTurn(sessionId, turnId, { status, activity: record.activity, settledAt });
+      this.store.updateSession(sessionId, { state });
+    } catch {}
+  }
+
   handleEvent(sessionId, event) {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     const turnId = session.activeTurn;
+    const record = turnId && session.record?.turnId === turnId ? session.record : null;
     if (event.type === 'message_update' && turnId) {
       const update = event.assistantMessageEvent;
       if (update?.type === 'text_delta' && typeof update.delta === 'string') {
+        if (record) {
+          record.text += update.delta;
+          if (record.recorded) try { this.store.appendText(sessionId, turnId, update.delta); } catch {}
+        }
         this.emit({ type: 'text', sessionId, turnId, text: update.delta });
       }
     } else if (event.type === 'tool_execution_start' && turnId && typeof event.toolName === 'string') {
-      this.emit({ type: 'activity', sessionId, turnId, label: `Using ${safeToolName(event.toolName)}` });
+      const label = `Using ${safeToolName(event.toolName)}`;
+      if (record) {
+        record.activity = label;
+        if (record.recorded) try { this.store.updateTurn(sessionId, turnId, { activity: label }, { flush: false }); } catch {}
+      }
+      this.emit({ type: 'activity', sessionId, turnId, label });
     } else if (event.type === 'message_end' && event.message?.role === 'assistant' && turnId) {
       if (event.message.stopReason === 'error') session.turnFailed = true;
     } else if (event.type === 'agent_settled' && turnId) {
@@ -444,13 +503,17 @@ class LocalServer {
       session.activeTurn = null;
       session.stopping = false;
       session.turnFailed = false;
+      this.recordSettled(sessionId, session, turnId, aborted ? 'stopped' : failed ? 'error' : 'done', aborted ? 'stopped' : failed ? 'failed' : 'idle');
       this.emit({ type: 'settled', sessionId, turnId, aborted, failed });
     } else if (event.type === 'exit') {
       session.processFailed = true;
       if (turnId) {
         session.activeTurn = null;
         session.stopping = false;
+        this.recordSettled(sessionId, session, turnId, 'error', 'failed');
         this.emit({ type: 'settled', sessionId, turnId, aborted: false, failed: true });
+      } else if (this.store?.get(sessionId)) {
+        try { this.store.updateSession(sessionId, { state: 'failed' }); } catch {}
       }
       this.emit({ type: 'exit', sessionId });
     }
@@ -460,6 +523,10 @@ class LocalServer {
     for (const sessionId of this.startingSessions) this.cancelledStarts.add(sessionId);
     const pending = [...this.startingPromises.values()];
     const workers = [...this.workers].filter((worker) => worker !== this.catalog);
+    // Work stopped by closing is recorded as interrupted, not as a failure.
+    for (const [sessionId, session] of this.sessions) {
+      if (session.activeTurn && session.record?.recorded) try { this.store.interruptSession(sessionId); } catch {}
+    }
     this.sessions.clear();
     this.projects.clear();
     this.cancelledPrompts.clear();
@@ -474,6 +541,7 @@ class LocalServer {
     await Promise.all([...this.workers].map((worker) => worker.close()));
     this.workers.clear();
     this.catalog = null;
+    this.store?.close();
   }
 }
 

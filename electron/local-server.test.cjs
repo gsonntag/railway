@@ -250,3 +250,142 @@ test('a new server reopens the same Pi session for the same ID and folder', asyn
   assert.deepEqual(workers.map((entry) => valueAfter(entry.args, '--session-id')), [sessionId, sessionId]);
   assert.deepEqual(workers.map((entry) => entry.cwd), [await realpath(project), await realpath(project)]);
 });
+
+const { SessionStore } = require('./session-store.cjs');
+const { createLocalHandlers } = require('./ipc-handlers.cjs');
+
+async function recorded(t, env = {}) {
+  const fixture = await setup({ env });
+  const project = join(fixture.root, 'project');
+  await mkdir(project);
+  const dir = join(fixture.root, 'user-data', 'sessions');
+  const store = new SessionStore({ dir });
+  store.load();
+  const server = new LocalServer({ executablePath: fixture.executable, env: { ...process.env, ...env }, platform: process.platform, store, emit: (event) => fixture.events.push(event) });
+  await fixture.server.close();
+  t.after(async () => { await server.close(); await fixture.cleanup(); });
+  await server.inspect();
+  const handlers = createLocalHandlers({ server, store, chooseFolder: async () => project });
+  const { id: projectId } = await handlers['local:choose-project']();
+  return { ...fixture, server, store, dir, project, projectId, handlers };
+}
+
+const modelId = 'test/test-model';
+const readJsonFile = async (path) => JSON.parse(await readFile(path, 'utf8'));
+
+test('the bridge exposes no path-taking method and resumes only sessions in the cache', async (t) => {
+  const log = join(tmpdir(), `railyard-bridge-${process.pid}.log`);
+  t.after(() => rm(log, { force: true }));
+  const fixture = await recorded(t, { RAILYARD_FAKE_ARGS_LOG: log });
+  const { handlers } = fixture;
+  assert.deepEqual(Object.keys(handlers).sort(), [
+    'local:check-auth', 'local:choose-project', 'local:inspect', 'local:list-sessions', 'local:load-session',
+    'local:prompt', 'local:start-session', 'local:stop-session', 'local:thinking-levels',
+  ]);
+  const workers = async () => (await readLog(log)).filter((entry) => entry.args?.includes('--session-id')).length;
+  // A folder named by the renderer is ignored: without a projectId only a cached ID can start.
+  await assert.rejects(() => handlers['local:start-session']({ sessionId: 'not-saved', cwd: fixture.project, modelId, thinkingLevel: 'low' }), /Choose a project folder/u);
+  await assert.rejects(() => handlers['local:load-session']('../x'), /identifier/u);
+  await assert.rejects(() => handlers['local:load-session']('not-saved'), /not saved/u);
+  assert.equal(await workers(), 0);
+
+  await handlers['local:start-session']({ sessionId: 'saved-1', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'saved-1', turnId: 'turn-1', message: 'Hello', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled');
+  await fixture.server.closeSessions();
+  await handlers['local:start-session']({ sessionId: 'saved-1', modelId, thinkingLevel: 'low' });
+  assert.equal(await workers(), 2);
+  await fixture.server.closeSessions();
+
+  // A saved session whose folder is gone does not start Pi.
+  fixture.store.createSession({ id: 'moved-1', title: 'Moved', cwd: join(fixture.root, 'gone'), modelId, effort: 'low' });
+  await assert.rejects(() => handlers['local:start-session']({ sessionId: 'moved-1', modelId, thinkingLevel: 'low' }),
+    (error) => error.message === 'That project folder is unavailable. Choose it again and retry.');
+  // A saved session cannot be bound to a different folder.
+  const other = join(fixture.root, 'other');
+  await mkdir(other);
+  const { id: otherId } = await fixture.server.selectProject(other);
+  await assert.rejects(() => handlers['local:start-session']({ sessionId: 'saved-1', projectId: otherId, modelId, thinkingLevel: 'low' }), /cannot change/u);
+  assert.equal(await workers(), 2);
+});
+
+test('a settled prompt leaves an idle session with one done turn holding the streamed text', async (t) => {
+  const fixture = await recorded(t);
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'session-1', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'session-1', turnId: 'turn-1', message: 'Fix the greeting in the header of the landing page\nand more', modelId, thinkingLevel: 'low', delivery: 'next' });
+  assert.equal(fixture.store.get('session-1').state, 'working');
+  await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-1');
+  const [entry] = await handlers['local:list-sessions']();
+  assert.equal(entry.id, 'session-1');
+  assert.equal(entry.state, 'idle');
+  assert.equal(entry.title, 'Fix the greeting in the header of the landing'.slice(0, 44));
+  assert.equal(entry.cwd, await realpath(fixture.project));
+  assert.equal(entry.modelId, modelId);
+  assert.equal(entry.effort, 'low');
+  const { turns } = await handlers['local:load-session']('session-1');
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].status, 'done');
+  assert.equal(turns[0].text, 'Fake Pi completed: Fix the greeting in the header of the landing page\nand more (turn 1)');
+  assert.equal(turns[0].activity, 'Using write');
+  assert.equal(turns[0].modelName, 'Test Model');
+  assert.equal(turns[0].delivery, 'next');
+  assert.ok(turns[0].startedAt && turns[0].settledAt);
+  // The files on disk say the same.
+  assert.equal((await readJsonFile(join(fixture.dir, 'index.json'))).sessions[0].state, 'idle');
+  assert.equal((await readJsonFile(join(fixture.dir, 'session-1.json'))).turns[0].status, 'done');
+});
+
+test('a session that never had a message accepted is not saved', async (t) => {
+  const fixture = await recorded(t);
+  await fixture.handlers['local:start-session']({ sessionId: 'unsent', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await assert.rejects(() => fixture.handlers['local:prompt']({ sessionId: 'unsent', turnId: 't', message: '   ', modelId, thinkingLevel: 'low' }));
+  assert.deepEqual(await fixture.handlers['local:list-sessions'](), []);
+});
+
+test('failed and stopped turns leave the matching session state', async (t) => {
+  const fixture = await recorded(t, { RAILYARD_FAKE_DELAY_MS: '1500' });
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'failing', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'failing', turnId: 'turn-fail', message: 'simulate failure', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-fail');
+  assert.equal(fixture.store.get('failing').state, 'failed');
+  assert.equal(fixture.store.readTranscript('failing').turns[0].status, 'error');
+
+  await handlers['local:start-session']({ sessionId: 'stopping', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'stopping', turnId: 'turn-stop', message: 'Hold', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'text' && event.turnId === 'turn-stop');
+  await handlers['local:stop-session']('stopping');
+  await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-stop');
+  assert.equal(fixture.store.get('stopping').state, 'stopped');
+  const [turn] = fixture.store.readTranscript('stopping').turns;
+  assert.equal(turn.status, 'stopped');
+  assert.match(turn.text, /Fake Pi completed: Hold/u);
+});
+
+test('closing the server mid-turn leaves the session interrupted', async (t) => {
+  const fixture = await recorded(t, { RAILYARD_FAKE_DELAY_MS: '5000' });
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'quitting', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'quitting', turnId: 'turn-1', message: 'Long task', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'text' && event.turnId === 'turn-1');
+  await fixture.server.close();
+  const reopened = new SessionStore({ dir: fixture.dir });
+  const [entry] = reopened.load();
+  assert.equal(entry.state, 'interrupted');
+  const [turn] = reopened.readTranscript('quitting').turns;
+  assert.equal(turn.status, 'stopped');
+  assert.match(turn.text, /Fake Pi completed: Long task/u, 'partial text is kept');
+  assert.ok(!fixture.events.some((event) => event.type === 'settled' && event.turnId === 'turn-1'), 'quitting is not reported as a failure');
+});
+
+test('closing all windows interrupts running sessions while the app keeps running', async (t) => {
+  const fixture = await recorded(t, { RAILYARD_FAKE_DELAY_MS: '5000' });
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'windowless', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'windowless', turnId: 'turn-1', message: 'Long task', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'text' && event.turnId === 'turn-1');
+  await fixture.server.closeSessions();
+  assert.equal(fixture.store.get('windowless').state, 'interrupted');
+  assert.equal(fixture.store.readTranscript('windowless').turns[0].status, 'stopped');
+});
