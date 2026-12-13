@@ -1,6 +1,6 @@
 # Plan: saved sessions and a host-aware session cache
 
-**Status:** Proposed, not started. Builds on the local Pi runner described in [`implementation-plan.md`](implementation-plan.md).
+**Status:** Implemented on the `saved-sessions` branch; see [Execution record](#execution-record). Builds on the local Pi runner described in [`implementation-plan.md`](implementation-plan.md).
 
 ## Objective
 
@@ -214,3 +214,59 @@ Run `npm run package && npm run test:app` before commits 4 and 5, and on Ubuntu 
 - Pi sessions: `docs/sessions.md` in the Pi 1.9.1 package
 - Pi CLI session options (`--session-id`, `--no-session`, `--session-dir`): `docs/cli.md`
 - Pi RPC `get_state`, `get_messages`, `set_session_name`: `docs/rpc-commands.md`
+
+## Execution record
+
+**Platform:** Ubuntu 24.04.4 LTS, arm64 (aarch64), headless with `xvfb-run -a`. Node.js 22.22.2, Electron 45.7.0. macOS and Ubuntu x64 were not available, so nothing below was run on them.
+
+**Pi:** the installed Pi CLI is **1.0.4** (`@earendil-works/pi-coding-agent`). That is below Railyard's minimum of 1.9.1, so the app reports it as unsupported and won't start sessions with it. The real-Pi checks therefore drove Pi through Railyard's own `PiRpc` class from `electron/local-server.cjs`, using the exact argument lists the app uses (`CATALOG_ARGS` and `workerArgs(id)`), not through the app UI. The plan cites Pi 1.9.1's docs; the bundled 1.0.4 `sessions.md`, `cli.md` and `rpc-commands.md` document the same `--session-id`, `--no-session`, `set_session_name`, `get_state` and `get_messages` behavior that was used.
+
+**Baseline before changes:** `npm run typecheck`, `npm test`, `npm run build` and `npm run package && xvfb-run -a npm run test:app` passed. `npm run test:browser` first failed because Playwright's Chromium was not downloaded on this machine. After `npx playwright install chromium` it passed with no code changes.
+
+**Every commit** passed `npm run typecheck`, `npm test` and `npm run test:browser`. `npm run package && xvfb-run -a npm run test:app` passed before the G4 and G5 commits.
+
+### Results
+
+| Goal | Criterion | Check | Result |
+|---|---|---|---|
+| G1 | 1. Worker args have `--session-id`, not `--no-session`; catalog the reverse | `local-server.test.cjs`: "saves session workers in Pi's session store…" (fake Pi argument log) | Passed |
+| G1 | (verification) Same `--session-id` after restarting the server | `local-server.test.cjs`: "a new server reopens the same Pi session…" | Passed |
+| G1 | 2. Session file named with the ID; `pi --resume` lists it with the Railyard title | Real Pi, throwaway folder in `/tmp`, `openai-codex/gpt-6-luna`, thinking `off`, one request (reply "OK"). File `~/.pi/agent/sessions/--tmp-railyard-realpi-AskZ--/<timestamp>_<session id>.jsonl` existed. `pi --resume` in that folder (captured with `script`) listed "Remember the code word PELICAN-42. Reply wit", the Railyard title rule's 44 characters | Passed |
+| G1 | 3. Restart with the same ID and folder resumes the conversation | Real Pi: a new process with the same `--session-id` and folder opened the same file, with `messageCount` 3, and `get_messages` returned the earlier exchange. **The follow-up question was not sent**, because the brief allowed one cheap request. The fake-Pi smoke test (G4.2) covers the Railyard side | Partly passed: context reload confirmed, model follow-up not run |
+| G1 | 4. Catalog creates no session file | Real Pi: listed every file under `~/.pi/agent/sessions` before and after a catalog-only launch in `$HOME`. Identical | Passed |
+| G2 | 1. Record and transcript survive a new store | `session-store.test.cjs`: "a record and transcript survive…" (plus "keeps unknown fields…") | Passed |
+| G2 | 2. Abandoned mid-turn → `interrupted` / `stopped` | `session-store.test.cjs`: "a session abandoned mid-turn…" (plus "a clean close writes working sessions as interrupted") | Passed |
+| G2 | 3. Corrupt `index.json` set aside, empty list, no throw | `session-store.test.cjs`: "a corrupt index is set aside…" (plus "an unreadable transcript affects only that session") | Passed |
+| G2 | 4. ≤2 writes per second of deltas; settle writes in the same tick | `session-store.test.cjs`: "streaming text is written at most once per second…" (counts writes through an injected write function) | Passed |
+| G2 | 5. `../x` rejected before file access | `session-store.test.cjs`: "rejects invalid session identifiers…" | Passed |
+| G3 | 1. No path from the renderer; resume only for cached IDs | `local-server.test.cjs`: "the bridge exposes no path-taking method…" (handler list, `cwd` ignored, unknown ID rejected, missing folder gives the exact unavailable message and starts no Pi, a cached ID can't be rebound to another folder) | Passed |
+| G3 | 2. Prompt + settle → `idle`, one `done` turn with the streamed text | `local-server.test.cjs`: "a settled prompt leaves an idle session…" (plus "a session that never had a message accepted is not saved") | Passed |
+| G3 | 3. Failed → `failed`; stopped → `stopped` | `local-server.test.cjs`: "failed and stopped turns leave the matching session state" | Passed |
+| G3 | 4. Closing the server mid-turn → `interrupted` | `local-server.test.cjs`: "closing the server mid-turn…" (plus "closing all windows interrupts running sessions…") | Passed |
+| G4 | 1. Quit, relaunch, session listed and its transcript shown | `electron/smoke.mjs`, packaged app, fake Pi, temporary `--user-data-dir` | Passed (Linux arm64) |
+| G4 | 2. Follow-up answered by the same Pi session | `smoke.mjs`: the fake Pi argument log shows two starts with the same `--session-id` and folder across launches, and the follow-up was written in the original project | Passed (Linux arm64) |
+| G4 | 3. Quit while streaming → interrupted notice, partial text kept | `smoke.mjs`: `RAILYARD_FAKE_DELAY_MS=10000`, quit with `app.quit()` before the turn settles. Relaunch shows the notice, the partial reply and "Stopped". The notice clears on the next send | Passed (Linux arm64) |
+| G4 | 4. No cache folder → launch looks as before | `smoke.mjs`: no `sessions/` folder exists, one "New session" row, "Choose a project", no notice, plus the existing 1280 × 800 and 850 × 560 checks | Passed (Linux arm64) |
+| G4 | 5. Fits at 850 × 560 with a long list | `smoke.mjs`: 23 sessions, the sidebar list scrolls inside itself, page width is 850, the sidebar footer, notice and Send button are in view. Screenshot: `review/saved-sessions-850x560-linux.png` | Passed (Linux arm64) |
+| G4 | Browser preview stays a mock | `npm run test:browser` | Passed |
+| G5 | No document says sessions are in-memory only; both locations named exactly | Searched for `in-memory`, `in memory`, `not save`, `does not save`, `--no-session`. Every remaining match is accurate: the plan's own text, the superseded line in `implementation-plan.md`, "queued messages and unsent drafts are not saved", the catalog's `--no-session`, and test names. Electron's Linux user data path was read from the packaged app (`~/.config` + `Railyard`) | Passed |
+
+### Not run
+
+- **macOS:** no macOS machine, so the packaged smoke test and every check above were not run there. The macOS data-folder path in the README follows Electron's convention and was not observed.
+- **Ubuntu x64:** this machine is arm64. The Linux checks ran on arm64 only.
+- **G1.3 follow-up answer with real Pi:** not sent, to stay within one cheap real request. Pi did reload the earlier exchange from the same session file.
+- **Real Pi through the Railyard app:** not possible with Pi 1.0.4, because the app rejects versions below 1.9.1. The real-Pi checks used Railyard's `PiRpc` and argument lists directly.
+- Two earlier real requests (`openai-codex/gpt-5.3-codex-spark` and `openai-codex/gpt-5.5`) were rejected by the provider ("not supported when using Codex with a ChatGPT account") before any completion. The session folders those attempts and the successful check created were deleted afterward. `~/.pi/agent/sessions` was confirmed to match its pre-check file listing.
+
+### Decisions and deviations
+
+- **Naming once.** `set_session_name` is sent after the first accepted prompt of a Pi session that has no name yet, judged by `get_state`'s `sessionName` or an existing cache entry. A resumed session keeps its original title instead of being renamed after the follow-up.
+- **Stricter folder checks.** A saved session's folder must resolve to the exact path in the cache. A folder replaced by a symlink to somewhere else counts as unavailable. A cached session ID can't be started with a `projectId` for another folder.
+- **Partly invalid index.** An entry that fails validation (for example a future remote host kind) is kept untouched in `index.json` but not listed, so a rewrite doesn't drop it. Only an unparseable index, a non-array `sessions` or a version other than 1 counts as corrupt.
+- **Sending after an unreadable transcript.** The session still shows the error notice. If the user sends anyway, the unreadable file is renamed `<id>.json.corrupt-<timestamp>` and a new transcript starts. Pi's session file still holds the full conversation.
+- **Closing the last window on macOS** stops sessions without quitting, so those sessions are recorded as `interrupted` at that point, not only at quit.
+- **Synchronous cache writes** (`writeFileSync` and `renameSync`) in main. That gives same-tick settle writes and ordered renames without a write queue. Text is batched to at most one write per second.
+- **Smoke test, criterion 5:** 13 rows still fit at 850 × 560, so the test writes 20 synthetic cache entries between launches to force a scrolling list, instead of creating ten sessions through the UI.
+- **Small renderer fixes needed for the acceptance checks:** Electron's "Error invoking remote method …" prefix is stripped so the plan's messages show exactly. Thinking levels now reload per selected session, which fixed an empty Effort picker for restored sessions and for new sessions with the same model. The latter was a pre-existing issue.
+- **Packaging:** `forge.config.cjs`'s file allowlist now includes `session-store.cjs` and `ipc-handlers.cjs`.
