@@ -353,12 +353,51 @@ test('daemons starting together against a stale lock leave exactly one running',
       fs.utimesSync(lock, old, old);
       const env = { PATH: process.env.PATH, HOME: home, RAILYARD_RELAY_IDLE_EXIT_MS: '10000' };
       const daemons = [0, 1, 2, 3].map(() => spawn(process.execPath, [main, 'daemon'], { env, stdio: 'ignore' }));
+      // Losers exit on their own; under load that can take a while, so wait for them (two
+      // winners both keep running, so a real double start still shows).
+      const running = () => daemons.filter((child) => child.exitCode === null && child.signalCode === null).length;
       await new Promise((resolve) => setTimeout(resolve, 1_200));
-      counts.push(daemons.filter((child) => child.exitCode === null && child.signalCode === null).length);
+      for (let waited = 0; running() > 1 && waited < 5_000; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
+      counts.push(running());
       for (const child of daemons) try { child.kill('SIGKILL'); } catch {}
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
   }
   assert.deepEqual(counts, counts.map(() => 1), `daemons alive per trial: ${counts.join(',')}`);
+});
+
+test('a takeover never deletes a lock another daemon created after the check', async (t) => {
+  const { RelayDaemon } = require('./daemon.cjs');
+  const home = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-takeover-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const daemon = new RelayDaemon({ home, onExit: () => {} });
+  fs.mkdirSync(daemon.paths.dir, { recursive: true, mode: 0o700 });
+  const lock = daemon.paths.lock;
+  fs.writeFileSync(lock, '999999\n');
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, old, old);
+  // Another daemon (a live process) replaces the stale lock while this one waits for the
+  // takeover file: the second look at relay.pid finds nothing, then the rival's lock appears.
+  const rival = spawn('sleep', ['30'], { stdio: 'ignore' });
+  t.after(() => rival.kill('SIGKILL'));
+  const realStat = fs.statSync;
+  let raced = false;
+  t.after(() => { fs.statSync = realStat; });
+  fs.statSync = function patched(path, ...rest) {
+    if (path === lock && !raced && fs.existsSync(daemon.takeoverPath)) {
+      raced = true;
+      fs.rmSync(lock, { force: true });
+      const error = Object.assign(new Error('gone'), { code: 'ENOENT' });
+      fs.writeFileSync(lock, `${rival.pid}\n`);
+      throw error;
+    }
+    return realStat.call(fs, path, ...rest);
+  };
+  await new Promise((resolve) => setImmediate(resolve));
+  const won = await daemon.acquireLock();
+  fs.statSync = realStat;
+  assert.equal(raced, true);
+  assert.equal(won, false, 'the rival holds the lock');
+  assert.equal(fs.readFileSync(lock, 'utf8').trim(), String(rival.pid));
 });

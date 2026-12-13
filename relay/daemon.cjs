@@ -93,11 +93,16 @@ class RelayDaemon {
   async acquireLock() {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (this.createLock()) return true;
-      if (await this.lockInUse()) return false;
+      const seen = await this.lockState();
+      if (seen.state === 'held') return false;
+      if (seen.state === 'missing') continue;
       if (!this.takeOver()) return false;
       try {
-        if (await this.lockInUse()) return false;
-        fs.rmSync(this.paths.lock, { force: true });
+        // Only a lock that is still there and still stale is removed. A missing one may be
+        // re-created by a rival at any moment, so it is never "removed" blindly.
+        const now = await this.lockState();
+        if (now.state === 'held') return false;
+        if (now.state === 'stale' && sameFile(fs.statSync(this.paths.lock, { throwIfNoEntry: false }), now.stat)) fs.rmSync(this.paths.lock, { force: true });
       } finally {
         fs.rmSync(this.takeoverPath, { force: true });
       }
@@ -124,20 +129,22 @@ class RelayDaemon {
     }
   }
 
-  // The lock file as it is now: held when its socket answers, or when it is young and names a
-  // live process. A lock that disappeared meanwhile is not in use.
-  async lockInUse() {
+  // The lock file as it is now: { state: 'missing' }, { state: 'held' } when its socket
+  // answers or it is young and names a live process, else { state: 'stale', stat }.
+  async lockState() {
     let stat;
     let pid = 0;
     try {
       stat = fs.statSync(this.paths.lock);
       pid = Number(fs.readFileSync(this.paths.lock, 'utf8').trim());
-    } catch { return false; }
-    if (await socketAnswers(this.paths.socket)) return true;
-    if (Date.now() - stat.mtimeMs >= LOCK_START_GRACE_MS) return false;
-    // A young lock is a daemon still starting unless it plainly names a dead process.
-    const valid = Number.isInteger(pid) && pid > 0;
-    return !valid || (pid !== process.pid && alive(pid));
+    } catch { return { state: 'missing' }; }
+    if (await socketAnswers(this.paths.socket)) return { state: 'held' };
+    if (Date.now() - stat.mtimeMs < LOCK_START_GRACE_MS) {
+      // A young lock is a daemon still starting unless it plainly names a dead process.
+      const valid = Number.isInteger(pid) && pid > 0;
+      if (!valid || (pid !== process.pid && alive(pid))) return { state: 'held' };
+    }
+    return { state: 'stale', stat };
   }
 
   takeOver() {
@@ -485,6 +492,10 @@ function socketAnswers(path) {
     socket.once('connect', () => done(true));
     socket.once('error', (error) => done(!['ENOENT', 'ECONNREFUSED', 'ENOTSOCK'].includes(error.code)));
   });
+}
+
+function sameFile(a, b) {
+  return Boolean(a && b) && a.ino === b.ino && a.dev === b.dev && a.mtimeMs === b.mtimeMs;
 }
 
 function alive(pid) {
