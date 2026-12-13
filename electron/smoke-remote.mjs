@@ -191,6 +191,26 @@ try {
   await page.screenshot({ path: join(repo, 'review', `remote-hosts-850x560-${platform}.png`), caret: 'hide' });
   await quit();
 
+  // Sending while the host is still connecting: the "Connecting…" notice clears once Pi on the
+  // host is ready, and the message stays in the composer to send.
+  const slowMark = join(root, 'slow-remote-one');
+  await writeFile(slowMark, '');
+  page = await launch();
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true });
+  await composer.fill('Sent while connecting');
+  await page.keyboard.press('Enter');
+  const banner2 = page.locator('.local-banner');
+  await expect(banner2).toHaveText('Connecting…');
+  await expect(hostRow(page).getByRole('img', { name: 'Connected' })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText('test · API key')).toBeVisible({ timeout: 20_000 });
+  await expect(banner2).toHaveCount(0);
+  await expect(composer).toHaveValue('Sent while connecting');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.turn', { hasText: 'Sent while connecting' }).locator('.activity')).toContainText('Completed', { timeout: 20_000 });
+  await rm(slowMark);
+  await quit();
+
   // R7: per-host auto-reconnect. Turn it on for Remote one, leave a turn working there, and quit.
   page = await launch();
   await hostRow(page).click();

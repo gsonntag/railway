@@ -76,6 +76,7 @@ export function LocalApp() {
   const [selectedId, setSelectedId] = useState(() => sessionsRef.current[0]?.id ?? '');
   const [runtimes, setRuntimes] = useState<Record<string, PiRuntimeInfo>>({ [LOCAL]: { status: 'checking', message: 'Looking for Pi…' } });
   const runtimesRef = useRef(runtimes);
+  const runtimeNotices = useRef(new Map<string, string>()); // session ID → the not-ready notice it shows
   const [hosts, setHosts] = useState<RailyardHost[]>([]);
   const hostsRef = useRef(hosts);
   const [hostPanel, setHostPanel] = useState<string | null>(null);
@@ -101,7 +102,15 @@ export function LocalApp() {
     runtimesRef.current = { ...runtimesRef.current, [key]: value };
     setRuntimes(runtimesRef.current);
     if (value.status === 'ready' && value.models?.length) {
-      const next = sessionsRef.current.map((session) => runtimeKey(session) === key ? withKnownModel(session, value.models) : session);
+      // A "not ready" notice shown when a message could not be sent ("Connecting…") is cleared
+      // once Pi is ready; the message is still in the composer.
+      const clearNotice = (session: LocalSession) => {
+        const shown = runtimeNotices.current.get(session.id);
+        if (shown === undefined) return session;
+        runtimeNotices.current.delete(session.id);
+        return session.notice === shown ? { ...session, notice: '' } : session;
+      };
+      const next = sessionsRef.current.map((session) => runtimeKey(session) === key ? clearNotice(withKnownModel(session, value.models)) : session);
       sessionsRef.current = next;
       setSessions(next);
     }
@@ -437,7 +446,9 @@ export function LocalApp() {
       return;
     }
     if (runtime.status !== 'ready') {
-      updateSession(session.id, (current) => ({ ...current, notice: runtime.message ?? 'Pi is not ready.' }));
+      const notice = runtime.message ?? 'Pi is not ready.';
+      runtimeNotices.current.set(session.id, notice);
+      updateSession(session.id, (current) => ({ ...current, notice }));
       return;
     }
     if (busyPhases.has(session.phase) || mode === 'queue') {

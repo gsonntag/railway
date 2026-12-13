@@ -33,6 +33,8 @@ if (!alias || !command) { process.stderr.write('fake ssh: a host and a remote co
 const name = alias.replace(/^[^@]*@/u, '');
 const fail = (message) => { process.stderr.write(`${message}\r\n`); process.exit(255); };
 if (name.startsWith('unreachable') || (process.env.RAILYARD_FAKE_SSH_DOWN ?? '').split(',').includes(name) || fs.existsSync(join(root, `down-${name}`))) fail(`ssh: Could not resolve hostname ${name}: Name or service not known`);
+// A file $RAILYARD_FAKE_SSH_ROOT/slow-<name> makes each connection to that host take 1.5 s to start.
+if (fs.existsSync(join(root, `slow-${name}`))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_500);
 if (name.startsWith('refused')) fail(`${alias}: Permission denied (publickey).`);
 if (name.startsWith('hostkey')) fail(`No ED25519 host key is known for ${name} and you have requested strict checking.\r\nHost key verification failed.`);
 
