@@ -49,6 +49,8 @@ Defaults chosen for this plan (change them before starting if needed):
 | Pi | Missing | **Automatic:** install Railyard's Pi (H3). |
 | Pi | Older than 1.9.1 | **Automatic:** update it in place if it updates itself, otherwise install Railyard's Pi. Wait while a turn is running. |
 | Pi | Not signed in, or no models | **One click:** *Copy Pi setup from this computer…* ([pi-setup](pi-setup-sync-plan.md)). Account sign-ins are **assisted:** `ssh -t <host> pi auth login <provider>`. |
+| Pi's environment | Settings Pi needs (for example `AZURE_OPENAI_BASE_URL`, or tools on PATH) are only set in interactive shell files, so Pi works in the user's terminal but not under the relay. Real case on `dev`: every turn failed with Azure's "base URL is required". | **Automatic:** the relay resolves the user's shell environment the way VS Code Remote does. It runs `$SHELL -ilc` with stdin from `/dev/null`, a 10 s timeout and markers around an `env -0` dump, and starts Pi with that environment. The environment is never logged and never sent to Railyard. It is resolved again when the relay starts and by a **Reload environment** host action. If it fails, the relay falls back to the plain SSH environment and **explains** why. |
+| Pi works | Signed in, but a provider setting is missing or wrong, so Pi fails on the first prompt | **Explain:** show Pi's own error in the transcript and the banner (H0). A **Test Pi** host action sends a one-word prompt with the default model and shows the result. |
 | Logout | logind kills user processes, linger off | **One click:** "Keep work running after you log out of <host>" runs `loginctl enable-linger`. If that's refused, **assisted:** `sudo loginctl enable-linger <user>`. Until then, the `systemd-run --user` fallback from R3 applies where it works. |
 | Relay folder | Wrong permissions, but owned by the user | **Automatic:** `chmod 700` / `600` and say so. |
 | Relay folder | Owned by someone else | **Explain** (possible tampering). Never touch it. |
@@ -85,6 +87,14 @@ After a fix, the step's `check` runs again. Steps report progress events that th
 Everything that runs on the host is a fixed script sent over stdin (like the R4 check), with validated values only.
 
 ## Goals and acceptance
+
+### H0: Show Pi's own error
+
+Today a failed turn shows only "This response did not finish". Pi's assistant message carries `stopReason: "error"` and an `errorMessage` (for example "Azure OpenAI base URL is required…"). Carry that message through the runner, the relay log event and the cache, and show it under the turn and in the banner, at most 500 characters. Both local and remote sessions need this.
+
+**Acceptance**
+1. A fake Pi turn that fails with an error message shows that message, locally and on a remote host, including after a relaunch from the cache.
+2. Error text is never written to `relay.log` or console output.
 
 ### H1: The setup checklist
 
@@ -159,7 +169,7 @@ Do the following:
 
 - Add a fake-ssh host for each table row (extend `tests/fake-ssh.cjs`'s alias prefixes): `nvmnode`, `nodl`, `noinet`, `oldpi-npm`, `nopi`, `insecure`, `foreign-owner`, `nospace`, `hostkey-new`, `hostkey-changed`, `password-only`, `lingerfix`, and so on. Unit tests cover each one, and H1's read-only check runs against all of them.
 - Do the real checks on the sshd containers (fresh Ubuntu, plus an Alpine one for the musl message).
-- Use the full gate as in the other plans: one commit per goal, each passing `typecheck`, `test` and `test:browser`. Run `package` + `test:app` (`xvfb-run -a` on Linux) before the H2, H3, H4, H5 and H6 commits.
+- Use the full gate as in the other plans: one commit per goal (H0 first), each passing `typecheck`, `test` and `test:browser`. Run `package` + `test:app` (`xvfb-run -a` on Linux) before the H2, H3, H4, H5 and H6 commits.
 
 ## Security
 
