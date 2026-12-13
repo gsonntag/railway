@@ -329,6 +329,8 @@ if (name.startsWith('linger')) {
 const env = {
   HOME: home, PATH: bin, LANG: 'C', SHELL: join(bin, 'bash'),
   RAILYARD_FAKE_SESSION_FILES: '1',
+  // npm on a fake host never reaches a registry: only the fixtures' file:// tarballs install.
+  npm_config_registry: 'http://127.0.0.1:9/', npm_config_fetch_retries: '0',
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('RAILYARD_FAKE_') || key.startsWith('RAILYARD_RELAY_'))),
   ...(name.startsWith('oldpi') ? { RAILYARD_FAKE_VERSION: '1.8.0' } : {}),
   ...(name.startsWith('nosignin') ? { RAILYARD_FAKE_AUTH: 'not_ready' } : {}),

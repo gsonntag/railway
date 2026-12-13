@@ -401,8 +401,9 @@ class SshHost extends EventEmitter {
   async updatePi(candidate, release) {
     const command = candidate.kind === 'managed'
       ? piHostCommand(this.nodePath(), 'update-managed', { node: this.nodePath(), pi: candidate.path })
-      : piHostCommand(this.nodePath(), 'update-npm', { node: this.nodePath(), prefix: candidate.prefix, spec: release.spec, integrity: release.integrity, version: release.version });
-    const { stdout } = await this.run(command, piHostInput(), PI_INSTALL_TIMEOUT_MS);
+      : piHostCommand(this.nodePath(), 'update-npm', { node: this.nodePath(), prefix: candidate.prefix, version: release.version, packageSha256: release.packageSha256, lockSha256: release.lockSha256 });
+    // The npm update installs Pi's whole release lockfile, like Railyard's own install.
+    const { stdout } = await this.run(command, piHostInput(candidate.kind === 'managed' ? null : { packageJson: release.packageJson, packageLock: release.packageLock }), PI_INSTALL_TIMEOUT_MS);
     const result = parseKeyValues(stdout);
     if (result.result === 'unsafe') throw unsafeFolder(this.alias, result);
     if (result.result !== 'ok' || !isSupportedVersion(result.version ?? '')) return null;

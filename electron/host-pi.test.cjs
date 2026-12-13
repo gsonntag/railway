@@ -13,7 +13,8 @@ const { parseRequest } = require('../relay/protocol.cjs');
 const { HostRegistry } = require('./hosts.cjs');
 const { LocalServer } = require('./local-server.cjs');
 const { SessionStore } = require('./session-store.cjs');
-const { makeSshFixture, makePiDist } = require('../tests/ssh-helpers.cjs');
+const { makeSshFixture, makePiDist, FAKE_DEP } = require('../tests/ssh-helpers.cjs');
+const { execFileSync } = require('node:child_process');
 
 const FIXTURE_PI = '1.99.0';
 const MODEL = 'test/test-model';
@@ -231,6 +232,13 @@ test('H3.2: Pi 1.0.4 installed by npm is updated in place and the result says so
   assert.equal(readVersion(join(prefix, 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json')), FIXTURE_PI, 'updated where npm installed it');
   assert.equal(fs.readlinkSync(join(prefix, 'bin', 'pi')), '../lib/node_modules/@earendil-works/pi-coding-agent/cli.js');
   assert.equal(fs.existsSync(join(fixture.home('oldpi-npm-dev'), '.railyard', 'pi')) && fs.readdirSync(join(fixture.home('oldpi-npm-dev'), '.railyard', 'pi')).length, 0, 'no Railyard Pi, no staging left');
+  // Review fix: every package comes from the pinned lockfile (npm ci, integrity-checked), laid
+  // out as a global npm install: Pi's dependency at the lockfile's version, inside Pi's folder.
+  const piFolder = join(prefix, 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent');
+  assert.equal(readVersion(join(piFolder, 'node_modules', FAKE_DEP.name, 'package.json')), FAKE_DEP.version);
+  assert.deepEqual(fs.readdirSync(join(prefix, 'lib', 'node_modules', '@earendil-works')), ['pi-coding-agent'], 'no staging or old copy left in the npm prefix');
+  assert.deepEqual(fs.readdirSync(join(prefix, 'lib', 'node_modules')).sort(), ['@earendil-works', 'npm'], 'nothing spread into the prefix itself');
+  assert.equal(execFileSync(join(prefix, 'bin', 'pi'), ['--version'], { encoding: 'utf8', env: { ...process.env, PATH: `${join(prefix, 'bin')}:${process.env.PATH}` } }).trim(), FIXTURE_PI);
   const commands = remoteCommands(fixture);
   assert.deepEqual(piOps(commands), ['busy', 'update-npm']);
   assert.equal(commands.at(-1), connectCommand(join(prefix, 'bin', 'node'), join(prefix, 'bin', 'pi')));
@@ -259,6 +267,26 @@ test('H3.2: Pi 1.0.4 installed by npm is updated in place and the result says so
   assert.equal(otherInfo.status, 'connected', otherInfo.message);
   assert.equal(otherInfo.steps.find((step) => step.id === 'pi').note, `Installed Pi ${FIXTURE_PI} in ~/.railyard/pi.`);
   assert.equal(registry.remote(otherInfo.id).ssh.pi.path, railyardPi(fixture, 'oldpi-other'));
+});
+
+test('Review fix: an npm Pi update checks every package against the pinned lockfile; a bad dependency changes nothing', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const badDep = makePiDist(join(fixture.root, 'pi-dist-bad-dep'), { corruptDep: true });
+  const name = 'oldpi-npm-baddep';
+  await sshHost(fixture, `dev@${name}`).run('true', '');
+  const prefix = join(fixture.home(name), '.nvm', 'versions', 'node', 'v22.22.2');
+  const before = hashTree(join(prefix, 'lib', 'node_modules', '@earendil-works'));
+  const ssh = sshHost(fixture, `dev@${name}`, { env: { ...fixture.env, RAILYARD_TEST_PI_DIST: badDep } });
+  const error = await ssh.connect().then(() => null, (failure) => failure);
+  ssh.close();
+  // The update refused the dependency, and so did the fallback install of Railyard's Pi.
+  assert.equal(error?.code, 'pi_checksum', error?.message);
+  assert.equal(hashTree(join(prefix, 'lib', 'node_modules', '@earendil-works')), before, 'the npm Pi is untouched, with no staging left');
+  assert.equal(readVersion(join(prefix, 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json')), '1.0.4');
+  assert.deepEqual(fs.readdirSync(join(fixture.home(name), '.railyard', 'pi')), [], 'no cache or staging left');
+  const ops = piOps(remoteCommands(fixture));
+  assert.deepEqual(ops.slice(-3), ['busy', 'update-npm', 'install']);
 });
 
 test('H3.3: an update waits while a Pi turn is running on the host, then runs', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
@@ -396,19 +424,18 @@ test('Review fix: Pi is never installed or staged through a ~/.railyard or ~/.ra
   }
   // Another user's folder (the host script run directly, as if its user ID were another's).
   const { piHostInput } = require('./host-pi.cjs');
-  const { execFileSync } = require('node:child_process');
   const release = piRelease(fixture.env);
   const home = join(fixture.root, 'foreign-home');
   fs.mkdirSync(home);
   const run = (op, args) => execFileSync(process.execPath, ['-', op, Buffer.from(JSON.stringify(args)).toString('base64url')], {
-    input: `process.getuid = () => 4242;\n${piHostInput(op === 'install' ? { packageJson: release.packageJson, packageLock: release.packageLock } : null)}`,
+    input: `process.getuid = () => 4242;\n${piHostInput({ packageJson: release.packageJson, packageLock: release.packageLock })}`,
     env: { HOME: home, PATH: process.env.PATH }, encoding: 'utf8' });
   const install = run('install', { node: process.execPath, version: release.version, packageSha256: release.packageSha256, lockSha256: release.lockSha256, remove: [] });
   assert.match(install, /^result=unsafe$/mu);
   assert.match(install, /^unsafe=foreign$/mu);
   assert.match(install, /^unsafeDir=\.railyard$/mu);
   assert.deepEqual(fs.readdirSync(join(home, '.railyard')), [], 'nothing staged');
-  const update = run('update-npm', { node: process.execPath, prefix: join(home, 'prefix'), spec: release.spec, integrity: release.integrity, version: release.version });
+  const update = run('update-npm', { node: process.execPath, prefix: join(home, 'prefix'), version: release.version, packageSha256: release.packageSha256, lockSha256: release.lockSha256 });
   assert.match(update, /^result=unsafe$/mu);
   assert.deepEqual(fs.readdirSync(join(home, '.railyard')), [], 'nothing staged');
 });

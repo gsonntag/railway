@@ -220,7 +220,8 @@ function checkedRelease(release) {
 // key=value lines only, never npm's or Pi's output.
 //   busy            busy=<yes|no|unknown>: whether the relay on this host is running a Pi turn
 //   install         installs the pinned Pi in ~/.railyard/pi/<version> with `npm ci`
-//   update-npm      `npm install -g` of the pinned Pi tarball into the npm prefix it came from
+//   update-npm      the pinned Pi and every package of its lockfile (`npm ci`), put in place in
+//                   the npm global prefix it came from
 //   update-managed  Pi's own `pi update --self`
 const PI_HOST_SCRIPT = String.raw`
 const fs = require('node:fs');
@@ -325,24 +326,98 @@ function install() {
   out({ result: 'ok', path: path.join(target, 'node_modules', '.bin', 'pi') });
 }
 
+// Updates an npm global Pi in place, with every package pinned: "npm ci" of Pi's release
+// lockfile (as install() does, every download checked against its integrity) in a staging
+// folder next to Pi's folder in that npm prefix, then laid out as "npm install -g" lays it out
+// (the Pi package with every other package in its own node_modules), checked, and swapped in
+// with two renames; the old folder is removed only after. Pi's bin links in <prefix>/bin are
+// pointed at the new files when they point into Pi's folder. A layout Railyard can't reproduce
+// exactly is refused (result=layout) before anything changes, and Railyard installs its own Pi.
+class Layout extends Error {}
 function updateNpm() {
+  if (sha256(PAYLOAD.packageJson) !== args.packageSha256 || sha256(PAYLOAD.packageLock) !== args.lockSha256) return out({ result: 'checksum' });
   const cli = npmCli(path.join(args.prefix, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'));
   if (!cli) return out({ result: 'nonpm' });
   if (!railyardPiDir()) return;
-  const stage = path.join(base, '.update-' + process.pid);
+  const scope = path.join(args.prefix, 'lib', 'node_modules', '@earendil-works');
+  const target = path.join(scope, 'pi-coding-agent');
+  const binDir = path.join(args.prefix, 'bin');
+  let info = null;
+  try { info = fs.lstatSync(target); } catch {}
+  if (!info || !info.isDirectory()) return out({ result: 'layout' });
+  for (const name of fs.readdirSync(scope)) if (/^\.pi-coding-agent-(?:update|old)-\d+$/u.test(name)) fs.rmSync(path.join(scope, name), { recursive: true, force: true });
+  const stage = path.join(scope, '.pi-coding-agent-update-' + process.pid);
+  const old = path.join(scope, '.pi-coding-agent-old-' + process.pid);
   const cache = path.join(base, '.npm-cache');
   const clean = () => { fs.rmSync(stage, { recursive: true, force: true }); fs.rmSync(cache, { recursive: true, force: true }); };
   fs.mkdirSync(stage, { mode: 0o700 });
-  // The pinned tarball, checked against the pinned integrity before npm installs it.
-  let failed = runNpm(cli, ['pack', args.spec, '--pack-destination', stage, '--cache', cache, '--loglevel=error'], stage);
+  fs.writeFileSync(path.join(stage, 'package.json'), PAYLOAD.packageJson, { mode: 0o600 });
+  fs.writeFileSync(path.join(stage, 'package-lock.json'), PAYLOAD.packageLock, { mode: 0o600 });
+  const failed = runNpm(cli, ['ci', '--ignore-scripts', '--omit=dev', '--include=optional', '--no-fund', '--no-audit', '--loglevel=error', '--progress=false', '--cache', cache], stage);
   if (failed) { clean(); return out({ result: failed }); }
-  const tarball = fs.readdirSync(stage).find((name) => name.endsWith('.tgz'));
-  if (!tarball || sri(fs.readFileSync(path.join(stage, tarball))) !== args.integrity) { clean(); return out({ result: 'checksum' }); }
-  failed = runNpm(cli, ['install', '-g', '--prefix', args.prefix, '--ignore-scripts', '--no-fund', '--no-audit', '--loglevel=error', '--cache', cache, path.join(stage, tarball)], stage);
+  const modules = path.join(stage, 'node_modules');
+  const fresh = path.join(modules, PACKAGE);
+  let manifest = null;
+  try { manifest = JSON.parse(fs.readFileSync(path.join(fresh, 'package.json'), 'utf8')); } catch {}
+  if (manifest?.version !== args.version) { clean(); return out({ result: 'broken' }); }
+  // Pi's bins, checked: plain names, files inside Pi's folder.
+  const bins = typeof manifest.bin === 'string' ? { pi: manifest.bin } : (manifest.bin && typeof manifest.bin === 'object' ? manifest.bin : {});
+  for (const [name, file] of Object.entries(bins)) {
+    const resolved = path.resolve(fresh, String(file));
+    if (!/^[A-Za-z0-9._-]{1,64}$/u.test(name) || name.startsWith('.') || !resolved.startsWith(fresh + path.sep)) { clean(); return out({ result: 'layout' }); }
+  }
+  try {
+    // Every other package of the lockfile goes into Pi's own node_modules, keeping its place
+    // in the tree. A name already there would need npm's own hoisting: refused.
+    const own = path.join(fresh, 'node_modules');
+    const move = (from, to) => {
+      if (fs.existsSync(to)) throw new Layout();
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.renameSync(from, to);
+    };
+    for (const name of fs.readdirSync(modules)) {
+      if (name === '.bin' || name === '.package-lock.json') continue;
+      if (name.startsWith('@')) {
+        for (const sub of fs.readdirSync(path.join(modules, name))) {
+          if (name + '/' + sub !== PACKAGE) move(path.join(modules, name, sub), path.join(own, name, sub));
+        }
+      } else move(path.join(modules, name), path.join(own, name));
+    }
+  } catch (error) {
+    clean();
+    if (error instanceof Layout) return out({ result: 'layout' });
+    throw error;
+  }
+  // The new Pi runs from where it is, with its packages laid out as they will be.
+  if (bins.pi && piVersion(path.join(fresh, bins.pi)) !== args.version) { clean(); return out({ result: 'broken' }); }
+  fs.renameSync(target, old);
+  try {
+    fs.renameSync(fresh, target);
+  } catch (error) {
+    fs.renameSync(old, target);
+    clean();
+    throw error;
+  }
+  for (const [name, file] of Object.entries(bins)) {
+    const link = path.join(binDir, name);
+    let current = null;
+    try { current = fs.readlinkSync(link); } catch (error) { if (error.code !== 'ENOENT') continue; }
+    // Only a link into Pi's folder (or none) is Pi's own to repoint.
+    if (current !== null && !path.resolve(binDir, current).startsWith(target + path.sep)) continue;
+    const temporary = link + '.railyard-' + process.pid;
+    try {
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.rmSync(temporary, { force: true });
+      fs.symlinkSync(path.relative(binDir, path.join(target, file)), temporary);
+      fs.renameSync(temporary, link);
+      const mode = fs.statSync(path.join(target, file)).mode;
+      fs.chmodSync(path.join(target, file), mode | 0o111);
+    } catch { fs.rmSync(temporary, { force: true }); }
+  }
+  fs.rmSync(old, { recursive: true, force: true });
   clean();
-  if (failed) return out({ result: failed });
   let installed = '';
-  try { installed = JSON.parse(fs.readFileSync(path.join(args.prefix, 'lib', 'node_modules', PACKAGE, 'package.json'), 'utf8')).version; } catch {}
+  try { installed = JSON.parse(fs.readFileSync(path.join(target, 'package.json'), 'utf8')).version; } catch {}
   if (installed !== args.version) return out({ result: 'broken' });
   out({ result: 'ok', version: installed });
 }
