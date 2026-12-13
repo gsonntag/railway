@@ -639,19 +639,19 @@ async function pruneBackups(target) {
   for (const name of backups.slice(0, Math.max(0, backups.length - MAX_BACKUPS))) await rm(join(folder, name), { force: true });
 }
 
-// Writes `text` to a 0600 temporary file next to `target` and renames it into place. If
-// anything fails, the temporary file is removed and `target` is untouched.
-async function atomicWrite(target, text, renameFile) {
+// Writes `data` to a new 0600 temporary file next to `target`, flushed to disk, and returns its
+// path. If anything fails, the temporary file is removed.
+async function writeTemp(target, data) {
   const temp = join(dirname(target), `.${basename(target)}.railyard-tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
   let handle;
   try {
     handle = await open(temp, 'wx', 0o600);
-    await handle.writeFile(text, 'utf8');
+    await handle.writeFile(data);
     await handle.chmod(0o600);
     await handle.sync();
     await handle.close();
     handle = undefined;
-    await renameFile(temp, target);
+    return temp;
   } catch (error) {
     if (handle) await handle.close().catch(() => {});
     await rm(temp, { force: true }).catch(() => {});
@@ -667,40 +667,67 @@ async function writeTarget(path) {
   }
 }
 
-// Re-reads one file under its lock, lets `merge` change the parsed data, and writes it back
-// if it changed. Returns { changed, data, backup }.
-async function updateFile(dir, name, merge, context) {
+// Reads one file under its lock, lets `merge` change the parsed data, and prepares the new
+// text if it changed; nothing is written. The lock (Pi's: auth.json on its realpath,
+// settings.json on the path as given, models.json none) is added to `releases` and stays held
+// until the caller has committed every file. Returns { name, changed, data, target, current, text }.
+async function prepareFile(dir, name, merge, context, releases) {
   const path = resolve(dir, name);
   const target = await writeTarget(path);
-  // Pi's locks: auth.json on its realpath, settings.json on the path as given, models.json none.
   const lockPath = name === FILES.auth ? `${target}.lock` : name === FILES.settings ? `${path}.lock` : null;
-  const release = lockPath ? await acquireLock(lockPath, context.lockWaitMs) : null;
-  try {
-    const current = await readJsonFileWithBytes(target, { comments: name === FILES.models });
-    if (current.status !== 'ok' && current.status !== 'missing') {
-      throw new Error(`${name} in Pi's folder is ${current.status.replace('_', ' ')}, so it was left unchanged. Fix or remove it, then try again.`);
-    }
-    const data = current.status === 'ok' ? current.data : {};
-    if (!merge(data)) return { changed: false, data };
-    const text = `${JSON.stringify(data, null, 2)}\n`;
-    // Pi ignores every custom provider when any entry breaks its schema, so a merged
-    // models.json is checked with Pi itself before it replaces the file.
-    if (name === FILES.models && context.checkModels) {
-      const problem = await context.checkModels(text, dir);
-      if (problem) throw new Error(`Pi would reject models.json after this copy, so nothing in it was changed. ${problem}`);
-    }
-    const backup = current.status === 'ok' ? await writeBackup(target, current.bytes, context.now()) : null;
-    try {
-      await atomicWrite(target, text, context.rename);
-    } catch (error) {
-      if (backup) await rm(backup, { force: true }).catch(() => {});
-      throw error;
-    }
-    if (backup) await pruneBackups(target);
-    return { changed: true, data, backup };
-  } finally {
-    if (release) await release();
+  if (lockPath) releases.push(await acquireLock(lockPath, context.lockWaitMs));
+  const current = await readJsonFileWithBytes(target, { comments: name === FILES.models });
+  if (current.status !== 'ok' && current.status !== 'missing') {
+    throw new Error(`${name} in Pi's folder is ${current.status.replace('_', ' ')}, so it was left unchanged. Fix or remove it, then try again.`);
   }
+  const data = current.status === 'ok' ? current.data : {};
+  if (!merge(data)) return { name, changed: false, data };
+  const text = `${JSON.stringify(data, null, 2)}\n`;
+  // Pi ignores every custom provider when any entry breaks its schema, so a merged
+  // models.json is checked with Pi itself before anything is written.
+  if (name === FILES.models && context.checkModels) {
+    const problem = await context.checkModels(text, dir);
+    if (problem) throw new Error(`Pi would reject models.json after this copy, so nothing in it was changed. ${problem}`);
+  }
+  return { name, changed: true, data, target, current, text };
+}
+
+// Writes the prepared files all at once: each to its own temporary file, then a backup of each
+// existing one, then the renames into place. If a rename fails, the files already renamed are
+// put back from their backups (a file that didn't exist is removed), so the folder is either
+// all old or all new. Returns the backup paths. On failure nothing new is left behind, only
+// the backup of a file that could not be put back, which the error names.
+async function commitFiles(files, context) {
+  const temps = [];
+  const backups = [];
+  let renamed = 0;
+  try {
+    for (const file of files) temps.push(await writeTemp(file.target, file.text));
+    for (const file of files) backups.push(file.current.status === 'ok' ? await writeBackup(file.target, file.current.bytes, context.now()) : null);
+    for (; renamed < files.length; renamed++) await context.rename(temps[renamed], files[renamed].target);
+  } catch (error) {
+    const stranded = [];
+    for (let index = renamed - 1; index >= 0; index--) {
+      try {
+        if (backups[index]) await context.rename(backups[index], files[index].target);
+        else await rm(files[index].target, { force: true });
+        backups[index] = null;
+      } catch {
+        stranded.push(backups[index] ? `${files[index].name} (its previous version is in ${basename(backups[index])})` : `${files[index].name} (which didn't exist before)`);
+      }
+    }
+    for (const temp of temps.slice(renamed)) await rm(temp, { force: true }).catch(() => {});
+    for (const [index, backup] of backups.entries()) if (backup && index >= renamed) await rm(backup, { force: true }).catch(() => {});
+    if (stranded.length) {
+      const failure = new Error(`${error && error.message ? error.message : 'A file couldn\'t be written.'} Then ${stranded.join(' and ')} couldn't be put back.`);
+      failure.code = error && error.code;
+      throw failure;
+    }
+    throw error;
+  }
+  // The copy is done; pruning old backups is best effort.
+  for (const [index, file] of files.entries()) if (backups[index]) await pruneBackups(file.target).catch(() => {});
+  return backups.filter(Boolean);
 }
 
 // A provider is usable at the destination if it has a credential in auth.json or a custom
@@ -771,8 +798,8 @@ function mergeSelection(data, incoming, mode) {
 //
 // Items are checked again with validateItems(), so nothing unsafe is ever written. Returns a
 // secret-free result: provider IDs per outcome, the selection outcome, which files were
-// written and the backup paths. If a write fails, the error carries `result` with what was
-// done before it.
+// written and the backup paths. The files change all at once or not at all: if a write fails,
+// none has changed, and the error carries `result` (no file written, no backup).
 async function apply(dir, items, decisions, options = {}) {
   const checked = validateItems(items);
   if (!checked.ok) throw new Error(checked.error);
@@ -834,48 +861,58 @@ async function apply(dir, items, decisions, options = {}) {
       }
       return changed;
     };
-    const record = (key, outcome) => {
-      result.files[key] = outcome.changed ? 'written' : 'unchanged';
-      if (outcome.backup) result.backups.push(outcome.backup);
-    };
-
-    let modelProviders = destModels;
-    if (writes('models').length) {
-      const outcome = await updateFile(dir, FILES.models, (data) => {
-        if (!isObject(data.providers)) {
-          if (own(data, 'providers')) throw new Error('models.json in Pi\'s folder has no providers object, so it was left unchanged.');
-          data.providers = {};
+    // Every changed file is prepared (merged, and models.json checked with Pi) before any is
+    // written; auth.json's and settings.json's locks are held until all are written together.
+    const releases = [];
+    try {
+      const prepared = {};
+      let modelProviders = destModels;
+      if (writes('models').length) {
+        prepared.models = await prepareFile(dir, FILES.models, (data) => {
+          if (!isObject(data.providers)) {
+            if (own(data, 'providers')) throw new Error('models.json in Pi\'s folder has no providers object, so it was left unchanged.');
+            data.providers = {};
+          }
+          return mergePart('models', data.providers);
+        }, context, releases);
+        modelProviders = prepared.models.data.providers;
+      }
+      let authData = destAuth;
+      if (writes('auth').length) {
+        prepared.auth = await prepareFile(dir, FILES.auth, (data) => mergePart('auth', data), context, releases);
+        authData = prepared.auth.data;
+      }
+      let selectionOutcome = 'none';
+      if (incoming.selection) {
+        // Only selection entries for providers usable here after the copy.
+        const { selection, leftOut } = limitSelection(incoming.selection, usableProviders(authData, modelProviders));
+        result.selection.leftOut = leftOut;
+        if (selection) {
+          prepared.settings = await prepareFile(dir, FILES.settings, (data) => {
+            selectionOutcome = mergeSelection(data, selection, selectionMode);
+            return selectionOutcome === 'added' || selectionOutcome === 'replaced' || selectionOutcome === 'added_missing';
+          }, context, releases);
         }
-        return mergePart('models', data.providers);
-      }, context);
-      record('models', outcome);
-      modelProviders = outcome.data.providers;
-    }
-    let authData = destAuth;
-    if (writes('auth').length) {
-      const outcome = await updateFile(dir, FILES.auth, (data) => mergePart('auth', data), context);
-      record('auth', outcome);
-      authData = outcome.data;
+      }
+      // models.json has no lock: if it changed while the locks were awaited, start again.
+      if (prepared.models && prepared.models.changed) {
+        const now = await readJsonFileWithBytes(prepared.models.target, { comments: true });
+        const was = prepared.models.current;
+        if (now.status !== was.status || (now.bytes && !now.bytes.equals(was.bytes))) {
+          throw new Error('models.json in Pi\'s folder changed during the copy, so nothing was changed. Try again.');
+        }
+      }
+      const changed = Object.entries(prepared).filter(([, file]) => file.changed);
+      result.backups.push(...await commitFiles(changed.map(([, file]) => file), context));
+      for (const [key] of changed) result.files[key] = 'written';
+      result.selection.outcome = selectionOutcome;
+    } finally {
+      for (const release of releases.reverse()) await release().catch(() => {});
     }
     for (const id of Object.keys(actions)) {
       const bucket = { add: 'added', replace: 'replaced', keep: 'kept', skip: 'skipped' }[actions[id]];
       if (bucket) result.providers[bucket].push(id);
       else result.providers.held.push({ provider: id, reason: 'confirm_base_url' });
-    }
-
-    if (incoming.selection) {
-      // Only selection entries for providers usable here after the copy.
-      const { selection, leftOut } = limitSelection(incoming.selection, usableProviders(authData, modelProviders));
-      result.selection.leftOut = leftOut;
-      if (selection) {
-        let outcome = 'none';
-        const written = await updateFile(dir, FILES.settings, (data) => {
-          outcome = mergeSelection(data, selection, selectionMode);
-          return outcome === 'added' || outcome === 'replaced' || outcome === 'added_missing';
-        }, context);
-        record('settings', written);
-        result.selection.outcome = outcome;
-      }
     }
     return result;
   } catch (error) {

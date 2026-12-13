@@ -98,6 +98,7 @@ It also returns the model selection and its fingerprint.
 Every write:
 - re-reads the file immediately before merging, since Pi may have refreshed a token in the meantime
 - writes a temporary file in the same folder with mode 0600, then renames it into place
+- (final fix) changes all files at once: every temporary file and backup is made first, then all are renamed into place, and a failed rename puts the files already renamed back
 - keeps one backup per changed file, `<file>.railyard-backup-<UTC timestamp>` (0600), and the newest three backups
 - creates the agent folder as 0700 if it is missing
 
@@ -299,6 +300,10 @@ Also fixed:
 
 Plausible findings that were not fixed: none besides the base URL one above.
 
+### Final fixes
+
+- **A copy is applied all at once** (Fix: apply a Pi setup copy all at once, rolling back on failure). A failure part-way used to leave `models.json` written without `auth.json` or `settings.json`. Now every changed file is merged and checked first (`models.json` with `pi --list-models`), with the `auth.json` and `settings.json` locks held until the end. Each is written to its own 0600 temporary file, every existing one is backed up, and then they are renamed into place together. If a rename fails, the files already renamed are put back from their backups (a file that didn't exist is removed), temporary files and this copy's backups are removed, and the folder is as before. If a file can't be put back, its backup is kept and the error names it. `models.json` has no lock, so if it changed while Railyard waited for the other locks, the copy stops without changing anything. Tested with a rename that fails on the 2nd and on the 3rd file.
+
 ### Not run
 
 - A real prompt on a host after copying a real API key. No real key was available, so the container check used a marker key and stopped at `pi auth check` and `connected`.
@@ -309,7 +314,6 @@ Plausible findings that were not fixed: none besides the base URL one above.
 
 - **Flakes.** An unidentified server test failed once during S2 (89 of 90 passed); four reruns were clean. An S3 test once failed with `ENOTEMPTY` while removing a `/tmp/railyard-ssh-*` folder. Neither was reproduced.
 - **`models.json` comments are lost** when Railyard rewrites the file. The backup keeps them.
-- **A failure part-way through a copy** leaves the files already written in place, each with a backup. Files are written in the order `models.json`, `auth.json`, `settings.json`, so a later failure can leave a new provider without its key or selection.
 - **Unchecking a provider can't remove it** from the destination. It only leaves it out of this copy. `replace` also never deletes.
 - **Lock takeover:** Railyard takes over a lock older than 30 s and doesn't refresh its own, so a very slow write could overlap with Pi. The window is small.
 - **Unknown kinds** (and `!command` and `env` keys) are reported as not copied. A future Pi format change shows up this way rather than being copied.

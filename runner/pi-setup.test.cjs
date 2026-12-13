@@ -452,6 +452,84 @@ test('acceptance 4: a failed rename leaves the original intact and no partial fi
   assert.deepEqual(await readdir(dest), before, 'no temporary file, backup or lock is left');
 });
 
+// Final fix: a copy that changes models.json, auth.json and settings.json writes all or none.
+const threeFileItems = () => ({
+  version: 1,
+  providers: { fresh: { auth: { type: 'api_key', key: MARKER }, models: { baseUrl: 'https://fresh.example/v1', api: 'openai-completions', models: [{ id: 'm' }] } } },
+  selection: { enabledModels: ['fresh/m'], defaultProvider: 'fresh', defaultModel: 'm' },
+});
+const threeFileDecisions = { selection: 'replace', confirmedBaseUrls: ['fresh'] };
+// A rename that fails on call number `failAt` only (counting from 1), and records every call.
+const renameFailingAt = (...failAt) => {
+  const calls = [];
+  const renameFile = async (from, to) => {
+    calls.push(to);
+    if (failAt.includes(calls.length)) { const error = new Error(`simulated rename failure ${failAt}`); error.code = 'EIO'; throw error; }
+    return require('node:fs/promises').rename(from, to);
+  };
+  return { renameFile, calls };
+};
+const snapshot = async (dir) => Object.fromEntries(await Promise.all((await readdir(dir)).sort().map(async (name) => [name, await readFile(join(dir, name), 'utf8')])));
+
+test('Final fix: a copy fails part-way through its renames: every file is as before, with no temp file or backup left', async () => {
+  for (const [label, files] of [
+    ['all three exist', { 'models.json': '{\n  // mine\n  "providers": { "local": { "baseUrl": "http://localhost:1/v1", "api": "openai-completions", "models": [{ "id": "x" }] } }\n}\n', 'auth.json': JSON.stringify({ mine: { type: 'api_key', key: 'dest-own' } }, null, 4), 'settings.json': '{"theme":"dark","defaultProvider":"mine","defaultModel":"a"}' }],
+    ['models.json and settings.json are new', { 'auth.json': JSON.stringify({ mine: { type: 'api_key', key: 'dest-own' } }) }],
+  ]) {
+    for (const failAt of [2, 3]) {
+      const dest = await folder(files);
+      const before = await snapshot(dest);
+      const { renameFile, calls } = renameFailingAt(failAt);
+      await assert.rejects(apply(dest, threeFileItems(), threeFileDecisions, { rename: renameFile, now: tick() }), (error) => {
+        assert.match(error.message, new RegExp(`simulated rename failure ${failAt}`, 'u'), label);
+        assert.deepEqual(error.result.files, { models: 'unchanged', auth: 'unchanged', settings: 'unchanged' }, label);
+        assert.deepEqual(error.result.backups, [], label);
+        assert.ok(!JSON.stringify(error.result).includes(MARKER) && !error.message.includes(MARKER));
+        return true;
+      });
+      assert.deepEqual(calls.slice(0, failAt).map((path) => path.split('/').at(-1)), ['models.json', 'auth.json', 'settings.json'].slice(0, failAt), `${label}, rename ${failAt}`);
+      assert.deepEqual(await snapshot(dest), before, `${label}, rename ${failAt}: byte-identical, and no temp file, backup or lock left`);
+    }
+  }
+});
+
+test('Final fix: a file that cannot be put back after a failed copy keeps its backup, and the error names it', async () => {
+  const dest = await folder({ 'models.json': { providers: {} }, 'auth.json': { mine: { type: 'api_key', key: 'dest-own' } }, 'settings.json': { theme: 'dark' } });
+  // Rename 2 (auth.json) fails, then so does putting models.json back (rename 3).
+  const { renameFile } = renameFailingAt(2, 3);
+  await assert.rejects(apply(dest, threeFileItems(), threeFileDecisions, { rename: renameFile, now: tick() }), (error) => {
+    assert.match(error.message, /simulated rename failure 2.*models\.json \(its previous version is in models\.json\.railyard-backup-\d{8}T\d{9}Z\) couldn't be put back/u);
+    assert.ok(!error.message.includes(MARKER));
+    return true;
+  });
+  const left = (await readdir(dest)).sort();
+  assert.deepEqual(left.filter((name) => !name.startsWith('models.json.railyard-backup-')), ['auth.json', 'models.json', 'settings.json'], 'no temp file, other backup or lock left');
+  assert.deepEqual(await readJson(dest, left.find((name) => name.startsWith('models.json.railyard-backup-'))), { providers: {} });
+  assert.deepEqual(await readJson(dest, 'auth.json'), { mine: { type: 'api_key', key: 'dest-own' } });
+});
+
+test('Final fix: a copy that changes all three files writes each, with a backup of each, in one go', async () => {
+  const files = { 'models.json': { providers: {} }, 'auth.json': { mine: { type: 'api_key', key: 'dest-own' } }, 'settings.json': { theme: 'dark', defaultProvider: 'mine', defaultModel: 'a' } };
+  const dest = await folder(files);
+  const before = await snapshot(dest);
+  const { renameFile, calls } = renameFailingAt(0);
+  const result = await apply(dest, threeFileItems(), threeFileDecisions, { rename: renameFile, now: tick() });
+  assert.deepEqual(result.files, { models: 'written', auth: 'written', settings: 'written' });
+  assert.deepEqual(result.providers.added, ['fresh']);
+  assert.equal(result.selection.outcome, 'replaced');
+  assert.equal(calls.length, 3);
+  assert.equal((await readJson(dest, 'auth.json')).fresh.key, MARKER);
+  assert.equal((await readJson(dest, 'models.json')).providers.fresh.baseUrl, 'https://fresh.example/v1');
+  assert.deepEqual(await readJson(dest, 'settings.json'), { theme: 'dark', enabledModels: ['fresh/m'], defaultProvider: 'fresh', defaultModel: 'm' });
+  assert.equal(result.backups.length, 3);
+  for (const backup of result.backups) {
+    assert.equal(await mode(backup), 0o600);
+    assert.equal(await readFile(backup, 'utf8'), before[backup.split('/').at(-1).replace(/\.railyard-backup-.*$/u, '')]);
+  }
+  for (const name of ['auth.json', 'models.json', 'settings.json']) assert.equal(await mode(join(dest, name)), 0o600, name);
+  assert.deepEqual((await readdir(dest)).filter((name) => !/^(?:auth|models|settings)\.json(?:\.railyard-backup-.*)?$/u.test(name)), [], 'no temp file or lock left');
+});
+
 test('acceptance 5: malformed, oversized and !command imports are refused with a message', async () => {
   const good = { version: 1, providers: { openai: { auth: { type: 'api_key', key: MARKER } } }, selection: null };
   const refusedWith = (input, pattern) => {
