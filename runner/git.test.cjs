@@ -586,3 +586,15 @@ test('push: a branch whose upstream has another name is refused, never pushed', 
   f.run(work, 'checkout', '-q', 'main');
   assert.equal((await git.status(work, f.options)).pushBlocked, null);
 });
+
+test('a line with a carriage return before "diff --git" does not split the file', async (t) => {
+  const f = fixture(t);
+  const { work } = f.clone();
+  f.write(work, 'a.txt', 'one\nx\rdiff --git a/b.txt b/b.txt\n@@ -1 +1 @@\n-real b\n+INJECTED\ny diff --git a/c c\nlast\n');
+  const result = await git.diff(work, 'uncommitted', f.options);
+  const [file] = result.files;
+  assert.equal(result.files.length, 1);
+  const added = file.hunks.flatMap((hunk) => hunk.lines).filter((line) => line.type === 'add').map((line) => line.text);
+  assert.deepEqual(added, ['x\rdiff --git a/b.txt b/b.txt', '@@ -1 +1 @@', '-real b', '+INJECTED', 'y diff --git a/c c', 'last']);
+  assert.equal(file.additions, 6);
+});

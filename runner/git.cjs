@@ -410,12 +410,15 @@ function parseDiffOutput(buffer) {
   return { entries, patch: text(buffer.subarray(offset)) };
 }
 
-/** Splits the patch into per-file chunks, each starting with its "diff --git" line. */
+/**
+ * Splits the patch into per-file chunks, each starting with its "diff --git" line. Only a "\n"
+ * starts a line: a file line may hold "\r", U+2028 or U+2029 followed by "diff --git".
+ */
 function splitPatch(patch) {
   const chunks = [];
   const starts = [];
-  const pattern = /^diff --(?:git|cc|combined) /gmu;
-  for (let match = pattern.exec(patch); match; match = pattern.exec(patch)) starts.push(match.index);
+  const pattern = /(?:^|\n)diff --(?:git|cc|combined) /gu;
+  for (let match = pattern.exec(patch); match; match = pattern.exec(patch)) starts.push(match[0].startsWith('\n') ? match.index + 1 : match.index);
   for (let index = 0; index < starts.length; index++) chunks.push(patch.slice(starts[index], starts[index + 1] ?? patch.length));
   return chunks;
 }
