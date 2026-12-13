@@ -96,13 +96,13 @@ test('T6 protocol: terminal and git requests are validated, and hello lists the 
   bad({ type: 'git_status', sessionId: 's1', cwd: '/' }, /cwd/u);
   ok({ type: 'commit_message', sessionId: 's1', requestId: 'request-1234' });
   bad({ type: 'commit_message', sessionId: 's1', requestId: 'x' }, /requestId/u);
-  assert.deepEqual(FEATURES, ['terminals', 'git', 'use_pi']);
+  assert.deepEqual(FEATURES, ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi']);
 });
 
 test('T6.1: a terminal starts the login shell in the session folder; typing, Ctrl-C, colors, resize and a flood work', async (t) => {
   const { fixture, open } = await setup(t);
   const one = await open();
-  assert.deepEqual(one.hello.features, ['terminals', 'git', 'use_pi']);
+  assert.deepEqual(one.hello.features, ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi']);
   await session(fixture, one, 'term-one');
   await assert.rejects(one.client.request('terminal_open', { sessionId: 'no-such-session', cols: 80, rows: 24 }), (error) => error.code === 'unknown_session');
   const { terminalId } = await one.client.request('terminal_open', { sessionId: 'term-one', cols: 100, rows: 30 });
@@ -319,7 +319,7 @@ test('T6 through the fake ssh: SshHost reaches a terminal and git on the host', 
   const host = new SshHost({ id: 'h1', alias: 'dev@side-host', relay: ssh.relay, env: ssh.env, sshPath: join(ssh.bin, 'ssh') });
   t.after(() => host.close());
   const result = await host.connect();
-  assert.deepEqual(result.hello.features, ['terminals', 'git', 'use_pi']);
+  assert.deepEqual(result.hello.features, ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi']);
   const home = ssh.home('dev@side-host');
   fs.mkdirSync(join(home, 'work'));
   await host.request('start_session', { sessionId: 'ssh-session', cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });

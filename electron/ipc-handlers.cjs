@@ -96,6 +96,14 @@ function createHostHandlers({ hosts, store, chooseFolder }) {
     'hosts:accept-host-key': async (hostId) => hosts.acceptHostKey(validateHostId(hostId)),
     'hosts:cancel-host-key': async (hostId) => hosts.cancelHostKey(validateHostId(hostId)),
     'hosts:enable-linger': async (hostId) => hosts.enableLinger(validateHostId(hostId)),
+    // H6 host panel actions, by host ID only. Removal needs an explicit confirmation.
+    'hosts:reload-environment': async (hostId) => hosts.reloadEnvironment(validateHostId(hostId)),
+    'hosts:test-pi': async (hostId) => hosts.testPi(validateHostId(hostId)),
+    'hosts:remove-railyard': async (hostId, confirm) => {
+      validateHostId(hostId);
+      if (confirm !== true) throw new Error('Confirm removing Railyard from this host first.');
+      return hosts.removeRailyard(hostId, { confirm: true });
+    },
     'hosts:apply-pi-setup-copy': async (token, choices) => hosts.applyPiSetupCopy(validateCopyToken(token), validateCopyChoices(choices)),
     'hosts:cancel-pi-setup-copy': async (token) => hosts.cancelPiSetupCopy(validateCopyToken(token)),
   };

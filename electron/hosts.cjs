@@ -14,6 +14,7 @@ const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-ru
 const { agentDir, piModelsCheck } = require('../runner/pi-setup.cjs');
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
 const { validateFix, SETUP_FIXES } = require('./host-assist.cjs');
+const { environmentMessage } = require('./host-maintenance.cjs');
 
 const HOSTS_VERSION = 1;
 const HOST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -103,6 +104,9 @@ class RemoteHost extends EventEmitter {
     // not signed in, and the user linger was refused for.
     this.piProvider = null;
     this.lingerUser = null;
+    // H6: how the relay resolved Pi's environment on the current connection ({ status, reason?,
+    // shell? }, never the variables).
+    this.environment = null;
   }
 
   get id() { return this.record.id; }
@@ -133,7 +137,9 @@ class RemoteHost extends EventEmitter {
     const { id, label, alias, autoReconnect } = this.record;
     // The code lets the window offer a fix, e.g. copying a Pi setup when Pi isn't signed in.
     return { id, kind: 'ssh', label, alias, autoReconnect, status: this.status, ...(this.message ? { message: this.message } : {}), ...(this.code && this.status !== 'connected' ? { code: this.code } : {}),
-      ...(this.steps ? { steps: this.steps.map((step) => ({ ...step, ...(step.action ? { action: { ...step.action } } : {}) })) } : {}) };
+      ...(this.steps ? { steps: this.steps.map((step) => ({ ...step, ...(step.action ? { action: { ...step.action } } : {}), ...(step.log ? { log: [...step.log] } : {}) })) } : {}),
+      ...(this.record.removed ? { removed: true } : {}),
+      ...(this.environment && this.status === 'connected' ? { environment: { ...this.environment, message: environmentMessage(this.environment, label) } } : {}) };
   }
 
   setStatus(status, message = '', code = '') {
@@ -172,6 +178,7 @@ class RemoteHost extends EventEmitter {
       this.ssh = ssh;
       this.runtime = result.runtime;
       this.facts = result.facts;
+      this.environment = result.environment ?? null;
       this.recordNode(ssh.node);
       this.recordPi(ssh.pi);
       this.retryDelay = 0;
@@ -282,14 +289,14 @@ class HostRegistry {
         validateAlias(record.alias);
         const node = nodeRecord(record.node);
         const pi = piRecord(record.pi);
-        this.addRemote({ id: record.id, kind: 'ssh', label: validateLabel(record.label, record.alias), alias: record.alias, autoReconnect: record.autoReconnect === true, ...(node ? { node } : {}), ...(pi ? { pi } : {}) });
+        this.addRemote({ id: record.id, kind: 'ssh', label: validateLabel(record.label, record.alias), alias: record.alias, autoReconnect: record.autoReconnect === true, ...(node ? { node } : {}), ...(pi ? { pi } : {}), ...(record.removed === true ? { removed: true } : {}) });
       } catch {}
     }
     return this.list();
   }
 
   save() {
-    const hosts = [...this.hosts.values()].map(({ record: { id, kind, label, alias, autoReconnect, node, pi } }) => ({ id, kind, label, alias, autoReconnect, ...(node ? { node } : {}), ...(pi ? { pi } : {}) }));
+    const hosts = [...this.hosts.values()].map(({ record: { id, kind, label, alias, autoReconnect, node, pi, removed } }) => ({ id, kind, label, alias, autoReconnect, ...(node ? { node } : {}), ...(pi ? { pi } : {}), ...(removed ? { removed: true } : {}) }));
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const temp = `${this.path}.tmp-${process.pid}`;
     fs.writeFileSync(temp, `${JSON.stringify({ version: HOSTS_VERSION, hosts }, null, 2)}\n`, { mode: 0o600 });
@@ -368,8 +375,16 @@ class HostRegistry {
   async connect(hostId) {
     const host = this.remote(hostId);
     this.held.add(hostId);
+    // Connecting by hand after "Remove Railyard from this host" sets the host up again.
+    this.unmarkRemoved(host);
     await host.connect();
     return host.info();
+  }
+
+  unmarkRemoved(host) {
+    if (!host.record.removed) return;
+    delete host.record.removed;
+    try { this.save(); } catch {}
   }
 
   disconnect(hostId) {
@@ -460,6 +475,74 @@ class HostRegistry {
     await host.connect().catch(() => {});
     this.scheduleIdle(host);
     return { enabled: true, host: host.info() };
+  }
+
+  // ---- H6: Pi's environment, Test Pi and removal -------------------------------------
+  // Host panel actions, by host ID only. Main never receives the environment itself.
+
+  // Connects if needed (a user action), then has the relay resolve the login shell's
+  // environment again and restart idle Pi processes with it.
+  async reloadEnvironment(hostId) {
+    const host = this.remote(hostId);
+    // Like Connect, a user action: the host stays connected until Disconnect.
+    this.held.add(hostId);
+    this.unmarkRemoved(host);
+    await host.connect();
+    this.scheduleIdle(host);
+    host.environment = await host.ssh.reloadEnvironment();
+    host.emit('status', host.info());
+    return host.info();
+  }
+
+  // One throwaway prompt with the default model on the host: Pi's reply or its own error. The
+  // result goes only to the window; it is never logged or stored.
+  async testPi(hostId) {
+    const host = this.remote(hostId);
+    this.held.add(hostId);
+    this.unmarkRemoved(host);
+    await host.connect();
+    this.scheduleIdle(host);
+    return host.ssh.testPi();
+  }
+
+  // "Remove Railyard from this host": stops the relay there (its terminals and Pi stop too) and
+  // deletes ~/.railyard; ~/.pi is left alone. The host stays in the list, so its sessions'
+  // transcripts stay readable here, but its setup record (Node.js and Pi) is dropped, it no
+  // longer reconnects by itself, and only Connect sets it up again, from scratch.
+  async removeRailyard(hostId, { confirm = false } = {}) {
+    const host = this.remote(hostId);
+    if (confirm !== true) {
+      const error = new Error(`Remove Railyard from ${host.record.label}? This stops the relay there, with its terminals and any Pi work, and deletes ~/.railyard. ~/.pi is left alone.`);
+      error.code = 'confirm';
+      throw error;
+    }
+    host.record.removed = true;
+    this.held.delete(hostId);
+    host.disconnect();
+    try {
+      await this.makeSsh(host.sshOptions()).removeRailyard();
+    } catch (error) {
+      delete host.record.removed;
+      const message = error instanceof HostError ? error.message : `Railyard could not remove itself from ${host.record.label}. Check that "ssh ${host.record.alias}" works in a terminal, then retry.`;
+      host.setStatus('attention', message, error?.code ?? 'remove_failed');
+      throw new HostError(message, error?.code ?? 'remove_failed');
+    }
+    delete host.record.node;
+    delete host.record.pi;
+    host.record.autoReconnect = false;
+    host.steps = null;
+    host.facts = null;
+    host.environment = null;
+    host.runtime = null;
+    // Pi work there was stopped with the relay, whose log is gone: those sessions were interrupted.
+    for (const sessionId of this.knownSessions(hostId)) {
+      this.cursors.delete(sessionId);
+      this.live.delete(sessionId);
+      try { if (this.store?.get(sessionId)?.state === 'working') this.store.updateSession(sessionId, { state: 'interrupted' }); } catch {}
+    }
+    try { this.save(); } catch {}
+    host.setStatus('disconnected', `Railyard was removed from ${host.record.label}: the relay was stopped and ~/.railyard was deleted. ~/.pi (Pi's settings, sign-ins and sessions) was left alone. Connect to set Railyard up there again.`, 'removed');
+    return host.info();
   }
 
   // ---- Assisted fixes (H5, electron/host-assist.cjs) ---------------------------------
@@ -635,6 +718,8 @@ class HostRegistry {
     const host = this.hosts.get(this.openHostId);
     if (host.connected) {
       if (this.store?.get(sessionId) && !this.live.has(sessionId)) this.subscribe(host, sessionId).catch(() => {});
+    } else if (host.record.removed) {
+      // Railyard was removed from this host: only Connect, by hand, sets it up again.
     } else {
       host.connect().catch((error) => { if (error?.code !== 'cancelled') this.retry(host); });
     }
@@ -749,7 +834,7 @@ class HostRegistry {
   // Retries with backoff only while a session of this host is open in the window.
   retry(host) {
     if (this.closed) return;
-    host.scheduleRetry(this.retryBase, this.retryMax, () => !this.closed && this.hosts.get(host.id) === host && this.openHostId === host.id);
+    host.scheduleRetry(this.retryBase, this.retryMax, () => !this.closed && this.hosts.get(host.id) === host && this.openHostId === host.id && !host.record.removed);
   }
 
   // Events come from an untrusted host: a malformed one is skipped and never throws out of here.
@@ -859,7 +944,7 @@ class HostRegistry {
   start() {
     const started = [];
     for (const host of this.hosts.values()) {
-      if (!host.record.autoReconnect) continue;
+      if (!host.record.autoReconnect || host.record.removed) continue;
       if (!this.knownSessions(host.id).some((sessionId) => this.store?.get(sessionId)?.state === 'working')) continue;
       started.push(host.id);
       host.connect().catch(() => {});

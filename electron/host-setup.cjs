@@ -12,8 +12,8 @@
 // Everything a step runs on the host is one of SshHost's fixed scripts or commands, sent over
 // stdin with validated values only. The probe (the R4 host check) runs once per run and is
 // shared by every step that reads from it, so a full run makes the same ssh calls as before.
-const { HostError, checkPlatform, checkLinger, checkRelayFolder } = require('./ssh-host.cjs');
-const { describeNode } = require('./host-node.cjs');
+const { HostError, checkPlatform, checkLinger, checkRelayFolder, relayFolderState } = require('./ssh-host.cjs');
+const { describeNode, checkNodeBuild } = require('./host-node.cjs');
 const { describePi } = require('./host-pi.cjs');
 
 const NEEDS_FIX = Symbol('needs fix');
@@ -82,7 +82,13 @@ const STEPS = [
   },
   {
     id: 'platform', label: 'Platform', resolution: 'explain',
-    async check(ctx) { checkPlatform(ctx.alias, await ctx.probe()); },
+    async check(ctx) {
+      const values = await ctx.probe();
+      checkPlatform(ctx.alias, values);
+      // H6: where Railyard would have to install Node.js, the platform must have an official
+      // build (CPU, musl/Alpine), each with its own message. A usable Node.js needs none.
+      if (!ctx.ssh.findNode?.(values)) checkNodeBuild(ctx.alias, values, HostError);
+    },
   },
   {
     // H2: the SSH PATH's Node.js if new enough, else the newest found in the version managers
@@ -128,9 +134,23 @@ const STEPS = [
     async check(ctx) { checkLinger(ctx.alias, await ctx.probe()); },
   },
   {
-    // H6 adds the automatic chmod for a folder the user owns.
-    id: 'relay_files', label: 'Relay folder', resolution: 'explain',
-    async check(ctx) { checkRelayFolder(ctx.alias, await ctx.probe()); },
+    // H6: a relay folder the user owns that others can access is closed automatically (chmod
+    // go-rwx) and the step says so. One that is not a folder or is another user's is explained
+    // and never touched.
+    id: 'relay_files', label: 'Relay folder', resolution: 'automatic',
+    async check(ctx) {
+      const values = await ctx.probe();
+      const state = relayFolderState(values);
+      if (state === 'open' && !ctx.folderFixed && ctx.ssh.fixRelayFolder) return NEEDS_FIX;
+      checkRelayFolder(ctx.alias, values);
+      if (ctx.folderFixed) return { note: `Closed ~/.railyard/relay on ${ctx.alias} to other users (others could read it).` };
+      return undefined;
+    },
+    async fix(ctx) {
+      await ctx.ssh.fixRelayFolder();
+      ctx.folderFixed = true;
+      ctx.reprobe();
+    },
   },
   {
     id: 'relay_install', label: 'Install the relay', resolution: 'automatic',
@@ -149,7 +169,8 @@ const STEPS = [
       if (ctx.ssh.connected) return undefined;
       return ctx.checksOnly ? NEEDS_RELAY : NEEDS_FIX;
     },
-    async fix(ctx) { ctx.hello = await ctx.ssh.openRelay(ctx.stopIfCancelled); },
+    // H6: a relay that doesn't start is started once more, then explained with relay.log's end.
+    async fix(ctx) { ctx.hello = await (ctx.ssh.startRelay ?? ctx.ssh.openRelay).call(ctx.ssh, ctx.stopIfCancelled); },
   },
   {
     // Needs the relay connection: Pi is asked over it which models it has and whether it is
@@ -204,6 +225,8 @@ function stepView(step, status, error, alias) {
   if (error) {
     view.code = error.code ?? 'failed';
     view.message = error.message;
+    // H6: a relay that won't start shows the end of its log (cleaned, never prompts or replies).
+    if (Array.isArray(error.log) && error.log.length) view.log = error.log.filter((line) => typeof line === 'string').slice(-20);
   }
   if (status === 'action' && step.action) {
     const action = typeof step.action === 'function' ? step.action(alias, error) : step.action;
@@ -250,6 +273,9 @@ async function runSetup(ssh, { checksOnly = false, onProgress = () => {}, stopIf
       }
     } catch (error) {
       if (error?.code === 'cancelled') throw error;
+      // A failure the plan's table doesn't list gets a generic message and a log line (its kind
+      // only: an unexpected error's text may hold anything).
+      if (!(error instanceof HostError)) console.error(`Railyard host setup: the ${step.id} step failed unexpectedly (${error?.name ?? typeof error}${typeof error?.code === 'string' ? ` ${error.code.slice(0, 40)}` : ''}).`);
       const failure = error instanceof HostError ? error : new HostError(`Railyard could not check ${step.label.toLowerCase()} on ${ssh.alias}. Retry to check again.`, 'failed');
       views[index] = stepView(step, step.action ? 'action' : 'failed', failure, ssh.alias);
       report();

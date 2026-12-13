@@ -687,7 +687,60 @@ try {
   for (const file of ['ssh-args.log', 'ssh-copy-id-args.log']) assert.ok(!(await readFile(join(root, file), 'utf8')).includes('secret'), file);
   assert.ok(!consoleOutput.includes('secret'), 'console');
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5).`);
+  // H6: Pi's environment, Test Pi and Remove Railyard from this host, through the real bridge.
+  // The host's ~/.bashrc exports Azure's settings only below its "not interactive" guard, and
+  // its login shell hangs: the relay falls back (here after 1.5 s) and says why, and Pi fails
+  // with Azure's message, as on dev.
+  page = await launch({ RAILYARD_RELAY_SHELL_ENV_TIMEOUT_MS: '1500' });
+  const envHostsRegion = page.getByRole('region', { name: 'Hosts' });
+  const envRow = envHostsRegion.getByRole('button', { name: /Env box/u });
+  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByLabel('SSH host').fill('dev@shellhang-app');
+  await page.getByLabel('Host label').fill('Env box');
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(envRow.getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 30_000 });
+  if (await envRow.getAttribute('aria-expanded') !== 'true') await envRow.click();
+  const envTools = envHostsRegion.getByRole('group', { name: 'Railyard on Env box' });
+  // Test Pi connects if the idle host disconnected meanwhile, and keeps it connected.
+  await envTools.getByRole('button', { name: 'Test Pi' }).click();
+  await expect(envTools.getByRole('status')).toHaveText(`Pi failed (Test Model): ${azureError}`, { timeout: 30_000 });
+  await expect(envTools.getByRole('note')).toContainText('Pi on Env box uses the plain SSH environment', { timeout: 15_000 });
+  await expect(envTools.getByRole('note')).toContainText('did not finish starting within 10 seconds');
+  // Fixed .bashrc, then Reload environment: Pi gets the login shell's environment and answers.
+  const envHome = join(root, 'hosts', 'shellhang-app', 'home');
+  await writeFile(join(envHome, '.bashrc'), (await readFile(join(envHome, '.bashrc'), 'utf8')).replace('sleep 60\n', ''));
+  await envTools.getByRole('button', { name: 'Reload environment' }).click();
+  await expect(envTools.getByRole('note')).toHaveText("Pi on Env box uses your login shell's environment (bash), as your terminal there does.", { timeout: 30_000 });
+  await envTools.getByRole('button', { name: 'Test Pi' }).click();
+  await expect(envTools.getByRole('status')).toHaveText('Pi answered (Test Model): “Fake Pi completed: Hello (turn 1)”', { timeout: 30_000 });
+  // Remove Railyard from this host: asks first, stops the relay, deletes ~/.railyard, leaves ~/.pi.
+  await mkdir(join(envHome, '.pi', 'agent'), { recursive: true });
+  await writeFile(join(envHome, '.pi', 'agent', 'settings.json'), '{"defaultModel":"test/test-model"}\n');
+  const envRelayPid = Number(await readFile(join(envHome, '.railyard', 'relay', 'relay.pid'), 'utf8'));
+  let removeQuestion = '';
+  page.once('dialog', (dialog) => { removeQuestion = dialog.message(); void dialog.accept(); });
+  await envTools.getByRole('button', { name: 'Remove Railyard from this host…' }).click();
+  await expect(envHostsRegion.getByText('Railyard was removed from Env box', { exact: false })).toBeVisible({ timeout: 30_000 });
+  assert.match(removeQuestion, /~\/\.pi \(Pi's settings, sign-ins and sessions\) is left alone/u);
+  await assert.rejects(access(join(envHome, '.railyard')), '~/.railyard was deleted');
+  assert.equal(await readFile(join(envHome, '.pi', 'agent', 'settings.json'), 'utf8'), '{"defaultModel":"test/test-model"}\n', '~/.pi was left alone');
+  assert.throws(() => process.kill(envRelayPid, 0), 'the relay stopped');
+  const envRecord = JSON.parse(await readFile(join(profile, 'hosts.json'), 'utf8')).hosts.find((entry) => entry.alias === 'dev@shellhang-app');
+  assert.equal(envRecord.removed, true);
+  assert.equal(envRecord.node, undefined);
+  // Connect sets it up again from scratch.
+  await envHostsRegion.getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect(envRow.getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 30_000 });
+  await access(join(envHome, '.railyard', 'relay', 'current', 'railyard-relay.cjs'));
+  await quit();
+  // The environment's values never reached the console, Railyard's profile or relay.log.
+  for (const value of ['railyard-fake.openai.azure.example', 'railyard-fake-azure-secret-4f1c']) {
+    assert.ok(!consoleOutput.includes(value), `console: ${value}`);
+    assert.ok(!(await readFile(join(profile, 'hosts.json'), 'utf8')).includes(value), `hosts.json: ${value}`);
+    assert.ok(!(await readFile(join(envHome, '.railyard', 'relay', 'relay.log'), 'utf8')).includes(value), `relay.log: ${value}`);
+  }
+
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6).`);
 } finally {
   const child = app?.process();
   try {
@@ -695,7 +748,7 @@ try {
   } catch {}
   try { child?.kill('SIGKILL'); } catch {}
   {
-    for (const pidFile of [join(relayDir, 'relay.pid'), ...['nosignin-pi', 'nodl-app', 'nopi-app', 'hostkey-new-app', 'lingerfix-app', 'password-only-app'].map((name) => join(root, 'hosts', name, 'home', '.railyard', 'relay', 'relay.pid'))]) {
+    for (const pidFile of [join(relayDir, 'relay.pid'), ...['nosignin-pi', 'nodl-app', 'nopi-app', 'hostkey-new-app', 'lingerfix-app', 'password-only-app', 'shellhang-app'].map((name) => join(root, 'hosts', name, 'home', '.railyard', 'relay', 'relay.pid'))]) {
       try { process.kill(Number(await readFile(pidFile, 'utf8')), 'SIGKILL'); } catch {}
     }
     if (process.env.RAILYARD_SMOKE_KEEP) console.log(`Kept ${root}`);

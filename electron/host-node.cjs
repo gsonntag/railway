@@ -213,13 +213,25 @@ const ARCHES = { x86_64: 'x64', amd64: 'x64', aarch64: 'arm64', arm64: 'arm64' }
 
 // How Railyard would install its own Node.js on this host, read-only. Throws a HostError that
 // explains why it can't (no official build, no tar, not enough space).
-function nodeInstallPlan(alias, values, release, HostError) {
-  const tools = new Set(String(values.tools ?? '').split(/\s+/u).filter(Boolean));
-  const unsupported = (why) => new HostError(`${alias} needs Node.js 22.13 or newer for Railyard's relay, and Railyard cannot install its own there: ${why} Install Node.js 22.13 or newer there, then retry.`, 'node_unsupported');
+// H6: a host whose platform Node.js has no official build for, where Railyard would have to
+// install it: each case has its own message (and code), shown on the platform step.
+function checkNodeBuild(alias, values, HostError) {
   const platform = PLATFORMS[values.os];
   const arch = ARCHES[values.arch];
-  if (!platform || !arch) throw unsupported(`Node.js has no official build for ${values.os || 'this system'} on ${values.arch || 'this CPU'}.`);
-  if (platform === 'linux' && values.libc === 'musl') throw unsupported('Node.js has no official build for musl-based Linux such as Alpine.');
+  const install = 'Install Node.js 22.13 or newer there yourself (for example with its package manager), then retry.';
+  if (!platform) throw new HostError(`${alias} runs ${values.os || 'an unknown system'}, which Node.js has no official build for, so Railyard can't install the Node.js its relay needs. ${install}`, 'unsupported_os');
+  if (!arch) throw new HostError(`${alias} has a ${values.arch || 'unknown'} processor, which Node.js has no official build for on ${values.os}, so Railyard can't install the Node.js its relay needs. ${install}`, 'unsupported_cpu');
+  if (platform === 'linux' && values.libc === 'musl') {
+    throw new HostError(`${alias} runs a musl-based Linux such as Alpine, which Node.js has no official build for, so Railyard can't install the Node.js its relay needs. Install Node.js 22.13 or newer there with its package manager (on Alpine: apk add nodejs npm), then retry.`, 'unsupported_musl');
+  }
+}
+
+function nodeInstallPlan(alias, values, release, HostError) {
+  const tools = new Set(String(values.tools ?? '').split(/\s+/u).filter(Boolean));
+  const unsupported = (why, code = 'node_unsupported') => new HostError(`${alias} needs Node.js 22.13 or newer for Railyard's relay, and Railyard cannot install its own there: ${why} Install Node.js 22.13 or newer there, then retry.`, code);
+  const platform = PLATFORMS[values.os];
+  const arch = ARCHES[values.arch];
+  checkNodeBuild(alias, values, HostError);
   if (!tools.has('tar')) throw unsupported('the host has no tar to unpack it.');
   // macOS's tar reads both formats itself; GNU tar runs xz or gzip.
   const formats = [...(tools.has('xz') || platform === 'darwin' ? ['xz'] : []), ...(tools.has('gzip') || platform === 'darwin' ? ['gz'] : [])];
@@ -313,5 +325,5 @@ function relayCommand(nodePath, extraPath, args, piPath = null) {
 
 module.exports = {
   NODE_RELEASE, NODE_CHECK_SCRIPT, NODE_INSTALL_SCRIPT, NODE_UPLOAD_COMMAND, NODE_INSTALL_TIMEOUT_MS, NODE_SPACE_NEEDED_KB, MIN_NODE,
-  nodeRelease, selectNode, nodeInstallPlan, localArchive, describeNode, relayCommand, validNodePath, parseVersion, compareVersions, VERSION_PATTERN,
+  nodeRelease, selectNode, nodeInstallPlan, checkNodeBuild, localArchive, describeNode, relayCommand, validNodePath, parseVersion, compareVersions, VERSION_PATTERN,
 };

@@ -138,8 +138,15 @@ test('hosts.json, remove confirmation, and input validation', async (t) => {
   const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
   assert.deepEqual(Object.keys(handlers).filter((name) => name.startsWith('hosts:')).sort(), [
     'hosts:accept-host-key', 'hosts:add', 'hosts:apply-pi-setup-copy', 'hosts:cancel-host-key', 'hosts:cancel-pi-setup-copy', 'hosts:close-terminal', 'hosts:connect', 'hosts:disconnect', 'hosts:enable-linger', 'hosts:list', 'hosts:list-directories',
-    'hosts:plan-pi-setup-copy', 'hosts:remove', 'hosts:scan-host-key', 'hosts:set-auto-reconnect', 'hosts:terminals',
+    'hosts:plan-pi-setup-copy', 'hosts:reload-environment', 'hosts:remove', 'hosts:remove-railyard', 'hosts:scan-host-key', 'hosts:set-auto-reconnect', 'hosts:terminals', 'hosts:test-pi',
   ]);
+  // H6: the host panel's actions take a host ID only, and removal an explicit true.
+  for (const channel of ['hosts:reload-environment', 'hosts:test-pi', 'hosts:remove-railyard']) {
+    await assert.rejects(handlers[channel]('../etc'), /Invalid host identifier/u, channel);
+    await assert.rejects(handlers[channel]({ id: 'x' }), /Invalid host identifier/u, channel);
+  }
+  await assert.rejects(handlers['hosts:remove-railyard']('11111111-1111-4111-8111-111111111111'), /Confirm removing Railyard/u);
+  await assert.rejects(handlers['hosts:remove-railyard']('11111111-1111-4111-8111-111111111111', 'yes'), /Confirm removing Railyard/u);
   await assert.rejects(handlers['hosts:add']('a;rm -rf ~'), (error) => error.code === 'invalid_alias');
   await assert.rejects(handlers['hosts:add']('ok-host', 'x'.repeat(61)), /label/u);
   await assert.rejects(handlers['hosts:connect']('../../etc'), /Invalid host identifier/u);

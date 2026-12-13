@@ -743,6 +743,7 @@ export function LocalApp() {
                   : <button type="button" onClick={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})}>Connect</button>}
                 <button type="button" onClick={() => void removeHost(host)}>Remove</button>
               </div>
+              <HostTools host={host} onHost={updateHost} />
               {host.status === 'connected' && window.railyard?.hosts.terminals && <HostTerminals host={host} sessionTitle={(id) => sessions.find((entry) => entry.id === id)?.title ?? 'Another session'} />}
               {window.railyard?.hosts.planPiSetupCopy && host.status !== 'connecting' && <div className="host-actions host-copy-actions">
                 <button type="button" onClick={() => setCopySetup({ hostId: host.id, direction: 'to_host' })}>Copy Pi setup to this host…</button>
@@ -947,6 +948,7 @@ function HostChecklist({ host, steps, onCopyPiSetup, onRetry, onHost, onOpenFix 
       <div className="setup-step-row"><StepIcon status={step.status} /><span title={step.status === 'ok' || step.status === 'running' ? step.note : undefined}>{step.label}{(step.status === 'ok' || step.status === 'running') && step.note && <span className="setup-step-note"> · {step.note}</span>}</span></div>
       {step === blocking && <div className="setup-step-detail">
         {step.message && <p className={step.status === 'failed' || step.code === 'host_key_changed' ? 'host-error' : 'host-message'}>{step.message}</p>}
+        {step.log && step.log.length > 0 && <pre className="setup-step-log" aria-label="Last lines of relay.log" tabIndex={0}>{step.log.join('\n')}</pre>}
         <StepFix key={`${step.id}:${step.code ?? ''}:${step.action?.id ?? ''}`} host={host} step={step} onCopyPiSetup={onCopyPiSetup} onRetry={onRetry} onHost={onHost} onOpenFix={onOpenFix} />
       </div>}
     </li>)}
@@ -1117,6 +1119,51 @@ function LingerFix({ host, action, onRetry, onHost, onOpenFix }: { host: Railyar
       {retryButton(onRetry)}
     </div>
   </>;
+}
+
+/**
+ * H6: the host panel's environment status and its actions: Reload environment and Test Pi on a
+ * connected host, and Remove Railyard from this host (after a confirmation saying ~/.pi stays).
+ */
+function HostTools({ host, onHost }: { host: RailyardHost; onHost: (host: RailyardHost) => void }) {
+  const api = window.railyard?.hosts;
+  const [busy, setBusy] = useState<'' | 'environment' | 'test' | 'remove'>('');
+  const [test, setTest] = useState<HostPiTest | null>(null);
+  const [error, setError] = useState('');
+  const connected = host.status === 'connected';
+  // Reload environment and Test Pi connect first when needed, so they are offered on a host
+  // that is connected or merely disconnected, but not one being set up, needing a fix, or removed.
+  const usable = (connected || host.status === 'disconnected') && !host.removed;
+  useEffect(() => { if (!usable) setTest(null); }, [usable]);
+  if (!api) return null;
+  async function act(kind: 'environment' | 'test' | 'remove', operation: () => Promise<void>) {
+    setBusy(kind);
+    setError('');
+    try { await operation(); } catch (failure) { setError(errorMessage(failure)); }
+    setBusy('');
+  }
+  const reload = () => act('environment', async () => { onHost(await api!.reloadEnvironment!(host.id)); });
+  const runTest = () => act('test', async () => { setTest(null); setTest(await api!.testPi!(host.id)); });
+  const remove = () => {
+    if (!window.confirm(`Remove Railyard from ${host.label}?\n\nThis stops the relay on ${host.alias}, with its terminals and any Pi work running there, and deletes ~/.railyard there: the relay, Railyard's Node.js and Railyard's Pi.\n\n~/.pi (Pi's settings, sign-ins and sessions) is left alone. Connect again later to set Railyard up from scratch.`)) return;
+    void act('remove', async () => { setTest(null); onHost(await api!.removeRailyard!(host.id, true)); });
+  };
+  const environment = connected ? host.environment : undefined;
+  const model = test?.modelName ? ` (${test.modelName})` : '';
+  return <div className="host-tools" role="group" aria-label={`Railyard on ${host.label}`}>
+    {environment && <p className={environment.status === 'ok' ? 'host-message host-environment' : 'host-warning host-environment'} role="note">{environment.message}</p>}
+    {usable && (api.reloadEnvironment || api.testPi) && <div className="host-actions">
+      {api.reloadEnvironment && <button type="button" disabled={Boolean(busy)} onClick={() => void reload()}><RotateCw /> {busy === 'environment' ? 'Reloading environment…' : 'Reload environment'}</button>}
+      {api.testPi && <button type="button" disabled={Boolean(busy)} onClick={() => void runTest()}>{busy === 'test' ? 'Testing Pi…' : 'Test Pi'}</button>}
+    </div>}
+    {test && <p className={test.ok ? 'host-message host-test-result' : 'host-error host-test-result'} role="status">
+      {test.ok ? <>Pi answered{model}: “{test.reply}”</> : <>Pi failed{model}: {test.errorMessage}</>}
+    </p>}
+    {error && <p className="host-error" role="alert">{error}</p>}
+    {api.removeRailyard && host.status !== 'connecting' && !host.removed && <div className="host-actions">
+      <button type="button" disabled={Boolean(busy)} onClick={remove}>{busy === 'remove' ? 'Removing Railyard…' : 'Remove Railyard from this host…'}</button>
+    </div>}
+  </div>;
 }
 
 const offersCopy = (host: RailyardHost) => host.status === 'attention' && (host.code === 'pi_signin' || host.code === 'pi_no_models');

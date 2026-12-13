@@ -8,6 +8,7 @@ const { mkdtemp, rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { PiRpc } = require('./pi-runner.cjs');
+const { cleanErrorMessage } = require('../relay/protocol.cjs');
 const git = require('./git.cjs');
 
 const DIFF_LIMIT = 64 * 1024;
@@ -28,6 +29,11 @@ const COMMIT_ARGS = [
   '--mode', 'rpc', '--no-session', '--no-tools', '--no-extensions', '--no-mcp', '--no-skills',
   '--no-prompt-templates', '--no-themes', '--no-context-files', '--system-prompt', SYSTEM_PROMPT,
 ];
+// "Test Pi" (host setup H6): one word to the default model, run the same throwaway way, with
+// Pi's own system prompt.
+const TEST_PROMPT = 'Hello';
+const TEST_ARGS = ['--mode', 'rpc', '--no-session', '--no-tools', '--no-extensions', '--no-mcp', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files'];
+const TEST_TIMEOUT_MS = 60_000;
 // The lowest thinking level the model offers, preferring low.
 const THINKING_PREFERENCE = ['low', 'minimal', 'off'];
 
@@ -147,7 +153,7 @@ function cancelled() {
  * Runs Pi once over a prompt and returns the reply text. The process is killed on abort, on
  * timeout and when the call ends. `onSpawn(pid)` is for tests.
  */
-async function askPi({ executable, env, modelId, prompt, signal, timeoutMs = TIMEOUT_MS, onSpawn }) {
+async function askPi({ executable, env, modelId, prompt, signal, timeoutMs = TIMEOUT_MS, onSpawn, args = COMMIT_ARGS }) {
   const [provider, modelName] = splitModelId(modelId);
   if (signal?.aborted) throw cancelled();
   // An empty, owner-only working folder: no project files, settings or context reach Pi.
@@ -158,20 +164,27 @@ async function askPi({ executable, env, modelId, prompt, signal, timeoutMs = TIM
   done.catch(() => {});
   let text = '';
   let failed = false;
+  let piError;
   const rpc = new PiRpc(executable, folder, env, (event) => {
     if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta' && typeof event.assistantMessageEvent.delta === 'string') {
       text += event.assistantMessageEvent.delta;
       if (text.length > 4 * MESSAGE_LIMIT) failTurn(new CommitMessageError('too_long', 'Pi wrote too long a message.'));
     } else if (event.type === 'message_end' && event.message?.role === 'assistant' && event.message.stopReason === 'error') {
       failed = true;
+      // Pi's own reason, e.g. Azure's "base URL is required", cleaned as for a session turn.
+      piError = cleanErrorMessage(event.message.errorMessage) ?? piError;
     } else if (event.type === 'agent_settled') {
       if (event.aborted) failTurn(cancelled());
-      else if (failed) failTurn(new CommitMessageError('pi_failed', 'Pi could not write a message. Check the model’s sign-in and try again.'));
+      else if (failed) {
+        const error = new CommitMessageError('pi_failed', 'Pi could not write a message. Check the model’s sign-in and try again.');
+        if (piError) error.piError = piError;
+        failTurn(error);
+      }
       else settle(text);
     } else if (event.type === 'exit') {
       failTurn(new CommitMessageError('pi_failed', 'Pi stopped before writing a message.'));
     }
-  }, COMMIT_ARGS);
+  }, args);
   const kill = () => {
     if (rpc.closed) return;
     try { rpc.process.kill('SIGTERM'); } catch {}
@@ -224,7 +237,31 @@ async function writeCommitMessage({ cwd, executable, env, modelId, signal, gitOp
   return message;
 }
 
+/**
+ * "Test Pi": sends one word to `modelId` with no saved session and no tools, and returns
+ * { ok: true, reply } or { ok: false, errorMessage } with Pi's own error when it gave one. Both
+ * are cleaned for display (control characters removed, at most 500 characters).
+ */
+async function testPi({ executable, env, modelId, signal, timeoutMs = TEST_TIMEOUT_MS, onSpawn }) {
+  if (!executable) return { ok: false, errorMessage: 'Pi was not found on this host.' };
+  try {
+    const reply = await askPi({ executable, env, modelId, prompt: TEST_PROMPT, signal, timeoutMs, onSpawn, args: TEST_ARGS });
+    const text = cleanErrorMessage(reply);
+    return text ? { ok: true, reply: text } : { ok: false, errorMessage: 'Pi answered with an empty reply.' };
+  } catch (error) {
+    if (!(error instanceof CommitMessageError)) throw error;
+    if (error.piError) return { ok: false, errorMessage: error.piError };
+    const messages = {
+      pi_failed: 'Pi could not answer. Check the model’s sign-in and settings, then try again.',
+      timeout: 'Pi did not answer within a minute.',
+      cancelled: 'The test was cancelled.',
+      invalid_model: 'Pi has no default model to test.',
+    };
+    return { ok: false, errorMessage: messages[error.code] ?? 'Pi could not answer.' };
+  }
+}
+
 module.exports = {
-  writeCommitMessage, buildPrompt, cleanMessage, trimSubject, pickThinkingLevel, CommitMessageError,
+  writeCommitMessage, testPi, TEST_PROMPT, TEST_ARGS, buildPrompt, cleanMessage, trimSubject, pickThinkingLevel, CommitMessageError,
   COMMIT_ARGS, INSTRUCTION, DIFF_LIMIT, SUBJECT_LIMIT,
 };

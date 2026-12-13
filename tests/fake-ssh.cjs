@@ -35,6 +35,18 @@
 //   oldpi*        (any other) Pi 1.8.0 installed another way, a plain file on PATH
 //   farpi-<where>* a supported Pi 1.9.5 only in one search location, where is one of
 //                 nvm fnm volta asdf mise local npmglobal bun railyard
+// The user's shell (H6, "Pi's environment"). Every host's SHELL is its bash, as sshd would set it.
+// These hosts have an Ubuntu-style ~/.profile that reads ~/.bashrc:
+//   shellenv*     the `dev` case: ~/.bashrc exports AZURE_OPENAI_BASE_URL and a key only below
+//                 its "not interactive → return" guard, and Pi there fails every prompt with
+//                 Azure's "base URL is required" without it (RAILYARD_FAKE_REQUIRE_ENV)
+//   shellnoise*   the same, and ~/.bashrc prints noise (with a fake marker) before and after
+//   shellhang*    ~/.bashrc prints noise and then hangs
+//   shellfail*    ~/.bashrc exits with status 3
+// H6 explain-only cases:
+//   foreign-owner* ~/.railyard and ~/.railyard/relay belong to "another user" (its id -u says 4242)
+//   relaystuck*   the relay daemon can't start: ~/.railyard/relay/relay.sock is a folder
+//   nopi-nospace* Node.js but no Pi, and 10 MB free     nonode-riscv*  a riscv64 CPU, no Node.js
 // Sign-in (H5):
 //   password-only* refuses keys ("Permission denied (publickey,password)") until ssh-copy-id
 //                 has added one: then ~/.ssh/authorized_keys exists in its home and it connects
@@ -186,9 +198,22 @@ if (name.startsWith('insecure') && !fs.existsSync(join(home, '.railyard'))) {
 }
 const link = (target, file) => { try { fs.symlinkSync(target, join(bin, file)); } catch {} };
 const script = (path, text) => { if (!fs.existsSync(path)) { fs.mkdirSync(join(path, '..'), { recursive: true }); fs.writeFileSync(path, text, { mode: 0o755 }); } };
+if ((name.startsWith('foreign-owner') || name.startsWith('relaystuck')) && !fs.existsSync(join(home, '.railyard'))) {
+  fs.mkdirSync(join(home, '.railyard', 'relay', ...(name.startsWith('relaystuck') ? ['relay.sock'] : [])), { recursive: true, mode: 0o700 });
+}
+if (name.startsWith('foreign-owner')) script(join(bin, 'id'), '#!/bin/sh\nif [ "$1" = -u ]; then echo 4242; else exec /usr/bin/id "$@"; fi\n');
+const shellHost = /^shell(?:env|noise|hang|fail)/u.exec(name)?.[0];
+if (shellHost && !fs.existsSync(join(home, '.bashrc'))) {
+  const noise = shellHost === 'shellenv' ? '' : 'echo "Welcome to the fake host"\nprintf "__RAILYARD_ENV_0123456789abcdef__ not a marker\\n"\n';
+  const tail = { shellenv: '', shellnoise: 'echo "bye from .bashrc"\n', shellhang: 'sleep 60\n', shellfail: 'exit 3\n' }[shellHost];
+  fs.writeFileSync(join(home, '.profile'), 'if [ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi\n');
+  fs.writeFileSync(join(home, '.bashrc'), `case $- in\n  *i*) ;;\n  *) return;;\nesac\n${noise}export AZURE_OPENAI_BASE_URL=https://railyard-fake.openai.azure.example\nexport AZURE_OPENAI_API_KEY=railyard-fake-azure-secret-4f1c\n${tail}`);
+}
 // A Node.js that reports `version` and runs as this machine's Node.js.
 const fakeNode = (path, version) => script(path, `#!/bin/sh\nif [ "$1" = --version ]; then echo ${version}; exit 0; fi\nexec '${process.execPath}' "$@"\n`);
 const noNode = /^(?:nonode|nodl|noinet|nospace)/u.test(name);
+// 10 MB free in the home folder: nospace* (no Node.js either) and nopi-nospace* (Node.js, no Pi).
+const lowSpace = /^(?:nospace|nopi-nospace)/u.test(name);
 // A Pi package as npm installs it: <dir>/package.json and cli.js, which runs the fake Pi
 // reporting the package's version.
 const fakePiPackage = (dir, version) => {
@@ -206,18 +231,22 @@ const realNpm = join(process.execPath, '..', '..', 'lib', 'node_modules', 'npm')
 const piElsewhere = /^(?:oldpi-npm|oldpi-managed|farpi-)/u.test(name);
 // Basic tools only, so a host without Node really has none (this machine has /usr/bin/node).
 // A linger host is Linux (logind is checked only there), even when the tests run on macOS.
+// nonode-riscv*: a Linux host with a RISC-V processor (no official Node.js build) and no Node.js.
+if (name.startsWith('nonode-riscv') && !fs.existsSync(join(bin, 'uname'))) {
+  fs.writeFileSync(join(bin, 'uname'), '#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo riscv64;; *) exec /usr/bin/uname "$@";; esac\n', { mode: 0o755 });
+}
 if (name.startsWith('linger') && !fs.existsSync(join(bin, 'uname'))) {
   fs.writeFileSync(join(bin, 'uname'), '#!/bin/sh\nif [ "$1" = -s ]; then echo Linux; else exec /usr/bin/uname "$@"; fi\n', { mode: 0o755 });
 }
 // Terminals (T6) also need script, stty and ps, and the Diff tab needs git.
 // Installing Node.js (H2) needs tar, xz or gzip, a SHA-256 tool, df and curl.
-for (const tool of ['sh', 'bash', 'cat', 'mkdir', 'mv', 'rm', 'ln', 'chmod', 'uname', 'head', 'id', 'dirname', 'env', 'sleep', 'kill', 'printf', 'echo', 'test', 'ls',
-  'script', 'stty', 'ps', 'tput', 'seq', 'git', 'yes', 'wc', 'pwd', 'touch', 'tar', 'xz', 'gzip', 'sha256sum', 'shasum', 'sed', 'grep', 'readlink', ...(name.startsWith('nospace') ? [] : ['df']),
+for (const tool of ['sh', 'bash', 'cat', 'tail', 'mkdir', 'mv', 'rm', 'ln', 'chmod', 'uname', 'head', 'id', 'dirname', 'env', 'sleep', 'kill', 'printf', 'echo', 'test', 'ls',
+  'script', 'stty', 'ps', 'tput', 'seq', 'git', 'yes', 'wc', 'pwd', 'touch', 'tar', 'xz', 'gzip', 'sha256sum', 'shasum', 'sed', 'grep', 'readlink', ...(lowSpace ? [] : ['df']),
   ...(name.startsWith('nodl') || name.startsWith('noinet') ? [] : ['curl'])]) {
   for (const dir of ['/usr/bin', '/bin']) if (fs.existsSync(join(dir, tool))) { link(join(dir, tool), tool); break; }
 }
 if (name.startsWith('noinet')) script(join(bin, 'curl'), '#!/bin/sh\necho "curl: (6) Could not resolve host: nodejs.org" >&2\nexit 6\n');
-if (name.startsWith('nospace')) script(join(bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/sda1 1000000 989760 10240 99% /"\n');
+if (lowSpace) script(join(bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/sda1 1000000 989760 10240 99% /"\n');
 if (name.startsWith('oldnode')) {
   fakeNode(join(bin, 'node'), 'v20.11.0');
 } else if (name.startsWith('nvmnode')) {
@@ -275,13 +304,17 @@ if (name.startsWith('linger')) {
 }
 
 const env = {
-  HOME: home, PATH: bin, LANG: 'C',
+  HOME: home, PATH: bin, LANG: 'C', SHELL: join(bin, 'bash'),
   RAILYARD_FAKE_SESSION_FILES: '1',
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('RAILYARD_FAKE_') || key.startsWith('RAILYARD_RELAY_'))),
   ...(name.startsWith('oldpi') ? { RAILYARD_FAKE_VERSION: '1.8.0' } : {}),
   ...(name.startsWith('nosignin') ? { RAILYARD_FAKE_AUTH: 'not_ready' } : {}),
+  ...(shellHost ? { RAILYARD_FAKE_REQUIRE_ENV: 'AZURE_OPENAI_BASE_URL' } : {}),
 };
-const corrupt = process.env.RAILYARD_FAKE_SSH_CORRUPT === '1' && command.includes('railyard-upload');
+// RAILYARD_FAKE_SSH_CORRUPT=once damages only the first relay upload (H6: it is retried once).
+const corruptOnce = process.env.RAILYARD_FAKE_SSH_CORRUPT === 'once' && command.includes('railyard-upload') && !fs.existsSync(join(root, 'corrupted-once'));
+if (corruptOnce) fs.writeFileSync(join(root, 'corrupted-once'), '');
+const corrupt = (process.env.RAILYARD_FAKE_SSH_CORRUPT === '1' || corruptOnce) && command.includes('railyard-upload');
 // RAILYARD_FAKE_SSH_STDIN_LOG=1 appends what each command (but a relay upload) got on stdin to
 // $RAILYARD_FAKE_SSH_ROOT/ssh-stdin.log, so tests can check what crossed the connection.
 const captureStdin = process.env.RAILYARD_FAKE_SSH_STDIN_LOG === '1' && !command.includes('railyard-upload');

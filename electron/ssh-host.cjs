@@ -10,6 +10,7 @@ const { isSupportedVersion } = require('../runner/pi-runner.cjs');
 const { NODE_CHECK_SCRIPT, NODE_INSTALL_SCRIPT, NODE_UPLOAD_COMMAND, NODE_INSTALL_TIMEOUT_MS, nodeRelease, selectNode, nodeInstallPlan, localArchive, relayCommand, validNodePath } = require('./host-node.cjs');
 const { PI_CHECK_SCRIPT, PI_INSTALL_TIMEOUT_MS, PI_BUSY_TIMEOUT_MS, piRelease, selectPi, piHostCommand, piHostInput, piInstallPlan, validPiPath } = require('./host-pi.cjs');
 const hostFixes = require('./host-fixes.cjs');
+const maintenance = require('./host-maintenance.cjs');
 
 const ALIAS_PATTERN = /^[A-Za-z0-9._@:-]{1,253}$/u;
 // No agent, X11 or port forwarding, whatever ~/.ssh/config says: the host gets nothing of this computer's.
@@ -163,17 +164,28 @@ function checkLinger(alias, values) {
 
 // The relay refuses a relay folder that is not a plain folder of the user's, or that others
 // can access (relay/files.cjs secureFolder). This reads the same facts before anything is
-// installed, and words the failure exactly as a refusing relay would.
-function checkRelayFolder(alias, values) {
+// installed. 'ok' (or missing), 'notdir', 'foreign' (another user's) or 'open' (the user's,
+// but others can access it: the setup fixes that itself).
+function relayFolderState(values) {
   const state = values.relayDir;
-  if (!state || state === 'missing') return;
+  if (!state || state === 'missing') return 'ok';
+  if (state === 'link' || state === 'other' || !state.startsWith('d')) return 'notdir';
+  if (values.uid && values.relayOwner && values.uid !== values.relayOwner) return 'foreign';
+  if (/[^-]/u.test(state.slice(4, 10))) return 'open';
+  return 'ok';
+}
+
+// Explains a relay folder the setup must not touch (H6: each case its own message). An open
+// folder of the user's is worded exactly as a refusing relay would, for when it can't be fixed.
+function checkRelayFolder(alias, values) {
   const home = values.home && values.home.startsWith('/') && values.home.length < 200 ? values.home.replace(/\/+$/u, '') : '~';
   const dir = `${home}/.railyard/relay`;
-  let reason = '';
-  if (state === 'link' || state === 'other' || !state.startsWith('d')) reason = `${dir} is not a folder.`;
-  else if (values.uid && values.relayOwner && values.uid !== values.relayOwner) reason = `${dir} is owned by another user.`;
-  else if (/[^-]/u.test(state.slice(4, 10))) reason = `${dir} can be accessed by other users. Run "chmod 700 ${dir}" and retry.`;
-  if (reason) throw new HostError(`The relay folder on ${alias} can be read by other users, so the relay will not start. ${reason}`, 'insecure_folder');
+  const state = relayFolderState(values);
+  if (state === 'notdir') throw new HostError(`${dir} on ${alias} is not a folder (it is a link or a file), so Railyard won't use it or change it. Move it out of the way there, then retry.`, 'relay_not_folder');
+  if (state === 'foreign') {
+    throw new HostError(`${dir} on ${alias} belongs to another user, which can mean someone tampered with it, so the relay will not start there and Railyard won't change it. Check who owns it (ls -ld ${dir}) and have it removed, then retry.`, 'foreign_folder');
+  }
+  if (state === 'open') throw new HostError(`The relay folder on ${alias} can be read by other users, so the relay will not start. ${dir} can be accessed by other users. Run "chmod 700 ${dir}" and retry.`, 'insecure_folder');
 }
 
 const factsOf = (values) => ({ os: values.os, osVersion: values.osVersion, arch: values.arch, node: values.node, pi: values.pi, relay: values.relay });
@@ -408,14 +420,99 @@ class SshHost extends EventEmitter {
     if (this.facts?.relay === this.relay.version) return { uploaded: false };
     const { version, sha256, source } = this.relay;
     if (!VERSION_PATTERN.test(version) || !SHA256_PATTERN.test(sha256)) throw new HostError('Railyard’s bundled relay is invalid. Reinstall Railyard.', 'bundle');
-    const upload = await this.run(`${UPLOAD_COMMAND} ${version}`, source, UPLOAD_TIMEOUT_MS);
-    if (upload.code !== 0) throw new HostError(`Railyard could not copy its relay to ${this.alias}. Check that your home folder there is writable, then retry.`, 'upload');
-    const { stdout } = await this.run(`sh -s -- ${version} ${sha256} '${this.nodePath()}'`, FINALIZE_SCRIPT);
-    const result = parseKeyValues(stdout).result;
-    if (result === 'checksum') throw new HostError(`The relay copied to ${this.alias} was damaged in transfer and was deleted. The previous relay was kept. Retry to copy it again.`, 'checksum');
+    // H6: a copy damaged in transfer is deleted on the host and copied once more by itself.
+    let result;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const upload = await this.run(`${UPLOAD_COMMAND} ${version}`, source, UPLOAD_TIMEOUT_MS);
+      if (upload.code !== 0) throw new HostError(`Railyard could not copy its relay to ${this.alias}. Check that your home folder there is writable, then retry.`, 'upload');
+      const { stdout } = await this.run(`sh -s -- ${version} ${sha256} '${this.nodePath()}'`, FINALIZE_SCRIPT);
+      result = parseKeyValues(stdout).result;
+      if (result !== 'checksum') break;
+    }
+    if (result === 'checksum') {
+      throw new HostError(`The relay copied to ${this.alias} was damaged in transfer twice, so Railyard deleted it there and kept the previous relay. Something between this computer and ${this.alias} may be changing data. Check the connection, then retry.`, 'checksum');
+    }
     if (result !== 'ok') throw new HostError(`Railyard could not install its relay on ${this.alias}. Check that your home folder there is writable, then retry.`, 'install');
     this.facts = { ...this.facts, relay: version };
     return { uploaded: true };
+  }
+
+  // ---- H6: the relay folder, a relay that won't start, removal ------------------------
+
+  // The automatic fix for a relay folder the user owns that others can access.
+  async fixRelayFolder() {
+    const { stdout } = await this.run('sh -s', maintenance.RELAY_FOLDER_FIX_SCRIPT);
+    const result = parseKeyValues(stdout).result;
+    if (result !== 'ok') {
+      throw new HostError(`Railyard could not close ~/.railyard/relay on ${this.alias} to other users. Run "chmod -R go-rwx ~/.railyard/relay" there, then retry.`, 'insecure_folder');
+    }
+  }
+
+  // The last lines of the relay's log on the host, cleaned for display. [] when there is none.
+  async relayLog() {
+    try {
+      const { stdout } = await this.run('sh -s', maintenance.RELAY_LOG_SCRIPT, CHECK_TIMEOUT_MS, 64 * 1024);
+      return maintenance.cleanLogLines(stdout);
+    } catch { return []; }
+  }
+
+  // Starts the relay and says hello. A relay that doesn't start is started once more; if it
+  // still doesn't, the error carries the last lines of relay.log (`log`).
+  async startRelay(stopIfCancelled = () => {}) {
+    const startFailure = (error) => error instanceof HostError && (error.code === 'relay_unavailable' || error.code === 'closed');
+    try {
+      return await this.openRelay(stopIfCancelled);
+    } catch (error) {
+      if (!startFailure(error)) throw error;
+    }
+    stopIfCancelled();
+    await sleep(500);
+    try {
+      return await this.openRelay(stopIfCancelled);
+    } catch (error) {
+      if (!startFailure(error)) throw error;
+      const failure = new HostError(`The relay on ${this.alias} did not start, even after a second try. The last lines of ~/.railyard/relay/relay.log there are below; the log never holds prompts or replies. Fix what it shows, then retry.`, 'relay_start');
+      failure.log = await this.relayLog();
+      throw failure;
+    }
+  }
+
+  // Stops the relay (with its terminals and Pi) and deletes ~/.railyard on the host. Returns
+  // { removed: true, existed } or throws a HostError saying why nothing was removed.
+  async removeRailyard() {
+    this.close();
+    const { stdout } = await this.run('sh -s', maintenance.REMOVE_SCRIPT, 60_000);
+    const result = parseKeyValues(stdout).result;
+    if (result === 'ok' || result === 'missing') return { removed: true, existed: result === 'ok' };
+    throw new HostError(maintenance.removeFailure(result, this.alias), `remove_${['link', 'notdir', 'foreign', 'running', 'failed'].includes(result) ? result : 'failed'}`);
+  }
+
+  // H6, over the open relay connection: how Pi's environment was resolved, resolving it again,
+  // and Test Pi. A relay without these features gets a clear message.
+  needsFeature(feature) {
+    const features = this.hello?.features;
+    if (!Array.isArray(features) || !features.includes(feature)) {
+      throw new HostError(`The relay running on ${this.alias} is an older version without this. It updates itself once nothing is running there: let Pi finish, then disconnect and reconnect.`, 'relay_outdated');
+    }
+  }
+
+  async environmentStatus() {
+    if (!this.connected || !this.hello?.features?.includes?.('shell_env')) return null;
+    return maintenance.checkEnvironment(await this.request('environment', {}, 30_000));
+  }
+
+  async reloadEnvironment() {
+    this.needsFeature('shell_env');
+    const environment = maintenance.checkEnvironment(await this.request('reload_environment', {}, 60_000));
+    if (!environment) throw invalidResponse('environment status');
+    return environment;
+  }
+
+  async testPi() {
+    this.needsFeature('test_pi');
+    const result = maintenance.checkTestPi(await this.request('test_pi', {}, 120_000));
+    if (!result) throw invalidResponse('Pi test result');
+    return result;
   }
 
   // ---- One-click fixes (H4, electron/host-fixes.cjs) ---------------------------------
@@ -619,7 +716,9 @@ class SshHost extends EventEmitter {
     const stopIfCancelled = () => { if (this.cancelled) throw new HostError(`Connecting to ${this.alias} was cancelled.`, 'cancelled'); };
     const { runSetup } = require('./host-setup.cjs');
     const result = await runSetup(this, { stopIfCancelled, onProgress: (steps) => this.emit('setup', steps) });
-    return { uploaded: result.uploaded, hello: result.hello, facts: this.facts, runtime: result.runtime, steps: result.steps, node: this.node, pi: this.pi };
+    // H6: whether Pi got the login shell's environment (only the status, never the variables).
+    const environment = await this.environmentStatus().catch(() => null);
+    return { uploaded: result.uploaded, hello: result.hello, facts: this.facts, runtime: result.runtime, steps: result.steps, node: this.node, pi: this.pi, environment };
   }
 
   // Runs only the setup steps' checks, which change nothing on the host. Never throws a step's
@@ -819,4 +918,4 @@ function checkListing(value) {
   return { path: value.path, parent: value.parent, home: value.home, entries: [...value.entries] };
 }
 
-module.exports = { checkPlatform, checkPi, checkLinger, checkRelayFolder, checkRuntime, checkAuthInfo, checkLevels, checkListing, SshHost, HostError, validateAlias, sshArgs, sshFailure, parseKeyValues, SSH_OPTIONS, connectCommand, piSetupCommand };
+module.exports = { checkPlatform, checkPi, checkLinger, checkRelayFolder, relayFolderState, checkRuntime, checkAuthInfo, checkLevels, checkListing, SshHost, HostError, validateAlias, sshArgs, sshFailure, parseKeyValues, SSH_OPTIONS, connectCommand, piSetupCommand };

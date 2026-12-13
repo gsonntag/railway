@@ -26,6 +26,9 @@ const api = Object.freeze({
     acceptHostKey: (hostId) => ipcRenderer.invoke('hosts:accept-host-key', hostId),
     cancelHostKey: (hostId) => ipcRenderer.invoke('hosts:cancel-host-key', hostId),
     enableLinger: (hostId) => ipcRenderer.invoke('hosts:enable-linger', hostId),
+    reloadEnvironment: (hostId) => ipcRenderer.invoke('hosts:reload-environment', hostId),
+    testPi: (hostId) => ipcRenderer.invoke('hosts:test-pi', hostId),
+    removeRailyard: (hostId, confirm) => ipcRenderer.invoke('hosts:remove-railyard', hostId, confirm),
     // H5: a terminal tab running an assisted fix's command, by host ID and fix ID only.
     openFixTerminal: (hostId, fix, cols, rows) => ipcRenderer.invoke('hosts:open-fix-terminal', hostId, fix, cols, rows),
     terminals: (hostId) => ipcRenderer.invoke('hosts:terminals', hostId),

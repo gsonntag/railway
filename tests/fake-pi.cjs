@@ -221,6 +221,16 @@ async function handle(request) {
           active = false;
           return;
         }
+        // RAILYARD_FAKE_REQUIRE_ENV=<NAME,...>: like an Azure model whose settings Pi reads from its
+        // environment, every prompt fails with Pi's own error while one of them is missing.
+        const missing = (process.env.RAILYARD_FAKE_REQUIRE_ENV ?? '').split(',').filter((key) => key && !process.env[key]);
+        if (missing.length) {
+          await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_DELAY_MS || 100)));
+          send({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: missing.includes('AZURE_OPENAI_BASE_URL') ? AZURE_ERROR : `${missing[0]} is required.` } });
+          send({ type: 'agent_settled', aborted: false });
+          active = false;
+          return;
+        }
         if (request.message === 'simulate failure') {
           await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_DELAY_MS || 100)));
           send({ type: 'message_end', message: { role: 'assistant', stopReason: 'error' } });

@@ -27,7 +27,8 @@ test('H1.1: every R4.5 case gives its own message, unchanged, on the right step'
     'refused-key': ['auth', 'sign_in', 'action'],
     nospace: ['node_space', 'node', 'failed'],
     linger: ['linger', 'linger', 'action'],
-    insecure: ['insecure_folder', 'relay_files', 'failed'],
+    // H6: an open relay folder of the user's is fixed by itself (below); another user's is explained.
+    'foreign-owner': ['foreign_folder', 'relay_files', 'failed'],
     nosignin: ['pi_signin', 'pi_signin', 'action'],
   };
   // As in R4.5: a Mac with Node in Homebrew's or /usr/local's bin cannot fake a host without Node.
@@ -55,15 +56,22 @@ test('H1.1: every R4.5 case gives its own message, unchanged, on the right step'
   }
   assert.equal(messages.size, Object.keys(cases).length, 'every failure has its own message');
 
-  // The relay-folder step words its failure exactly as a relay refusing the folder does.
+  // A relay refuses a relay folder others can access; the setup closes it by itself (H6,
+  // automatic chmod) and says so, and the relay then starts.
   const direct = host(fixture, 'me@insecure-direct');
   await direct.prepareRelay();
   const refused = await direct.openRelay().then(() => null, (failure) => failure);
   direct.close();
-  const checked = await host(fixture, 'me@insecure-direct').connect().then(() => null, (failure) => failure);
   assert.equal(refused?.code, 'insecure_folder');
-  assert.equal(checked?.code, 'insecure_folder');
-  assert.equal(checked.message, refused.message);
+  const fixed = host(fixture, 'me@insecure-direct');
+  const result = await fixed.connect();
+  fixed.close();
+  assert.equal(fs.statSync(fixture.relayDir('insecure-direct')).mode & 0o777, 0o700);
+  assert.match(result.steps.find((step) => step.id === 'relay_files').note, /^Closed ~\/\.railyard\/relay on me@insecure-direct to other users/u);
+  // ~/.railyard/relay belonging to another user is never touched: its mode is unchanged.
+  fs.chmodSync(fixture.relayDir('foreign-owner'), 0o755);
+  await host(fixture, 'me@foreign-owner').connect().catch(() => {});
+  assert.equal(fs.statSync(fixture.relayDir('foreign-owner')).mode & 0o777, 0o755);
 
   // A damaged upload fails on the relay install step with R4.3's message.
   const corrupt = host(fixture, 'me@damaged', { ...fixture.env, RAILYARD_FAKE_SSH_CORRUPT: '1' });
@@ -75,7 +83,7 @@ test('H1.1: every R4.5 case gives its own message, unchanged, on the right step'
   assert.equal(last.relay_install, 'failed');
   assert.equal(last.relay_files, 'ok');
   assert.equal(last.relay_start, 'pending');
-  assert.match(reports.at(-1).find((step) => step.id === 'relay_install').message, /damaged in transfer and was deleted/u);
+  assert.match(reports.at(-1).find((step) => step.id === 'relay_install').message, /damaged in transfer twice/u);
 });
 
 test('H1.2: a fresh fake host shows the steps ticking in order, ending at Connected', async (t) => {
@@ -128,7 +136,7 @@ function hashTree(dir) {
 test('H1.3: running only the checks leaves every fixture host\'s files byte-identical', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
-  const names = ['fresh', 'installed', 'nonode', 'oldnode', 'nvmnode', 'nodl', 'nospace', 'nopi', 'oldpi', 'linger', 'lingerfix', 'linger-refused', 'insecure', 'nosignin', 'hostkey-new', 'hostkey-changed', 'refused-key', 'unreachable'];
+  const names = ['fresh', 'installed', 'nonode', 'oldnode', 'nvmnode', 'nodl', 'nospace', 'nopi', 'oldpi', 'linger', 'lingerfix', 'linger-refused', 'insecure', 'foreign-owner', 'nosignin', 'hostkey-new', 'hostkey-changed', 'refused-key', 'unreachable'];
   const expected = {
     fresh: { relay_files: 'ok', relay_install: 'unchecked', relay_start: 'unchecked', pi_signin: 'unchecked' },
     installed: { relay_install: 'ok', relay_start: 'unchecked', pi_signin: 'unchecked' },
@@ -142,7 +150,9 @@ test('H1.3: running only the checks leaves every fixture host\'s files byte-iden
     nopi: { pi: 'unchecked' },
     oldpi: { pi: 'unchecked' },
     linger: { linger: 'action' },
-    insecure: { relay_files: 'failed', relay_install: 'pending' },
+    // H6: closed automatically when it connects; another user's folder is explained.
+    insecure: { relay_files: 'unchecked', relay_install: 'unchecked' },
+    'foreign-owner': { relay_files: 'failed', relay_install: 'pending' },
     'hostkey-new': { reach: 'ok', host_key: 'action' },
     lingerfix: { linger: 'action' },
     'linger-refused': { linger: 'action' },

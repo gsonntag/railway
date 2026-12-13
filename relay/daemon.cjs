@@ -6,10 +6,11 @@
 const fs = require('node:fs');
 const net = require('node:net');
 const { dirname, isAbsolute, join } = require('node:path');
-const { PiRunner, canonicalDirectory, sessionTitle, findPi } = require('../runner/pi-runner.cjs');
+const { PiRunner, canonicalDirectory, sessionTitle, findPi, buildPath } = require('../runner/pi-runner.cjs');
 const { PROTOCOL_VERSION, FEATURES, LineReader, RequestError, parseRequest, settledState, cleanErrorMessage } = require('./protocol.cjs');
 const git = require('../runner/git.cjs');
-const { writeCommitMessage, CommitMessageError } = require('../runner/commit-message.cjs');
+const { writeCommitMessage, testPi, CommitMessageError } = require('../runner/commit-message.cjs');
+const { resolveShellEnv, composeEnv, SHELL_ENV_TIMEOUT_MS } = require('./shell-env.cjs');
 const { RelayTerminals } = require('./terminals.cjs');
 const { SessionLog } = require('./session-log.cjs');
 const { followLog, relayPaths, secureFolder, createLogger } = require('./files.cjs');
@@ -18,6 +19,9 @@ const { loginPolicy } = require('./system.cjs');
 
 const MINUTE = 60_000;
 const MAX_COMMIT_MESSAGES = 8;
+// Requests that start Pi or git, which wait until the user's shell environment is resolved.
+const USES_ENV = new Set(['inspect', 'check_auth', 'thinking_levels', 'start_session', 'prompt', 'commit_message', 'test_pi',
+  'git_status', 'git_diff', 'git_branches', 'git_commit', 'git_push']);
 const LOCK_START_GRACE_MS = 10_000;
 const envMs = (name, fallback) => {
   const value = Number(process.env[name]);
@@ -52,7 +56,9 @@ class RelayRunner extends PiRunner {
 }
 
 class RelayDaemon {
-  constructor({ home, env = process.env, idleExitMs, piIdleMs, followStdio = false, onExit = (code) => process.exit(code), terminalBackend } = {}) {
+  // shellEnv: resolve the user's login shell environment for Pi when the daemon starts (host
+  // setup, "Pi's environment"). On by default for the real daemon process.
+  constructor({ home, env = process.env, idleExitMs, piIdleMs, followStdio = false, onExit = (code) => process.exit(code), terminalBackend, shellEnv = followStdio } = {}) {
     this.paths = relayPaths(home);
     this.idleExitMs = idleExitMs ?? envMs('RAILYARD_RELAY_IDLE_EXIT_MS', 30 * MINUTE);
     this.piIdleMs = piIdleMs ?? envMs('RAILYARD_RELAY_PI_IDLE_MS', 15 * MINUTE);
@@ -64,6 +70,14 @@ class RelayDaemon {
     // Pi runs with the relay's own Node.js first on its PATH (H3): a Pi whose script starts with
     // "#!/usr/bin/env node" must not pick an older system Node.js the SSH PATH has first.
     this.runner = new RelayRunner({ env: { ...env, PATH: nodeFirstPath(env.PATH) }, emit: (event) => this.onRunnerEvent(event) }, this.sessionLog);
+    // The relay's own environment, which the shell's is merged with, and the last resolution's
+    // outcome: { status: 'pending' | 'ok' | 'fallback', reason?, shell? }. Never the variables.
+    this.baseEnv = env;
+    this.resolveShell = shellEnv;
+    this.environment = { status: shellEnv ? 'pending' : 'fallback', ...(shellEnv ? {} : { reason: 'not_resolved' }) };
+    this.envReady = Promise.resolve();
+    this.envLoading = null;
+    this.piTests = 0;
     this.clients = new Set();
     this.state = new Map(); // sessionId → { busy, pending, piTimer }
     this.terminals = new RelayTerminals({
@@ -96,6 +110,7 @@ class RelayDaemon {
       throw error;
     }
     this.log(`relay ${RELAY_VERSION} started (protocol ${PROTOCOL_VERSION})`);
+    if (this.resolveShell) this.envReady = this.loadEnvironment();
     this.scheduleIdleExit();
     return true;
   }
@@ -236,11 +251,15 @@ class RelayDaemon {
   }
 
   async handle(client, { id: requestId, type, params }) {
+    if (USES_ENV.has(type)) await this.envReady;
     switch (type) {
       case 'hello': return this.hello(client, requestId, params);
       case 'ping': return { pong: true };
       case 'reload_pi': return this.reloadPi();
       case 'use_pi': return this.usePi(params);
+      case 'environment': await this.envReady; return { ...this.environment };
+      case 'reload_environment': return this.reloadEnvironment();
+      case 'test_pi': return this.testPi(params);
       case 'inspect': return this.inspect();
       case 'check_auth': await this.ensureCatalog(); return this.runner.checkAuth(params.modelId);
       case 'thinking_levels': await this.ensureCatalog(); return { levels: await this.runner.thinkingLevels(params.modelId) };
@@ -342,6 +361,50 @@ class RelayDaemon {
       throw error;
     } finally {
       this.commitMessages.delete(requestId);
+      this.scheduleIdleExit();
+    }
+  }
+
+  // Resolves the user's shell environment and gives it to Pi (and git). On failure Pi keeps the
+  // relay's own environment, the plain SSH one. Only the outcome is logged, never a variable.
+  loadEnvironment() {
+    this.envLoading ??= (async () => {
+      const result = await resolveShellEnv({ env: this.baseEnv, home: this.paths.home, timeoutMs: envMs('RAILYARD_RELAY_SHELL_ENV_TIMEOUT_MS', SHELL_ENV_TIMEOUT_MS) })
+        .catch(() => ({ status: 'fallback', reason: 'spawn', shell: null }));
+      const env = result.status === 'ok' ? composeEnv(this.baseEnv, result.env) : this.baseEnv;
+      this.runner.env = { ...env, PATH: buildPath(nodeFirstPath(env.PATH)) };
+      this.environment = { status: result.status, ...(result.reason ? { reason: result.reason } : {}), ...(result.shell ? { shell: result.shell } : {}) };
+      this.log(result.status === 'ok' ? `shell environment loaded from ${result.shell}` : `shell environment not loaded (${result.reason}); Pi uses the SSH environment`);
+      return this.environment;
+    })().finally(() => { this.envLoading = null; });
+    return this.envLoading;
+  }
+
+  // "Reload environment": resolve it again, then restart idle Pi processes so they get it.
+  // Working sessions keep theirs until their Pi next starts.
+  async reloadEnvironment() {
+    await this.envReady;
+    this.envReady = this.loadEnvironment();
+    const environment = await this.envReady;
+    await this.reloadPi();
+    return { ...environment };
+  }
+
+  // "Test Pi": one throwaway prompt with the default model (or the one named): no saved
+  // session, no tools. Returns Pi's reply or its own error. Neither is logged.
+  async testPi({ modelId }) {
+    if (this.piTests > 0) throw new RequestError('Pi is already being tested on this host.', 'busy');
+    this.piTests++;
+    this.scheduleIdleExit();
+    try {
+      await this.ensureCatalog();
+      const model = modelId ? this.runner.models.find(({ id }) => id === modelId) : this.runner.models[0];
+      if (!model) throw new RequestError('That model is not available in Pi on this host.', 'model_unavailable');
+      const executable = this.runner.catalog?.process?.spawnfile || await findPi(this.runner.executablePath, this.runner.env.PATH);
+      const result = await testPi({ executable, env: this.runner.env, modelId: model.id });
+      return { ...result, modelId: model.id, modelName: model.name };
+    } finally {
+      this.piTests--;
       this.scheduleIdleExit();
     }
   }
@@ -542,7 +605,7 @@ class RelayDaemon {
   // Work keeps the relay running: a working Pi session, an open terminal or a commit message
   // being written.
   anyWorking() {
-    if (this.terminals.size > 0 || this.commitMessages.size > 0) return true;
+    if (this.terminals.size > 0 || this.commitMessages.size > 0 || this.piTests > 0) return true;
     for (const [id, state] of this.state) if (state.busy || this.runner.isWorking(id)) return true;
     return false;
   }

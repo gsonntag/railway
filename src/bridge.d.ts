@@ -37,7 +37,21 @@ declare global {
     code?: string;
     /** The last setup run's checklist, in order. Absent until the host was first checked. */
     steps?: HostSetupStep[];
+    /** H6: Railyard was removed from this host; only Connect sets it up again. */
+    removed?: boolean;
+    /** H6: whether Pi got the login shell's environment on the current connection. Never the variables. */
+    environment?: HostEnvironment;
   }
+
+  /** H6: how the relay resolved Pi's environment, and what the host panel says about it. */
+  interface HostEnvironment {
+    status: 'ok' | 'fallback';
+    reason?: string;
+    shell?: string;
+    message: string;
+  }
+  /** H6: Test Pi's result: Pi's reply or its own error, cleaned (at most 500 characters). */
+  type HostPiTest = { ok: true; modelId?: string; modelName?: string; reply: string } | { ok: false; modelId?: string; modelName?: string; errorMessage: string };
 
   /** ✓ ok, a spinner while running, ⚠ action (a fix the user can start), ✕ failed (explain only). */
   type HostSetupStepStatus = 'pending' | 'running' | 'ok' | 'action' | 'failed' | 'unchecked';
@@ -66,6 +80,8 @@ declare global {
     message?: string;
     action?: HostSetupAction;
     note?: string;
+    /** H6: a relay that won't start: the last lines of relay.log, cleaned. */
+    log?: string[];
   }
 
   type PiSetupDirection = 'to_host' | 'from_host';
@@ -328,6 +344,12 @@ declare global {
         cancelHostKey?(hostId: string): Promise<{ cancelled: boolean }>;
         /** loginctl enable-linger on the host, without sudo; when refused, the sudo command to run. */
         enableLinger?(hostId: string): Promise<{ enabled: true; host: RailyardHost } | { enabled: false; command: string | null }>;
+        /** H6: resolves the login shell's environment for Pi again (connecting first). */
+        reloadEnvironment?(hostId: string): Promise<RailyardHost>;
+        /** H6: one throwaway prompt with the default model: Pi's reply or its own error. */
+        testPi?(hostId: string): Promise<HostPiTest>;
+        /** H6: stops the relay and deletes ~/.railyard on the host (never ~/.pi). Needs confirm: true. */
+        removeRailyard?(hostId: string, confirm: true): Promise<RailyardHost>;
         /** H5: opens a terminal running an assisted fix's command; main builds it. Returns the command as it runs. */
         openFixTerminal?(hostId: string, fix: AssistFix, cols: number, rows: number): Promise<{ terminalId: string; command: string }>;
         /** Terminals still open on a host (none known while it is disconnected). */

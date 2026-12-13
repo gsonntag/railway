@@ -82,16 +82,30 @@ test('R4.3: a corrupted upload is deleted and reported, and the previous current
   await first.connect();
   first.close();
 
+  const uploadsBefore = uploads(fixture.sshCalls()).length;
   const corrupt = new SshHost({ id: 'host-1', alias: 'damaged', relay: fixture.relay, env: { ...fixture.env, RAILYARD_FAKE_SSH_CORRUPT: '1' } });
   await assert.rejects(corrupt.connect(), (error) => {
     assert.equal(error.code, 'checksum');
-    assert.match(error.message, /damaged in transfer and was deleted/u);
+    // H6: copied once more by itself, then explained.
+    assert.match(error.message, /damaged in transfer twice, so Railyard deleted it there and kept the previous relay/u);
     return true;
   });
+  assert.equal(uploads(fixture.sshCalls()).length - uploadsBefore, 2, 'the upload was retried once');
   const relayDir = fixture.relayDir('damaged');
   assert.equal(fs.readlinkSync(join(relayDir, 'current')), old.version);
   assert.equal(fs.existsSync(join(relayDir, fixture.relay.version, 'railyard-relay.cjs.partial')), false);
   assert.equal(fs.existsSync(join(relayDir, fixture.relay.version, 'railyard-relay.cjs')), false);
+});
+
+test('H6: a relay upload damaged once is copied again by itself and the host connects', async (t) => {
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const ssh = new SshHost({ id: 'host-1', alias: 'damaged-once', relay: fixture.relay, env: { ...fixture.env, RAILYARD_FAKE_SSH_CORRUPT: 'once' } });
+  t.after(() => ssh.close());
+  const result = await ssh.connect();
+  assert.equal(result.uploaded, true);
+  assert.equal(uploads(fixture.sshCalls()).length, 2, 'one damaged copy, one good one');
+  assert.equal(fs.readlinkSync(join(fixture.relayDir('damaged-once'), 'current')), fixture.relay.version);
 });
 
 test('R4.4: a busy relay of an older version is not stopped by an update; an idle one is replaced', async (t) => {

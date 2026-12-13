@@ -103,9 +103,10 @@ test('H2: choosing a Node.js and planning an install, read-only', () => {
   assert.equal(nodeInstallPlan('dev', { ...base, tools: 'tar xz sha256sum' }, release, HostError).hostDownload, false, 'no curl or wget');
   // What can't be installed is explained, each with its own message.
   const failures = [
-    [{ ...base, libc: 'musl' }, 'node_unsupported', /musl-based Linux such as Alpine/u],
-    [{ ...base, arch: 'riscv64' }, 'node_unsupported', /no official build for Linux on riscv64/u],
-    [{ ...base, os: 'FreeBSD', arch: 'amd64' }, 'node_unsupported', /no official build for FreeBSD/u],
+    // H6: the platform cases each have their own code too.
+    [{ ...base, libc: 'musl' }, 'unsupported_musl', /musl-based Linux such as Alpine.*apk add nodejs npm/u],
+    [{ ...base, arch: 'riscv64' }, 'unsupported_cpu', /dev has a riscv64 processor, which Node\.js has no official build for on Linux/u],
+    [{ ...base, os: 'FreeBSD', arch: 'amd64' }, 'unsupported_os', /dev runs FreeBSD, which Node\.js has no official build for/u],
     [{ ...base, tools: 'curl xz' }, 'node_unsupported', /no tar/u],
     [{ ...base, tools: 'curl tar' }, 'node_unsupported', /neither xz nor gzip/u],
     [{ ...base, freeKb: '102400' }, 'node_space', /about 300 MB free in your home folder on dev to install Node\.js, and only 100 MB is free/u],

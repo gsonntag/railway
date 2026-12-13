@@ -18,7 +18,9 @@ const REQUEST_ID_PATTERN = /^[\w-]{1,64}$/u;
 const VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9a-f]{12})?$/u;
 const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 // 'use_pi' (H3): the relay accepts use_pi, so Railyard can name the Pi a running relay starts.
-const FEATURES = ['terminals', 'git', 'use_pi'];
+// 'shell_env' (H6): Pi gets the user's login shell environment; `environment` reports how that
+// went and `reload_environment` resolves it again. 'test_pi' (H6): the throwaway Test Pi prompt.
+const FEATURES = ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi'];
 const TERMINAL_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
 const COMMIT_REQUEST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/u;
 const DIFF_VIEWS = new Set(['uncommitted', 'unpushed', 'branch']);
@@ -98,6 +100,11 @@ const REQUESTS = {
   // Railyard's setup. reload: true after Pi was updated in place, so idle Pi processes restart.
   use_pi: { path: (value) => typeof value === 'string' && value.startsWith('/') && value.endsWith('/pi') && value.length <= 4096 && !value.includes('\0') && !value.split('/').includes('..'),
     reload: optional((value) => typeof value === 'boolean') },
+  // H6: whether Pi got the user's shell environment (never the variables), resolving it again,
+  // and one throwaway prompt with the default model (or the one named) to test Pi.
+  environment: {},
+  reload_environment: {},
+  test_pi: { modelId: optional(modelId) },
   // Terminals (T6): a login shell in the session's recorded folder. Only keystrokes, sizes and
   // acknowledgements travel this way, never a path or a command line.
   terminal_open: { sessionId: id, cols: dimension, rows: dimension },
