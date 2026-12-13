@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, CircleCheck, Clock3, Folder, FolderUp, Laptop, MessageSquare, Pencil, Play, Plus, Radio, RotateCw, Server, Square, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 
 type TurnStatus = 'active' | 'done' | 'error' | 'stopped';
 type LocalTurn = {
@@ -81,6 +82,7 @@ export function LocalApp() {
   const hostsRef = useRef(hosts);
   const [hostPanel, setHostPanel] = useState<string | null>(null);
   const [adding, setAdding] = useState<{ alias: string; label: string; busy: boolean; error: string } | null>(null);
+  const [copySetup, setCopySetup] = useState<{ hostId: string; direction: PiSetupDirection } | null>(null);
   const [folderChooser, setFolderChooser] = useState<{ sessionId: string; hostId: string; path: string; listing: RemoteFolderListing | null; error: string; loading: boolean } | null>(null);
   const [auth, setAuth] = useState<{ key: string; status: 'checking' | PiAuthInfo['status']; provider?: string; source?: PiAuthInfo['source'] }>({ key: '', status: 'checking' });
   const sending = useRef(new Set<string>());
@@ -612,6 +614,9 @@ export function LocalApp() {
             {hostPanel === host.id && <div className="host-panel">
               <p className="host-alias">{host.alias}</p>
               {host.message && <p className={host.status === 'attention' ? 'host-error' : 'host-message'}>{host.message}</p>}
+              {offersCopy(host) && window.railyard?.hosts.planPiSetupCopy && <div className="host-actions">
+                <button type="button" className="primary" onClick={() => setCopySetup({ hostId: host.id, direction: 'to_host' })}>Copy Pi setup from this computer…</button>
+              </div>}
               <label className="host-setting"><input type="checkbox" checked={host.autoReconnect}
                 onChange={(event) => void setAutoReconnect(host, event.target.checked)} />
                 <span>Reconnect automatically when sessions were working</span></label>
@@ -621,6 +626,10 @@ export function LocalApp() {
                   : <button type="button" onClick={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})}>Connect</button>}
                 <button type="button" onClick={() => void removeHost(host)}>Remove</button>
               </div>
+              {window.railyard?.hosts.planPiSetupCopy && host.status !== 'connecting' && <div className="host-actions host-copy-actions">
+                <button type="button" onClick={() => setCopySetup({ hostId: host.id, direction: 'to_host' })}>Copy Pi setup to this host…</button>
+                <button type="button" onClick={() => setCopySetup({ hostId: host.id, direction: 'from_host' })}>Import Pi setup from this host…</button>
+              </div>}
             </div>}
           </li>)}
         </ul>
@@ -656,6 +665,8 @@ export function LocalApp() {
       </header>
       {(hostNotice || hostConnecting && selected.notice) ? <div className={`local-banner${hostNotice && selectedHost?.status === 'attention' ? ' is-error' : ''}`} role="status">
         <span>{hostNotice || selected.notice}</span>
+        {hostNotice && selectedHost && offersCopy(selectedHost) && window.railyard?.hosts.planPiSetupCopy && <button type="button" className="banner-action"
+          onClick={() => setCopySetup({ hostId: selectedHost.id, direction: 'to_host' })}>Copy Pi setup from this computer…</button>}
         {hostNotice && <button type="button" className="banner-action" onClick={() => retryHost(selected.hostId as string)}><RotateCw /> Retry</button>}
       </div> : selected.notice && <div className={`local-banner${selected.phase === 'failed' ? ' is-error' : ''}`} role="status">{selected.notice}</div>}
       {runtime.status !== 'ready' && !remote && <div className="runtime-banner" role="status"><strong>{runtime.status === 'missing' ? 'Install Pi to start a local session.' : runtime.status === 'no-models' ? 'No Pi models are scoped.' : runtime.status === 'unsupported' ? 'Pi needs attention.' : 'Looking for Pi…'}</strong><span>{runtime.message}</span></div>}
@@ -768,9 +779,20 @@ export function LocalApp() {
           </div>
         </div>
       </div>}
+      {copySetup && (() => {
+        const host = hosts.find(({ id }) => id === copySetup.hostId);
+        return host ? <PiSetupDialog key={`${copySetup.hostId}:${copySetup.direction}`} host={host} direction={copySetup.direction} onClose={() => setCopySetup(null)}
+          onCopied={(result) => {
+            // An import changed this computer's models: show them in the picker now.
+            if (result.direction === 'from_host') window.railyard?.inspect().then((info) => setRuntime(LOCAL, info)).catch(() => {});
+          }} /> : null;
+      })()}
     </main>
   </div>;
 }
+
+// Pi on the host can't be used yet, and a copy of this computer's setup may fix that.
+const offersCopy = (host: RailyardHost) => host.status === 'attention' && (host.code === 'pi_signin' || host.code === 'pi_no_models');
 
 function errorMessage(error: unknown) {
   // Electron prefixes errors from the main process with the IPC channel name.
@@ -781,4 +803,261 @@ function errorMessage(error: unknown) {
 function withKnownModel(session: LocalSession, models: PiModel[] | undefined) {
   if (!models?.length || models.some(({ id }) => id === session.modelId)) return session;
   return { ...session, modelId: models[0].id };
+}
+
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
+const joinWords = (parts: string[]) => parts.length <= 1 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
+const leftOutReasons: Record<string, string> = {
+  account: 'account sign-in, sign in there', env: 'key from an environment variable', command: 'key from a command', unknown: 'unknown type',
+  missing: 'not found', invalid_id: 'unsupported name', confirm_base_url: 'new URL not confirmed',
+};
+const selectionOutcomes: Record<PiSetupResult['selection']['outcome'], string> = {
+  none: 'There was no model selection to copy.', added: 'The model selection was copied.', replaced: 'The whole model selection was replaced.',
+  kept: 'The model selection was kept as it was.', skipped: 'The model selection was not changed.', added_missing: 'Missing models were added to the model selection.',
+};
+
+// Copies the command to the clipboard; the window has no clipboard permission, so fall back to a selection copy.
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    const focused = document.activeElement as HTMLElement | null;
+    document.body.append(area);
+    area.select();
+    let copied = false;
+    try { copied = document.execCommand('copy'); } catch {}
+    area.remove();
+    focused?.focus();
+    return copied;
+  }
+}
+
+type CopyPhase = 'loading' | 'plan' | 'copying' | 'done' | 'error';
+
+/** The Pi setup copy dialog. It holds only the plan's opaque token and secret-free rows. */
+function PiSetupDialog({ host, direction, onClose, onCopied }: { host: RailyardHost; direction: PiSetupDirection; onClose: () => void; onCopied: (result: PiSetupResult) => void }) {
+  const [phase, setPhase] = useState<CopyPhase>('loading');
+  const [plan, setPlan] = useState<PiSetupPlan | null>(null);
+  const [checked, setChecked] = useState<Record<string, boolean>>({});
+  const [confirmed, setConfirmed] = useState<Record<string, boolean>>({});
+  const [selection, setSelection] = useState<PiSetupSelectionMode>('skip');
+  const [result, setResult] = useState<PiSetupResult | null>(null);
+  const [error, setError] = useState('');
+  const [copiedCommand, setCopiedCommand] = useState('');
+  const dialog = useRef<HTMLDivElement>(null);
+  const openToken = useRef<string | null>(null); // a plan not yet used or cancelled
+  const toHost = direction === 'to_host';
+  const destination = toHost ? host.label : 'this computer';
+  const title = toHost ? `Copy Pi setup to ${host.label}` : `Import Pi setup from ${host.label}`;
+
+  function load() {
+    const api = window.railyard;
+    if (!api) return;
+    setPhase('loading');
+    setError('');
+    api.hosts.planPiSetupCopy(host.id, direction).then((next) => {
+      if (!dialog.current) { void api.hosts.cancelPiSetupCopy(next.token).catch(() => {}); return; }
+      openToken.current = next.token;
+      setPlan(next);
+      setChecked(Object.fromEntries(next.providers.filter((row) => row.checkable).map((row) => [row.id, row.checked])));
+      setConfirmed({});
+      setSelection(next.selection.status === 'none' || next.selection.status === 'same' ? 'skip'
+        : next.selection.defaultDecision === 'keep' ? 'skip' : next.selection.defaultDecision);
+      setPhase('plan');
+    }).catch((reason: unknown) => {
+      if (!dialog.current) return;
+      setError(errorMessage(reason));
+      setPhase('error');
+    });
+  }
+
+  useEffect(() => {
+    const opener = document.activeElement as HTMLElement | null;
+    load();
+    return () => {
+      // Closing with a plan open cancels it, so main drops what it read.
+      if (openToken.current) void window.railyard?.hosts.cancelPiSetupCopy(openToken.current).catch(() => {});
+      openToken.current = null;
+      if (opener?.isConnected) opener.focus();
+    };
+  }, []);
+
+  // Keep focus inside the dialog: on the first control of each new view.
+  useEffect(() => {
+    const root = dialog.current;
+    if (!root) return;
+    const target = phase === 'done' ? root.querySelector<HTMLElement>('[data-autofocus]')
+      : root.querySelector<HTMLElement>('.pi-setup-body input:not(:disabled), .pi-setup-body button:not(:disabled)') ?? root.querySelector<HTMLElement>('[data-autofocus]');
+    (target ?? root).focus();
+  }, [phase]);
+
+  function close() {
+    if (phase === 'copying') return;
+    onClose();
+  }
+
+  function onKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      return;
+    }
+    if (event.key !== 'Tab' || !dialog.current) return;
+    const focusable = [...dialog.current.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  }
+
+  const rows = plan?.providers ?? [];
+  const willCopy = rows.filter((row) => row.checkable && checked[row.id] && (!row.needsConfirmation || confirmed[row.id]));
+  const keys = willCopy.filter((row) => row.kind === 'api_key').length;
+  const customProviders = willCopy.filter((row) => row.kind !== 'api_key').length;
+  const models = willCopy.reduce((sum, row) => sum + row.models, 0);
+  const parts = [keys ? plural(keys, 'API key') : '', customProviders ? plural(customProviders, 'provider') : '', models ? plural(models, 'model') : ''].filter(Boolean);
+  const copiesSelection = selection !== 'skip';
+  const copyLabel = parts.length ? `Copy ${joinWords(parts)}` : copiesSelection ? 'Copy the model selection' : 'Copy';
+  const nothing = !willCopy.length && !copiesSelection;
+
+  async function apply() {
+    const api = window.railyard;
+    const token = openToken.current;
+    if (!api || !plan || !token || nothing) return;
+    openToken.current = null; // the token is used up either way
+    setPhase('copying');
+    try {
+      const done = await api.hosts.applyPiSetupCopy(token, {
+        providers: willCopy.map((row) => row.id),
+        selection,
+        confirmedBaseUrls: willCopy.filter((row) => row.needsConfirmation).map((row) => row.id),
+      });
+      setResult(done);
+      setPhase('done');
+      onCopied(done);
+    } catch (reason) {
+      setError(errorMessage(reason));
+      setPhase('error');
+    }
+  }
+
+  async function copyCommand(command: string) {
+    if (await copyText(command)) setCopiedCommand(command);
+  }
+
+  const status = (row: PiSetupRow) => {
+    const id = `pi-setup-row-${row.id}`;
+    if (row.checkable) {
+      const isChecked = Boolean(checked[row.id]);
+      const name = row.status === 'different' ? `Replace ${toHost ? `${host.label}’s` : 'this computer’s'} ${row.id} ${row.kind === 'api_key' ? 'key' : 'provider'}` : row.id;
+      return <>
+        <label className="pi-setup-check" htmlFor={id}>
+          <input id={id} type="checkbox" checked={isChecked} disabled={phase !== 'plan'} aria-labelledby={`${id}-name`} aria-describedby={`${id}-detail`}
+            onChange={(event) => setChecked({ ...checked, [row.id]: event.target.checked })} />
+          <span className="pi-setup-name" id={`${id}-name`}>{name}</span>
+          <span className="pi-setup-detail" id={`${id}-detail`}>{row.status === 'different' ? `Different on ${destination} · ${row.label}` : row.label}</span>
+          <span className={`pi-setup-tag is-${row.status}`}>{row.status === 'will_add' ? 'Will be added' : 'Different'}</span>
+        </label>
+        {row.needsConfirmation && row.baseUrlChange && isChecked && <div className="pi-setup-url" role="group" aria-label={`New URL for ${row.id}`}>
+          <p>{host.label}’s setup sends {row.id} requests somewhere else.</p>
+          <dl>
+            <dt>Now</dt><dd>{row.baseUrlChange.from.length ? row.baseUrlChange.from.map((url) => <code key={url}>{url}</code>) : 'Pi’s default URL'}</dd>
+            <dt>After</dt><dd>{row.baseUrlChange.to.length ? row.baseUrlChange.to.map((url) => <code key={url}>{url}</code>) : 'Pi’s default URL'}</dd>
+            {row.baseUrlChange.env.length > 0 && <><dt>Settings</dt><dd>{row.baseUrlChange.env.map((name) => <code key={name}>{name}</code>)}</dd></>}
+          </dl>
+          <label className="pi-setup-confirm"><input type="checkbox" checked={Boolean(confirmed[row.id])} disabled={phase !== 'plan'}
+            onChange={(event) => setConfirmed({ ...confirmed, [row.id]: event.target.checked })} />
+            <span>Use the new URL for {row.id}</span></label>
+          {!confirmed[row.id] && <p className="pi-setup-note">Not copied until you confirm the new URL.</p>}
+        </div>}
+      </>;
+    }
+    return <div className="pi-setup-check is-static">
+      <span className="pi-setup-mark" aria-hidden="true">{row.status === 'same' ? <Check /> : '–'}</span>
+      <span className="pi-setup-name">{row.id}</span>
+      <span className="pi-setup-detail">{row.status === 'same' ? `Already the same on ${destination}`
+        : row.status === 'account' ? `Account sign-in. Sign in on ${destination}:`
+          : row.status === 'env' ? `Key from ${row.envVars?.length ? joinWords(row.envVars) : 'an environment variable'}. Set it on ${destination}.`
+            : `${row.label}. Not copied.`}</span>
+      <span className={`pi-setup-tag is-${row.status}`}>{row.status === 'same' ? 'Same' : row.status === 'account' ? 'Sign in there' : row.status === 'env' ? 'Set there' : 'Not copied'}</span>
+      {row.signIn && <div className="pi-setup-command"><code>{row.signIn}</code>
+        <button type="button" onClick={() => void copyCommand(row.signIn ?? '')} aria-label={`Copy the sign-in command for ${row.id}`}>
+          {copiedCommand === row.signIn ? <><Check /> Copied</> : 'Copy'}</button></div>}
+    </div>;
+  };
+
+  const selectionRow = plan && plan.selection.status !== 'none' && <li className="pi-setup-row">
+    {plan.selection.status === 'same' ? <div className="pi-setup-check is-static">
+      <span className="pi-setup-mark" aria-hidden="true"><Check /></span><span className="pi-setup-name">Model selection</span>
+      <span className="pi-setup-detail">Already the same on {destination}</span><span className="pi-setup-tag is-same">Same</span>
+    </div> : <>
+      <label className="pi-setup-check">
+        <input type="checkbox" checked={copiesSelection} disabled={phase !== 'plan'} aria-labelledby="pi-setup-selection-name" aria-describedby="pi-setup-selection-detail"
+          onChange={(event) => setSelection(event.target.checked ? 'add' : 'skip')} />
+        <span className="pi-setup-name" id="pi-setup-selection-name">{plan.selection.status === 'will_add' ? 'Copy the model selection' : 'Add missing models'}</span>
+        <span className="pi-setup-detail" id="pi-setup-selection-detail">{plan.selection.status === 'will_add' ? `${plural(plan.selection.models, 'model')}; ${destination} has none selected`
+          : plan.selection.missingModels ? `${plural(plan.selection.missingModels, 'model')} missing from ${destination}’s selection` : `Nothing is missing from ${destination}’s selection`}</span>
+        <span className={`pi-setup-tag is-${plan.selection.status}`}>Model selection</span>
+      </label>
+      {plan.selection.status === 'different' && <label className="pi-setup-confirm">
+        <input type="checkbox" checked={selection === 'replace'} disabled={phase !== 'plan'}
+          onChange={(event) => setSelection(event.target.checked ? 'replace' : 'add')} />
+        <span>Replace the whole selection ({plural(plan.selection.models, 'model')})</span></label>}
+    </>}
+  </li>;
+
+  const listed = (ids: string[]) => ids.length ? ids.join(', ') : 'none';
+  return <div className="folder-chooser-backdrop" onClick={(event) => { if (event.target === event.currentTarget) close(); }}>
+    <div className="folder-chooser pi-setup" role="dialog" aria-modal="true" aria-labelledby="pi-setup-title" aria-describedby="pi-setup-subtitle"
+      ref={dialog} tabIndex={-1} onKeyDown={onKeyDown}>
+      <div className="folder-chooser-header"><Server /><h2 id="pi-setup-title">{title}</h2>
+        <button type="button" className="icon-button" aria-label="Close" onClick={close} disabled={phase === 'copying'}><X /></button></div>
+      <p className="pi-setup-subtitle" id="pi-setup-subtitle">{toHost ? `From this computer to ${host.label}` : `From ${host.label} to this computer`}. Uncheck anything to leave it out: its key, its provider and its models.</p>
+      {phase === 'loading' && <p className="pi-setup-status" role="status">Reading both Pi setups…</p>}
+      {phase === 'error' && <p className="host-error pi-setup-status" role="alert">{error}</p>}
+      {(phase === 'plan' || phase === 'copying') && plan && <div className="pi-setup-body">
+        {rows.length === 0 && plan.selection.status === 'none'
+          ? <p className="pi-setup-status">{toHost ? 'This computer' : host.label} has no Pi setup to copy.</p>
+          : <ul className="pi-setup-list" aria-label="What to copy">
+            {rows.map((row) => <li key={row.id} className="pi-setup-row">{status(row)}</li>)}
+            {selectionRow}
+          </ul>}
+        {plan.source.skippedProviders > 0 && <p className="pi-setup-note">{plural(plan.source.skippedProviders, 'provider')} with unsupported names will not be copied.</p>}
+      </div>}
+      {phase === 'done' && result && <div className="pi-setup-body pi-setup-result" role="status" aria-label="Copy result">
+        <h3>{toHost ? `Copied to ${host.label}` : `Imported from ${host.label}`}</h3>
+        <dl>
+          <dt>Copied</dt><dd>{listed([...result.providers.added, ...result.providers.replaced.map((id) => `${id} (replaced)`)])}</dd>
+          <dt>Kept</dt><dd>{listed(result.providers.kept)}</dd>
+          <dt>Skipped</dt><dd>{listed([...result.providers.skipped, ...result.providers.held.map(({ provider }) => `${provider} (new URL not confirmed)`),
+            ...result.leftOut.providers.filter(({ provider }) => provider).map(({ provider, reason }) => `${provider} (${leftOutReasons[reason] ?? reason})`)])}</dd>
+          <dt>Models</dt><dd>{selectionOutcomes[result.selection.outcome]}{result.selection.leftOut || result.leftOut.selection ? ` ${plural(result.selection.leftOut || result.leftOut.selection, 'model')} left out.` : ''}</dd>
+          <dt>Backups</dt><dd>{result.backups.length ? <>On {destination}: {result.backups.map((path) => <code key={path}>{path}</code>)}</> : 'No existing file was changed, so there are no backups.'}</dd>
+        </dl>
+        <p className={result.refresh.status === 'attention' || result.refresh.status === 'error' ? 'host-error' : 'host-message'}>
+          {result.refresh.target === 'local'
+            ? result.refresh.status === 'ready' ? `Pi on this computer now has ${plural(result.refresh.models ?? 0, 'model')}.` : result.refresh.message ?? 'Pi on this computer needs attention.'
+            : result.refresh.status === 'connected' ? `${host.label} is connected.` : result.refresh.message ?? `${host.label} is ${result.refresh.status}.`}
+        </p>
+      </div>}
+      {phase === 'plan' && toHost && <p className="pi-setup-warning" role="note">API keys will be saved in Pi’s folder on {host.label}. Anyone who can sign in as you there can read them.</p>}
+      <div className="host-actions folder-chooser-actions">
+        {(phase === 'plan' || phase === 'copying') && <>
+          <button type="button" className="primary" disabled={nothing || phase === 'copying'} onClick={() => void apply()}>{phase === 'copying' ? 'Copying…' : copyLabel}</button>
+          <button type="button" onClick={close} disabled={phase === 'copying'}>Cancel</button>
+        </>}
+        {phase === 'error' && <><button type="button" onClick={load}>Try again</button><button type="button" data-autofocus onClick={close}>Close</button></>}
+        {phase === 'loading' && <button type="button" data-autofocus onClick={close}>Cancel</button>}
+        {phase === 'done' && <button type="button" className="primary" data-autofocus onClick={close}>Done</button>}
+      </div>
+    </div>
+  </div>;
 }

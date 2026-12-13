@@ -90,7 +90,8 @@ class RemoteHost extends EventEmitter {
 
   info() {
     const { id, label, alias, autoReconnect } = this.record;
-    return { id, kind: 'ssh', label, alias, autoReconnect, status: this.status, ...(this.message ? { message: this.message } : {}) };
+    // The code lets the window offer a fix, e.g. copying a Pi setup when Pi isn't signed in.
+    return { id, kind: 'ssh', label, alias, autoReconnect, status: this.status, ...(this.message ? { message: this.message } : {}), ...(this.code && this.status !== 'connected' ? { code: this.code } : {}) };
   }
 
   setStatus(status, message = '', code = '') {

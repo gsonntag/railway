@@ -284,10 +284,11 @@ class SshHost extends EventEmitter {
   // Pi on the host must have models in scope and be signed in for at least the first of them.
   async verifyPi() {
     const runtime = checkRuntime(await this.request('inspect', {}, CHECK_TIMEOUT_MS));
-    if (runtime?.status !== 'ready' || !runtime.models?.length) {
-      throw new HostError(runtime?.status === 'no-models'
-        ? `Pi on ${this.alias} has no models in its current scope. Enable models in Pi there, then retry.`
-        : `Pi on ${this.alias} is not ready. Check that "ssh ${this.alias} pi --version" works, then retry.`, 'pi_not_ready');
+    if (runtime?.status === 'no-models' || (runtime?.status === 'ready' && !runtime.models?.length)) {
+      throw new HostError(`Pi on ${this.alias} has no models in its current scope. Enable models in Pi there, then retry.`, 'pi_no_models');
+    }
+    if (runtime?.status !== 'ready') {
+      throw new HostError(`Pi on ${this.alias} is not ready. Check that "ssh ${this.alias} pi --version" works, then retry.`, 'pi_not_ready');
     }
     const auth = checkAuthInfo(await this.request('check_auth', { modelId: runtime.models[0].id }, CHECK_TIMEOUT_MS));
     if (auth?.status !== 'ready') {

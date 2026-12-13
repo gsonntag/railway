@@ -2,6 +2,7 @@
 // them directly. None of them accepts a filesystem path from the renderer.
 const { assertWorkspaceFrame } = require('./bridge-guard.cjs');
 const { validateSessionId } = require('./session-store.cjs');
+const { validateHostId } = require('./hosts.cjs');
 
 const ENTRY_FIELDS = ['id', 'title', 'cwd', 'modelId', 'effort', 'createdAt', 'updatedAt', 'state'];
 const TURN_FIELDS = ['id', 'prompt', 'modelId', 'modelName', 'effort', 'delivery', 'text', 'activity', 'status', 'startedAt', 'settledAt'];
@@ -11,6 +12,37 @@ const optionalHostId = (hostId) => {
   if (hostId !== undefined && hostId !== null && typeof hostId !== 'string') throw new Error('Invalid host identifier.');
   return hostId ?? undefined;
 };
+
+// Copying a Pi setup: the renderer sends only a host ID, a direction, the plan's opaque token
+// and the providers it checked. Every value is checked here before main sees it.
+const COPY_DIRECTIONS = new Set(['to_host', 'from_host']);
+const COPY_SELECTIONS = new Set(['add', 'replace', 'keep', 'skip']);
+const COPY_TOKEN = /^[A-Za-z0-9_-]{32}$/u;
+const PROVIDER_ID = /^[A-Za-z0-9][\w.@:-]{0,99}$/u;
+const MAX_COPY_PROVIDERS = 200;
+
+function validateCopyToken(token) {
+  if (typeof token !== 'string' || !COPY_TOKEN.test(token)) throw new Error('Invalid copy token.');
+  return token;
+}
+
+function providerIds(value, what) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_COPY_PROVIDERS) throw new Error(`Invalid ${what}.`);
+  for (const id of value) if (typeof id !== 'string' || !PROVIDER_ID.test(id)) throw new Error(`Invalid ${what}.`);
+  return [...new Set(value)];
+}
+
+// Returns a fresh object with only the known fields, so nothing else reaches the copy.
+function validateCopyChoices(choices) {
+  if (!choices || typeof choices !== 'object' || Array.isArray(choices) || Object.getPrototypeOf(choices) !== Object.prototype) throw new Error('Invalid copy choices.');
+  for (const key of Object.keys(choices)) if (!['providers', 'selection', 'confirmedBaseUrls'].includes(key)) throw new Error('Invalid copy choices.');
+  if (!Array.isArray(choices.providers)) throw new Error('Invalid providers.');
+  const providers = providerIds(choices.providers, 'providers');
+  const confirmedBaseUrls = providerIds(choices.confirmedBaseUrls, 'confirmed providers');
+  if (choices.selection !== undefined && !COPY_SELECTIONS.has(choices.selection)) throw new Error('Invalid model selection choice.');
+  return { providers, ...(choices.selection !== undefined ? { selection: choices.selection } : {}), confirmedBaseUrls };
+}
 
 // With a host registry, session methods are routed to each session's host (from the cache,
 // or the hostId given for a new session) and the hosts:* methods are added.
@@ -46,6 +78,13 @@ function createHostHandlers({ hosts, store, chooseFolder }) {
     'hosts:disconnect': async (hostId) => hosts.disconnect(hostId),
     'hosts:list-directories': (hostId, path) => hosts.listDirectories(hostId, path),
     'hosts:set-auto-reconnect': async (hostId, enabled) => hosts.setAutoReconnect(hostId, enabled),
+    'hosts:plan-pi-setup-copy': async (hostId, direction) => {
+      validateHostId(hostId);
+      if (!COPY_DIRECTIONS.has(direction)) throw new Error('Invalid copy direction.');
+      return hosts.planPiSetupCopy(hostId, direction);
+    },
+    'hosts:apply-pi-setup-copy': async (token, choices) => hosts.applyPiSetupCopy(validateCopyToken(token), validateCopyChoices(choices)),
+    'hosts:cancel-pi-setup-copy': async (token) => hosts.cancelPiSetupCopy(validateCopyToken(token)),
   };
   return Object.fromEntries(Object.entries(handlers).map(([channel, handler]) => [channel, async (...args) => handler(...args)]));
 }
@@ -83,4 +122,4 @@ function registerLocalHandlers(ipcMain, handlers, getWindow) {
   }
 }
 
-module.exports = { createLocalHandlers, registerLocalHandlers };
+module.exports = { createLocalHandlers, registerLocalHandlers, validateCopyChoices };

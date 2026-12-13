@@ -1,7 +1,9 @@
 // Packaged-app smoke test for remote hosts, with the fake ssh first on PATH and the fake Pi
-// on the "remote" host (a temporary home folder). Covers R6 criteria 1 to 5.
+// on the "remote" host (a temporary home folder). Covers R6 criteria 1 to 5, R7, and S4
+// (copying a Pi setup) criteria 1 to 5.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { access, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,6 +28,8 @@ await chmod(localPi, 0o755);
 const hostHome = join(root, 'hosts', 'remote-one', 'home');
 const relayDir = join(hostHome, '.railyard', 'relay');
 const sshLog = join(root, 'ssh-args.log');
+// This computer's Pi agent folder for every launch, so the real ~/.pi is never read.
+const localAgent = join(root, 'local-agent');
 let app;
 
 const baseEnv = {
@@ -40,6 +44,7 @@ const baseEnv = {
   RAILYARD_RECONNECT_BASE_MS: '200',
   RAILYARD_RECONNECT_MAX_MS: '1000',
   RAILYARD_HOST_IDLE_MS: '1500',
+  PI_CODING_AGENT_DIR: localAgent,
 };
 
 async function launch(extraEnv = {}) {
@@ -268,7 +273,163 @@ try {
   assert.deepEqual(sshChildren(app.process().pid), []);
   await quit();
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect.`);
+
+  // S4: copy a Pi setup. Both agent folders are temporary: PI_CODING_AGENT_DIR here, the fake
+  // host's home there. A marker is in every secret field on both sides.
+  const MARKER = `sk-RAILYARD-MARKER-${randomBytes(8).toString('hex')}`;
+  const REFRESH = `RAILYARD-REFRESH-MARKER-${randomBytes(8).toString('hex')}`;
+  const writeJson = async (dir, name, value) => {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(join(dir, name), `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  };
+  const readJson = async (dir, name) => JSON.parse(await readFile(join(dir, name), 'utf8'));
+  await writeJson(localAgent, 'auth.json', {
+    test: { type: 'api_key', key: MARKER },
+    mistral: { type: 'api_key', key: `${MARKER}-local-mistral` },
+    'openai-codex': { type: 'oauth', access: `${MARKER}-access`, refresh: REFRESH, expires: 9_999_999_999_999 },
+    envkey: { type: 'api_key', key: '$ENVKEY_API_KEY' },
+  });
+  await writeJson(localAgent, 'models.json', { providers: { azure: {
+    baseUrl: 'https://azure.example/v1', api: 'openai-completions', apiKey: `${MARKER}-azure`,
+    headers: { 'x-extra': `${MARKER}-header` }, models: [{ id: 'azure-model', name: 'Azure Model' }],
+  } } });
+  await writeJson(localAgent, 'settings.json', { enabledModels: ['test/test-model', 'azure/azure-model'], defaultProvider: 'test', defaultModel: 'test-model' });
+  // A host where Pi has models but no key for the first one, so adding it stops at pi_signin.
+  const freshHome = join(root, 'hosts', 'nosignin-pi', 'home');
+  const freshAgent = join(freshHome, '.pi', 'agent');
+  await writeJson(freshAgent, 'auth.json', { mistral: { type: 'api_key', key: `${MARKER}-host-mistral` } });
+  await writeJson(freshAgent, 'models.json', { providers: { hostonly: {
+    baseUrl: 'https://hostonly.example/v1', api: 'openai-completions', apiKey: `${MARKER}-hostonly`, models: [{ id: 'host-model', name: 'Host Model' }],
+  } } });
+  await writeJson(freshAgent, 'settings.json', { enabledModels: ['hostonly/host-model'] });
+  await mkdir(join(freshHome, 'work'), { recursive: true });
+
+  page = await launch({ RAILYARD_FAKE_AUTH_FROM_FILES: '1', RAILYARD_FAKE_MODELS_FROM_FILES: '1' });
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(700, 450));
+  await expect.poll(viewport).toEqual([850, 560]);
+  // Criterion 4: no secret in the page's DOM or its accessibility tree.
+  const assertNoSecrets = async (where) => {
+    const html = await page.content();
+    const tree = await page.locator('body').ariaSnapshot();
+    for (const [name, text] of [['DOM', html], ['accessibility tree', tree]]) {
+      assert.ok(!text.includes('RAILYARD-MARKER') && !text.includes(REFRESH), `no secret in the ${name} (${where})`);
+    }
+  };
+  const hostsRegion = page.getByRole('region', { name: 'Hosts' });
+  const freshRow = hostsRegion.getByRole('button', { name: /Fresh box/u });
+  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByLabel('SSH host').fill('dev@nosignin-pi');
+  await page.getByLabel('Host label').fill('Fresh box');
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(freshRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 20_000 });
+  await expect(hostsRegion.getByText('Pi on dev@nosignin-pi is not signed in.', { exact: false })).toBeVisible();
+
+  // Escape closes the dialog, cancels the plan and returns focus to the button that opened it.
+  const offer = hostsRegion.getByRole('button', { name: 'Copy Pi setup from this computer…' });
+  await offer.click();
+  const copyDialog = page.getByRole('dialog', { name: 'Copy Pi setup to Fresh box' });
+  await expect(copyDialog.getByRole('list', { name: 'What to copy' })).toBeVisible({ timeout: 20_000 });
+  assert.ok(await copyDialog.evaluate((element) => element.contains(document.activeElement)), 'focus moves into the dialog');
+  await page.keyboard.press('Escape');
+  await expect(copyDialog).toHaveCount(0);
+  await expect(offer).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(copyDialog.getByRole('list', { name: 'What to copy' })).toBeVisible({ timeout: 20_000 });
+
+  // Criterion 2: missing providers start checked, different ones unchecked; others have no checkbox.
+  await expect(copyDialog.getByRole('checkbox', { name: 'test', exact: true })).toBeChecked();
+  const azure = copyDialog.getByRole('checkbox', { name: 'azure', exact: true });
+  await expect(azure).toBeChecked();
+  await expect(copyDialog.getByRole('checkbox', { name: 'Replace Fresh box’s mistral key' })).not.toBeChecked();
+  await expect(copyDialog.getByRole('checkbox', { name: 'Add missing models' })).toBeChecked();
+  await expect(copyDialog.getByRole('checkbox')).toHaveCount(5);
+  await expect(copyDialog.getByText('ssh -t dev@nosignin-pi pi auth login openai-codex', { exact: true })).toBeVisible();
+  await expect(copyDialog.getByRole('button', { name: 'Copy the sign-in command for openai-codex' })).toBeVisible();
+  await expect(copyDialog.getByText('Key from ENVKEY_API_KEY. Set it on Fresh box.')).toBeVisible();
+  await expect(copyDialog.getByText('API keys will be saved in Pi’s folder on Fresh box. Anyone who can sign in as you there can read them.')).toBeVisible();
+  await expect(copyDialog.getByRole('button', { name: 'Copy 2 API keys and 1 model' })).toBeEnabled();
+  await assertNoSecrets('copy plan');
+  // Criterion 5: the dialog at 850 × 560.
+  const box = await copyDialog.boundingBox();
+  assert.ok(box.y >= 0 && box.y + box.height <= 560 && box.x >= 0 && box.x + box.width <= 850, `the dialog fits: ${JSON.stringify(box)}`);
+  await expect(copyDialog.getByRole('button', { name: /^Copy 2 API keys/u })).toBeInViewport();
+  await page.screenshot({ path: join(repo, 'review', `pi-setup-850x560-${platform}.png`), caret: 'hide' });
+
+  // Keyboard only: uncheck Azure with Space, then copy with Enter.
+  await azure.focus();
+  await page.keyboard.press('Space');
+  await expect(azure).not.toBeChecked();
+  const copyButton = copyDialog.getByRole('button', { name: 'Copy 1 API key' });
+  await copyButton.focus();
+  await page.keyboard.press('Enter');
+  const copyResult = copyDialog.getByRole('status', { name: 'Copy result' });
+  await expect(copyResult).toBeVisible({ timeout: 30_000 });
+  await expect(copyResult.getByRole('heading', { name: 'Copied to Fresh box' })).toBeVisible();
+  await expect(copyResult).toContainText('Fresh box is connected.');
+  await expect(copyResult).toContainText(/Backups.*On Fresh box: .*\.pi\/agent\/settings\.json/u);
+  // Criterion 1: Connected without restarting Railyard.
+  await expect(freshRow.getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
+  await assertNoSecrets('copy result');
+  await expect(copyDialog.getByRole('button', { name: 'Done' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(copyDialog).toHaveCount(0);
+
+  // Criterion 2: Azure's key, provider and models stayed off the host; the rest was copied, and
+  // the host's own different mistral key was kept.
+  const hostAuth = await readJson(freshAgent, 'auth.json');
+  assert.deepEqual(Object.keys(hostAuth).sort(), ['mistral', 'test']);
+  assert.equal(hostAuth.test.key, MARKER);
+  assert.equal(hostAuth.mistral.key, `${MARKER}-host-mistral`);
+  assert.deepEqual(Object.keys((await readJson(freshAgent, 'models.json')).providers), ['hostonly']);
+  const hostSelection = (await readJson(freshAgent, 'settings.json')).enabledModels;
+  assert.ok(hostSelection.includes('test/test-model') && hostSelection.includes('hostonly/host-model'), JSON.stringify(hostSelection));
+  assert.ok(!hostSelection.some((entry) => entry.startsWith('azure/')), 'no Azure model in the host selection');
+  for (const name of ['auth.json', 'models.json', 'settings.json']) {
+    const text = await readFile(join(freshAgent, name), 'utf8');
+    assert.ok(!text.includes('azure') && !text.includes(REFRESH) && !text.includes(`${MARKER}-access`), `${name} has nothing of Azure or the account sign-in`);
+    assert.equal((await stat(join(freshAgent, name))).mode & 0o777, 0o600);
+  }
+
+  // Criterion 1: a prompt on the host gets a reply.
+  await page.getByLabel('Host', { exact: true }).selectOption({ label: 'Fresh box' });
+  await page.getByRole('button', { name: 'Choose remote folder' }).click();
+  const freshChooser = page.getByRole('dialog', { name: 'Choose a folder on Fresh box' });
+  await freshChooser.getByRole('button', { name: 'work' }).click();
+  await expect(freshChooser.getByRole('textbox', { name: 'Remote folder path' })).toHaveValue(join(freshHome, 'work'));
+  await freshChooser.getByRole('button', { name: 'Use this folder' }).click();
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Hello after the copy');
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Fake Pi completed: Hello after the copy (turn 1)')).toBeVisible({ timeout: 20_000 });
+
+  // Criterion 3: import the host's setup; its models reach this computer's model picker.
+  if (await freshRow.getAttribute('aria-expanded') !== 'true') await freshRow.click();
+  await hostsRegion.getByRole('button', { name: 'Import Pi setup from this host…' }).click();
+  const importDialog = page.getByRole('dialog', { name: 'Import Pi setup from Fresh box' });
+  await expect(importDialog.getByRole('list', { name: 'What to copy' })).toBeVisible({ timeout: 20_000 });
+  await expect(importDialog.getByRole('checkbox', { name: 'hostonly', exact: true })).toBeChecked();
+  await expect(importDialog.getByRole('checkbox', { name: 'Replace this computer’s mistral key' })).not.toBeChecked();
+  await expect(importDialog.getByText('Already the same on this computer')).toBeVisible();
+  await expect(importDialog.getByText('API keys will be saved', { exact: false })).toHaveCount(0);
+  await assertNoSecrets('import plan');
+  await importDialog.getByRole('button', { name: 'Copy 1 API key and 1 model' }).click();
+  const importResult = importDialog.getByRole('status', { name: 'Copy result' });
+  await expect(importResult.getByRole('heading', { name: 'Imported from Fresh box' })).toBeVisible({ timeout: 30_000 });
+  await expect(importResult).toContainText('Pi on this computer now has 3 models.');
+  await assertNoSecrets('import result');
+  await importDialog.getByRole('button', { name: 'Done' }).click();
+  await page.getByRole('button', { name: /New Session/u }).click();
+  await expect(page.getByLabel('Host', { exact: true })).toHaveValue('local');
+  await expect(page.getByLabel('Model').locator('option[value="hostonly/host-model"]')).toHaveText('Host Model · hostonly');
+  const localModels = await readJson(localAgent, 'models.json');
+  assert.deepEqual(Object.keys(localModels.providers).sort(), ['azure', 'hostonly']);
+  assert.equal((await readJson(localAgent, 'auth.json')).mistral.key, `${MARKER}-local-mistral`, 'the different mistral key was kept');
+  assert.ok((await readJson(localAgent, 'settings.json')).enabledModels.includes('hostonly/host-model'));
+  // No secret crossed into ssh arguments or the host's relay log.
+  assert.ok(!(await readFile(sshLog, 'utf8')).includes('RAILYARD-MARKER'), 'no secret in ssh arguments');
+  assert.ok(!(await readFile(join(freshHome, '.railyard', 'relay', 'relay.log'), 'utf8')).includes('RAILYARD-MARKER'), 'no secret in relay.log');
+  await quit();
+
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, and copying a Pi setup to and from a host (S4 1 to 5).`);
 } finally {
   const child = app?.process();
   try {
@@ -276,7 +437,7 @@ try {
   } catch {}
   try { child?.kill('SIGKILL'); } catch {}
   {
-    for (const pidFile of [join(relayDir, 'relay.pid')]) {
+    for (const pidFile of [join(relayDir, 'relay.pid'), join(root, 'hosts', 'nosignin-pi', 'home', '.railyard', 'relay', 'relay.pid')]) {
       try { process.kill(Number(await readFile(pidFile, 'utf8')), 'SIGKILL'); } catch {}
     }
     if (process.env.RAILYARD_SMOKE_KEEP) console.log(`Kept ${root}`);

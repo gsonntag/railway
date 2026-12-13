@@ -33,6 +33,57 @@ declare global {
     autoReconnect: boolean;
     status: HostStatus;
     message?: string;
+    /** Why the host needs attention, e.g. 'pi_signin' or 'pi_no_models'. */
+    code?: string;
+  }
+
+  type PiSetupDirection = 'to_host' | 'from_host';
+  type PiSetupRowStatus = 'will_add' | 'different' | 'same' | 'account' | 'env' | 'other';
+  type PiSetupSelectionMode = 'add' | 'replace' | 'keep' | 'skip';
+
+  /** One provider in a Pi setup copy plan. Never holds a key, token or header value. */
+  interface PiSetupRow {
+    id: string;
+    kind: 'api_key' | 'account' | 'env' | 'command' | 'unknown' | 'none';
+    status: PiSetupRowStatus;
+    /** For example "API key and 7 models". */
+    label: string;
+    models: number;
+    checkable: boolean;
+    checked: boolean;
+    destination?: { kind: string; models: number };
+    envVars?: string[];
+    /** The exact command to sign in on the destination. */
+    signIn?: string;
+    baseUrlChange?: { from: string[]; to: string[]; env: string[] };
+    needsConfirmation?: boolean;
+  }
+
+  interface PiSetupPlan {
+    /** Opaque; the plan itself stays in the main process. */
+    token: string;
+    direction: PiSetupDirection;
+    hostId: string;
+    hostLabel: string;
+    expiresAt: number;
+    source: { status: string; files: Record<string, string>; skippedProviders: number };
+    destination: { status: string; files: Record<string, string> };
+    providers: PiSetupRow[];
+    selection: { status: 'none' | 'will_add' | 'same' | 'different'; models: number; missingModels: number; defaultDecision: PiSetupSelectionMode };
+  }
+
+  interface PiSetupResult {
+    direction: PiSetupDirection;
+    hostId: string;
+    agentDirCreated?: boolean;
+    providers: { added: string[]; replaced: string[]; kept: string[]; skipped: string[]; held: { provider: string; reason: string }[] };
+    selection: { outcome: 'none' | 'added' | 'replaced' | 'kept' | 'skipped' | 'added_missing'; leftOut: number };
+    files: { models: string; auth: string; settings: string };
+    /** Where each changed file's backup is, on the destination. */
+    backups: string[];
+    leftOut: { providers: { provider: string | null; reason: string }[]; selection: number };
+    reloaded: boolean;
+    refresh: { target: string; status: string; models?: number; code?: string; message?: string };
   }
 
   interface RemoteFolderListing {
@@ -101,6 +152,11 @@ declare global {
         disconnect(hostId: string): Promise<RailyardHost>;
         listDirectories(hostId: string, path?: string): Promise<RemoteFolderListing>;
         setAutoReconnect(hostId: string, enabled: boolean): Promise<RailyardHost>;
+        /** Reads both Pi setups and returns a secret-free plan. */
+        planPiSetupCopy(hostId: string, direction: PiSetupDirection): Promise<PiSetupPlan>;
+        /** Copies the checked providers. A checked "different" provider is replaced. */
+        applyPiSetupCopy(token: string, choices: { providers: string[]; selection?: PiSetupSelectionMode; confirmedBaseUrls?: string[] }): Promise<PiSetupResult>;
+        cancelPiSetupCopy(token: string): Promise<{ cancelled: boolean }>;
       };
       onEvent(callback: (event: PiEvent) => void): () => void;
     };

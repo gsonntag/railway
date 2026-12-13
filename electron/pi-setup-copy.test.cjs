@@ -311,3 +311,61 @@ test('pi-setup on a host rejects bad requests and refuses oversized ones', async
   const summary = await ssh.piSetup('summary', { nonce: 'a'.repeat(64) });
   assert.equal(summary.status, 'missing');
 });
+
+test('S4: the copy IPC handlers check every input and go through the workspace frame check', async () => {
+  const { createLocalHandlers, registerLocalHandlers } = require('./ipc-handlers.cjs');
+  const calls = [];
+  const hosts = {
+    planPiSetupCopy: async (...args) => { calls.push(['plan', ...args]); return { token: 't' }; },
+    applyPiSetupCopy: async (...args) => { calls.push(['apply', ...args]); return { ok: true }; },
+    cancelPiSetupCopy: (...args) => { calls.push(['cancel', ...args]); return { cancelled: true }; },
+  };
+  const handlers = createLocalHandlers({ hosts, store: null, chooseFolder: async () => null });
+  const plan = handlers['hosts:plan-pi-setup-copy'];
+  const apply = handlers['hosts:apply-pi-setup-copy'];
+  const cancel = handlers['hosts:cancel-pi-setup-copy'];
+  const hostId = '11111111-1111-4111-8111-111111111111';
+  const token = 'A'.repeat(31) + '_';
+
+  for (const [id, direction] of [['nope', 'to_host'], [hostId, 'sideways'], [hostId, undefined], [{}, 'to_host'], ['/home/me/.pi', 'from_host']]) {
+    await assert.rejects(plan(id, direction));
+  }
+  for (const bad of ['short', 'A'.repeat(33), `${'A'.repeat(31)}/`, 42, null]) {
+    await assert.rejects(apply(bad, { providers: [] }));
+    await assert.rejects(cancel(bad));
+  }
+  for (const choices of [
+    null, [], 'test', { providers: 'test' }, { providers: [1] }, { providers: ['../auth'] }, { providers: ['a b'] },
+    { providers: Array.from({ length: 201 }, (_, index) => `p${index}`) }, { providers: [], selection: 'merge' },
+    { providers: [], confirmedBaseUrls: 'azure' }, { providers: [], path: '/tmp/x' }, { selection: 'add' },
+    Object.assign(Object.create({ inherited: true }), { providers: [] }),
+  ]) await assert.rejects(apply(token, choices), undefined, JSON.stringify(choices));
+  assert.deepEqual(calls, []);
+
+  assert.deepEqual(await plan(hostId, 'from_host'), { token: 't' });
+  await apply(token, { providers: ['azure', 'test', 'azure'], selection: 'replace', confirmedBaseUrls: ['azure'] });
+  await apply(token, { providers: [] });
+  assert.deepEqual(await cancel(token), { cancelled: true });
+  assert.deepEqual(calls, [
+    ['plan', hostId, 'from_host'],
+    ['apply', token, { providers: ['azure', 'test'], selection: 'replace', confirmedBaseUrls: ['azure'] }],
+    ['apply', token, { providers: [], confirmedBaseUrls: [] }],
+    ['cancel', token],
+  ]);
+
+  // Registered like every other channel: a request from anywhere but the workspace frame is refused.
+  const registered = new Map();
+  registerLocalHandlers({ handle: (channel, listener) => registered.set(channel, listener) }, handlers, () => null);
+  for (const channel of ['hosts:plan-pi-setup-copy', 'hosts:apply-pi-setup-copy', 'hosts:cancel-pi-setup-copy']) {
+    await assert.rejects(registered.get(channel)({ sender: {}, senderFrame: { url: 'https://example.com/' } }, hostId, 'to_host'), /not available/u);
+  }
+  assert.equal(calls.length, 4);
+});
+
+test('S4: a host stopped at pi_signin or with no models tells the window why', async (t) => {
+  const { registry } = await setup(t, { env: { RAILYARD_FAKE_AUTH_FROM_FILES: '1' } });
+  const added = await registry.add('me@nosignin-code', 'Fresh');
+  assert.equal(added.status, 'attention');
+  assert.equal(added.code, 'pi_signin');
+  assert.equal(registry.list()[0].code, 'pi_signin');
+});

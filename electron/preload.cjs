@@ -19,6 +19,9 @@ const api = Object.freeze({
     disconnect: (hostId) => ipcRenderer.invoke('hosts:disconnect', hostId),
     listDirectories: (hostId, path) => ipcRenderer.invoke('hosts:list-directories', hostId, path),
     setAutoReconnect: (hostId, enabled) => ipcRenderer.invoke('hosts:set-auto-reconnect', hostId, enabled),
+    planPiSetupCopy: (hostId, direction) => ipcRenderer.invoke('hosts:plan-pi-setup-copy', hostId, direction),
+    applyPiSetupCopy: (token, choices) => ipcRenderer.invoke('hosts:apply-pi-setup-copy', token, choices),
+    cancelPiSetupCopy: (token) => ipcRenderer.invoke('hosts:cancel-pi-setup-copy', token),
   }),
   onEvent: (callback) => {
     if (typeof callback !== 'function') throw new TypeError('An event callback is required.');
