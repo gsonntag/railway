@@ -218,6 +218,17 @@ test('changes list with counts, expand to a diff with line numbers, and mark bin
   await app.click();
   await expect(body).toHaveCount(0);
   await expect(section(page, /^Branch vs origin\/main/u).getByRole('button', { name: /^src\/app\.ts/u })).toBeVisible();
+
+  // An untracked nested repository: marked, with its note in place of a diff.
+  const note = 'A nested git repository; committed as a link to its current commit.';
+  const listed = (await git(page)).diffs.uncommitted as GitDiff;
+  await setGit(page, { diffs: { ...(await git(page)).diffs, uncommitted: { ...listed, files: [...listed.files,
+    { status: 'added', kind: 'repository', path: 'vendor/lib', oldPath: null, additions: 0, deletions: 0, binary: false, hunks: [], truncated: false, omitted: false, note }] } } });
+  await diffPanel(page).getByRole('button', { name: 'Refresh diff' }).click();
+  const nested = uncommitted.getByRole('button', { name: 'vendor/lib, added, nested repository' });
+  await expect(nested).toContainText('Repository');
+  await nested.click();
+  await expect(uncommitted.getByRole('region', { name: 'Changes in vendor/lib' })).toHaveText(note);
 });
 
 test('commit with a typed message, then publish and push with their own labels', async ({ page }) => {

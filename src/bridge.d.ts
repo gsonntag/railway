@@ -214,6 +214,10 @@ declare global {
     truncated: boolean;
     /** Not shown: the whole response reached its size limit. */
     omitted: boolean;
+    /** 'repository': an untracked nested git repository, committed as a link (no hunks). */
+    kind?: 'repository';
+    /** One sentence about the entry, shown in place of its diff. */
+    note?: string;
   }
 
   interface GitCommitSummary {

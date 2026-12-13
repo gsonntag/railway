@@ -513,17 +513,32 @@ async function diffFiles(repo, revs, env) {
   return { files, truncated: notes.length > 0, notes };
 }
 
+const NESTED_NOTE = 'A nested git repository; committed as a link to its current commit.';
+
+/** An untracked nested repository: `git add -A` commits it as a gitlink, so it is listed too. */
+function nestedRepository(path) {
+  return { status: 'added', kind: 'repository', path, oldPath: null, oldMode: '000000', newMode: '160000', additions: 0, deletions: 0, binary: false, hunks: [], truncated: false, omitted: false, note: NESTED_NOTE };
+}
+
 /**
  * The working tree, untracked files included, against `from`. Untracked files are added with
  * intent-to-add to a temporary copy of the index (GIT_INDEX_FILE), so the real index is never
- * changed. Ignored files are left out.
+ * changed. Ignored files are left out. Untracked nested repositories (listed by git as "dir/")
+ * come last, as entries of kind 'repository' without hunks.
  */
 async function worktreeDiff(repo, from) {
   const others = await repo.git(['ls-files', '-z', '--others', '--exclude-standard']);
   if (others.code !== 0) throw failure(others);
   if (others.truncated) throw new GitError('too_large', 'There are too many untracked files to show.');
-  // Nested repositories are listed as "dir/"; they are not shown as files.
-  const untracked = text(others.stdout).split('\0').filter((path) => path && !path.endsWith('/'));
+  const paths = text(others.stdout).split('\0').filter(Boolean);
+  const untracked = paths.filter((path) => !path.endsWith('/'));
+  const nested = paths.filter((path) => path.endsWith('/')).map((path) => nestedRepository(path.slice(0, -1)));
+  const result = await worktreeFiles(repo, from, untracked);
+  result.files.push(...nested);
+  return result;
+}
+
+async function worktreeFiles(repo, from, untracked) {
   if (untracked.length === 0) return diffFiles(repo, [from]);
   const folder = mkdtempSync(join(tmpdir(), 'railyard-git-'));
   try {

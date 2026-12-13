@@ -449,14 +449,16 @@ function encodeKey(key: string) {
 const FileRow = memo(function FileRow({ id, file, shown, onToggle, onMore }: { id: string; file: GitDiffFile; shown: number; onToggle: () => void; onMore: () => void }) {
   const open = shown > 0;
   const name = file.oldPath ? `${file.oldPath} → ${file.path}` : file.path;
-  const counts = file.binary ? 'binary' : `${file.additions} added, ${file.deletions} removed`;
+  const repository = file.kind === 'repository';
+  const counts = repository ? 'nested repository' : file.binary ? 'binary' : `${file.additions} added, ${file.deletions} removed`;
   return <li className="diff-file-item">
     <button type="button" className="diff-file" aria-expanded={open} aria-controls={open ? id : undefined}
       aria-label={`${name}, ${file.status}, ${counts}`} title={name} onClick={onToggle}>
       {open ? <ChevronDown /> : <ChevronRight />}
       <span className={`diff-status is-${file.status}`} aria-hidden="true">{STATUS_LETTERS[file.status]}</span>
       <span className="diff-path">{name}</span>
-      {file.binary ? <span className="diff-binary">Binary</span>
+      {repository ? <span className="diff-binary">Repository</span>
+        : file.binary ? <span className="diff-binary">Binary</span>
         : <span className="diff-counts"><span className="is-add">+{file.additions}</span><span className="is-del">−{file.deletions}</span></span>}
     </button>
     {open && <FileBody id={id} file={file} shown={shown} onMore={onMore} />}
@@ -485,7 +487,8 @@ function FileBody({ id, file, shown, onMore }: { id: string; file: GitDiffFile; 
     }
   }
   return <div id={id} className="diff-file-body" role="region" aria-label={`Changes in ${file.path}`}>
-    {file.binary ? <p className="diff-file-note">Binary file, not shown.</p>
+    {file.note ? <p className="diff-file-note">{file.note}</p>
+      : file.binary ? <p className="diff-file-note">Binary file, not shown.</p>
       : !file.hunks.length ? <p className="diff-file-note">{file.omitted ? 'Not shown: the diff is larger than 4 MiB.' : 'No line changes to show.'}</p>
         : <div className="diff-lines" style={{ '--num': `${widest + 1}ch` } as CSSProperties}>{rows}</div>}
     {total > drawn && <button type="button" className="diff-more" onClick={onMore}>

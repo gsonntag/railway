@@ -222,7 +222,28 @@ test('a staged rename and a nested repository', async (t) => {
   f.run(work, 'init', '-q', join(work, 'nested'));
   f.write(work, 'nested/file.txt', 'x\n');
   const result = await git.diff(work, 'uncommitted', f.options);
-  assert.deepEqual(result.files.map(({ status, path, oldPath }) => ({ status, path, oldPath })), [{ status: 'renamed', path: 'renamed.txt', oldPath: 'old.txt' }]);
+  assert.deepEqual(result.files.map(({ status, path, oldPath }) => ({ status, path, oldPath })), [{ status: 'renamed', path: 'renamed.txt', oldPath: 'old.txt' }, { status: 'added', path: 'nested', oldPath: null }]);
+});
+
+test('an untracked nested repository is listed, and the commit adds it as a link', async (t) => {
+  const f = fixture(t);
+  const { work } = f.clone();
+  const lib = join(work, 'vendor', 'lib');
+  fs.mkdirSync(lib, { recursive: true });
+  f.run(lib, 'init', '-q');
+  f.write(lib, 'x.txt', 'x\n');
+  f.run(lib, 'add', '-A');
+  f.run(lib, 'commit', '-q', '-m', 'Nested');
+  const nestedHead = f.run(lib, 'rev-parse', 'HEAD').trim();
+  const expected = { status: 'added', kind: 'repository', path: 'vendor/lib', oldPath: null, additions: 0, deletions: 0, binary: false, hunks: [], note: 'A nested git repository; committed as a link to its current commit.' };
+  const pick = (file) => file && Object.fromEntries(Object.keys(expected).map((key) => [key, file[key]]));
+  for (const view of ['uncommitted', 'branch']) {
+    const result = await git.diff(work, view, f.options);
+    assert.deepEqual(pick(result.files.find((file) => file.path === 'vendor/lib')), expected, view);
+  }
+  assert.equal((await git.status(work, f.options)).changes, 1);
+  assert.equal((await git.commit(work, 'With a nested repository', f.options)).result, 'committed');
+  assert.equal(f.run(work, 'ls-tree', 'HEAD', 'vendor/lib').trim(), `160000 commit ${nestedHead}\tvendor/lib`);
 });
 
 test('unpushed and branch views without an upstream, then with one; detached HEAD', async (t) => {
