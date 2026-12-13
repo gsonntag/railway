@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { chmod, mkdir, mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
+const { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
@@ -184,4 +184,69 @@ test('preserves a message queue on cancellation and validates folders, identifie
   await fixture.server.close();
   assert.equal(fixture.server.sessions.size, 0);
   assert.equal(fixture.server.catalog, null);
+});
+
+async function readLog(path) {
+  try { return (await readFile(path, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)); }
+  catch { return []; }
+}
+
+const valueAfter = (args, flag) => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+
+test('saves session workers in Pi’s session store and keeps the catalog ephemeral', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'railyard-args-'));
+  const log = join(root, 'args.log');
+  const fixture = await setup({ env: { RAILYARD_FAKE_ARGS_LOG: log } });
+  const project = join(fixture.root, 'project');
+  await mkdir(project);
+  t.after(async () => { await fixture.server.close(); await fixture.cleanup(); await rm(root, { recursive: true, force: true }); });
+  await fixture.server.inspect();
+  const sessionId = '6f1c2d3e-0000-4000-8000-000000000001';
+  const modelId = 'test/test-model';
+  const { id: projectId } = await fixture.server.selectProject(project);
+  await fixture.server.startSession({ sessionId, projectId, modelId, thinkingLevel: 'low' });
+  await fixture.server.prompt({ sessionId, turnId: 'turn-1', message: 'Fix the greeting\nin the header', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-1');
+  await fixture.server.prompt({ sessionId, turnId: 'turn-2', message: 'Another thing', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-2');
+
+  const starts = (await readLog(log)).filter((entry) => entry.args?.includes('--mode'));
+  const [catalog, worker] = starts;
+  assert.equal(starts.length, 2);
+  assert.ok(catalog.args.includes('--no-session'));
+  assert.ok(!catalog.args.includes('--session-id'));
+  assert.equal(valueAfter(worker.args, '--session-id'), sessionId);
+  assert.ok(!worker.args.includes('--no-session'));
+  assert.equal(worker.cwd, await realpath(project));
+  for (const args of [catalog.args, worker.args]) {
+    for (const flag of ['--no-extensions', '--no-mcp', '--no-skills', '--no-prompt-templates']) assert.ok(args.includes(flag), flag);
+    assert.equal(valueAfter(args, '--tools'), 'read,bash,edit,write,grep,find,ls');
+    assert.equal(valueAfter(args, '--mode'), 'rpc');
+  }
+  const names = (await readLog(log)).filter((entry) => entry.sessionName).map((entry) => entry.sessionName);
+  assert.deepEqual(names, ['Fix the greeting'], 'the session is named once, after its first accepted prompt');
+});
+
+test('a new server reopens the same Pi session for the same ID and folder', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'railyard-resume-'));
+  const log = join(root, 'args.log');
+  const project = join(root, 'project');
+  await mkdir(project);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sessionId = 'resume-me-1';
+  const modelId = 'test/test-model';
+  for (const message of ['First message', 'Follow-up']) {
+    const fixture = await setup({ env: { RAILYARD_FAKE_ARGS_LOG: log } });
+    try {
+      await fixture.server.inspect();
+      const { id: projectId } = await fixture.server.selectProject(project);
+      await fixture.server.startSession({ sessionId, projectId, modelId, thinkingLevel: 'low' });
+      await fixture.server.prompt({ sessionId, turnId: `turn-${message.length}`, message, modelId, thinkingLevel: 'low' });
+      await waitFor(fixture.events, (event) => event.type === 'settled');
+    } finally { await fixture.server.close(); await fixture.cleanup(); }
+  }
+  const workers = (await readLog(log)).filter((entry) => entry.args?.includes('--session-id'));
+  assert.equal(workers.length, 2);
+  assert.deepEqual(workers.map((entry) => valueAfter(entry.args, '--session-id')), [sessionId, sessionId]);
+  assert.deepEqual(workers.map((entry) => entry.cwd), [await realpath(project), await realpath(project)]);
 });

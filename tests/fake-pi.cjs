@@ -1,8 +1,14 @@
 #!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
 const { appendFile } = require('node:fs/promises');
 const { join } = require('node:path');
 
 const args = process.argv.slice(2);
+// Tests read this log to check how Railyard started Pi and what it sent.
+function log(record) {
+  if (process.env.RAILYARD_FAKE_ARGS_LOG) appendFileSync(process.env.RAILYARD_FAKE_ARGS_LOG, `${JSON.stringify({ pid: process.pid, ...record })}\n`);
+}
+log({ args, cwd: process.cwd() });
 if (args[0] === '--version') {
   process.stdout.write(`${process.env.RAILYARD_FAKE_VERSION || '1.9.1'}\n`);
   process.exit(0);
@@ -22,6 +28,7 @@ try { if (process.env.RAILYARD_FAKE_MODELS) models = JSON.parse(process.env.RAIL
 const scopedModels = process.env.RAILYARD_FAKE_SCOPED?.split(',').map((id) => models.find((model) => model.id === id)).filter(Boolean) ?? [];
 const cycleModels = scopedModels.length ? scopedModels : models;
 let currentModel = cycleModels[0];
+let sessionName;
 function send(record) { process.stdout.write(`${JSON.stringify(record)}\n`); }
 function respond(request, data = {}) { send({ id: request.id, type: 'response', command: request.type, success: true, data }); }
 
@@ -42,7 +49,11 @@ async function handle(request) {
     case 'get_available_models':
       if (process.env.RAILYARD_FAKE_RPC === 'malformed') return process.stdout.write('not-json\n');
       return respond(request, { models });
-    case 'get_state': return respond(request, { model: currentModel });
+    case 'get_state': return respond(request, { model: currentModel, ...(sessionName ? { sessionName } : {}) });
+    case 'set_session_name':
+      sessionName = request.name;
+      log({ sessionName });
+      return respond(request);
     case 'cycle_model': {
       if (cycleModels.length <= 1) return respond(request, null);
       const index = cycleModels.findIndex((model) => model.provider === currentModel?.provider && model.id === currentModel?.id);

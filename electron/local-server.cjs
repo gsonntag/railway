@@ -10,15 +10,20 @@ const { randomUUID } = require('node:crypto');
 const execFileAsync = promisify(execFile);
 const MIN_PI_VERSION = [1, 9, 1];
 const TOOLS = 'read,bash,edit,write,grep,find,ls';
-const SESSION_ARGS = [
-  '--mode', 'rpc', '--no-session', '--no-extensions', '--no-mcp', '--no-skills',
+const BASE_ARGS = [
+  '--mode', 'rpc', '--no-extensions', '--no-mcp', '--no-skills',
   '--no-prompt-templates', '--tools', TOOLS,
 ];
+// The model catalog never saves a Pi session. Session workers save to Pi's
+// normal per-project session folder under the Railyard session ID.
+const CATALOG_ARGS = ['--no-session', ...BASE_ARGS];
+const workerArgs = (sessionId) => ['--session-id', sessionId, ...BASE_ARGS];
+const TITLE_LENGTH = 44;
 const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 const SAFE_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
 class PiRpc {
-  constructor(executable, cwd, env, onEvent = () => {}) {
+  constructor(executable, cwd, env, onEvent = () => {}, args = CATALOG_ARGS) {
     this.onEvent = onEvent;
     this.pending = new Map();
     this.sequence = 0;
@@ -26,7 +31,7 @@ class PiRpc {
     this.buffer = '';
     this.closed = false;
     this.closePromise = null;
-    this.process = spawn(executable, [...SESSION_ARGS], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    this.process = spawn(executable, [...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.process.stdout.on('data', (chunk) => this.read(chunk));
     // Pi's diagnostics can include user and provider data. Keep stderr drained but private.
     this.process.stderr.resume();
@@ -311,7 +316,7 @@ class LocalServer {
     const executable = this.catalog?.process.spawnfile || await findPi(this.executablePath, this.env.PATH);
     if (!executable) throw new Error('Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart Railyard.');
     if (this.closing) throw new Error('Railyard is closing.');
-    const worker = new PiRpc(executable, directory, this.env, (event) => this.handleEvent(sessionId, event));
+    const worker = new PiRpc(executable, directory, this.env, (event) => this.handleEvent(sessionId, event), workerArgs(sessionId));
     this.track(worker);
     try {
       const available = await worker.request('get_available_models');
@@ -324,8 +329,11 @@ class LocalServer {
       if (!Array.isArray(levels?.levels) || !levels.levels.includes(thinkingLevel)) {
         throw new Error('The selected thinking level is not supported by this model.');
       }
+      // A resumed Pi session keeps the name it was given on its first message.
+      const state = await worker.request('get_state').catch(() => null);
+      const named = typeof state?.sessionName === 'string' && state.sessionName.length > 0;
       if (this.cancelledStarts.delete(sessionId)) throw new Error('Pi session startup was stopped.');
-      this.sessions.set(sessionId, { worker, cwd: directory, activeTurn: null, hasPrompt: false, configuring: false, stopRequested: false, stopping: false, turnFailed: false, processFailed: false, authenticatedModels: new Set([modelId]) });
+      this.sessions.set(sessionId, { worker, cwd: directory, named, activeTurn: null, hasPrompt: false, configuring: false, stopRequested: false, stopping: false, turnFailed: false, processFailed: false, authenticatedModels: new Set([modelId]) });
       return { sessionId };
     } catch (error) {
       await worker.close();
@@ -374,6 +382,10 @@ class LocalServer {
 
       session.configuring = false;
       await session.worker.request('prompt', { message }, 15_000);
+      if (!session.named) {
+        session.named = true;
+        session.worker.request('set_session_name', { name: sessionTitle(message) }).catch(() => {});
+      }
       return { accepted: true };
     } catch (error) {
       if (session.activeTurn === turnId) {
@@ -483,6 +495,10 @@ function splitModelId(id) {
   return [id.slice(0, index), id.slice(index + 1)];
 }
 
+function sessionTitle(prompt) {
+  return prompt.trim().split('\n')[0].slice(0, TITLE_LENGTH) || 'New session';
+}
+
 function validateId(id, name) {
   if (typeof id !== 'string' || !/^[\w-]{1,80}$/u.test(id)) throw new Error(`Invalid ${name} identifier.`);
 }
@@ -537,4 +553,4 @@ function safeToolName(name) {
   return /^[a-zA-Z0-9_-]{1,32}$/u.test(name) ? name : 'tool';
 }
 
-module.exports = { LocalServer, PiRpc, buildPath, isSupportedVersion };
+module.exports = { LocalServer, PiRpc, CATALOG_ARGS, workerArgs, buildPath, isSupportedVersion, sessionTitle, validateId, canonicalDirectory };
