@@ -9,7 +9,7 @@
 //   oldnode*      Node.js 20                      nopi*      no Pi on PATH
 //   oldpi*        Pi 1.8.0                        nosignin*  Pi not signed in
 //   linger*       logind KillUserProcesses=yes and no linger
-// RAILYARD_FAKE_SSH_DOWN=<name,...> makes those hosts unreachable. RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads. RAILYARD_FAKE_SSH_PI is the Pi to install.
+// RAILYARD_FAKE_SSH_DOWN=<name,...> makes those hosts unreachable, as does a file $RAILYARD_FAKE_SSH_ROOT/down-<name> while it exists. RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads. RAILYARD_FAKE_SSH_PI is the Pi to install.
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const { join } = require('node:path');
@@ -32,7 +32,7 @@ const command = args.slice(index + 1).join(' ');
 if (!alias || !command) { process.stderr.write('fake ssh: a host and a remote command are required\n'); process.exit(255); }
 const name = alias.replace(/^[^@]*@/u, '');
 const fail = (message) => { process.stderr.write(`${message}\r\n`); process.exit(255); };
-if (name.startsWith('unreachable') || (process.env.RAILYARD_FAKE_SSH_DOWN ?? '').split(',').includes(name)) fail(`ssh: Could not resolve hostname ${name}: Name or service not known`);
+if (name.startsWith('unreachable') || (process.env.RAILYARD_FAKE_SSH_DOWN ?? '').split(',').includes(name) || fs.existsSync(join(root, `down-${name}`))) fail(`ssh: Could not resolve hostname ${name}: Name or service not known`);
 if (name.startsWith('refused')) fail(`${alias}: Permission denied (publickey).`);
 if (name.startsWith('hostkey')) fail(`No ED25519 host key is known for ${name} and you have requested strict checking.\r\nHost key verification failed.`);
 

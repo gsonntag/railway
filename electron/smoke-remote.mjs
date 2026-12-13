@@ -117,6 +117,25 @@ try {
   await expect.poll(async () => (await relayEvents(sessionId)).filter((record) => record.event.type === 'settled').at(-1)?.event.aborted).toBe(true);
   await expect.poll(async () => JSON.parse(await readFile(join(relayDir, 'sessions', sessionId, 'meta.json'), 'utf8')).state).toBe('stopped');
 
+  // An SSH drop mid-turn in a session created during this run: the turn finishes on the host
+  // while Railyard reconnects, and catch-up replaces the stale partial reply with the full one.
+  await message.fill('Drop the connection mid-turn');
+  await page.keyboard.press('Enter');
+  await expect(turnFor('Drop the connection mid-turn').locator('.response p')).toHaveText(/^Fake Pi/u);
+  const [sshChild] = sshChildren(app.process().pid);
+  assert.ok(sshChild, 'an ssh connection is open');
+  // The host stays unreachable until the turn has finished on it.
+  const downMark = join(root, 'down-remote-one');
+  await writeFile(downMark, '');
+  const settledAtDrop = (await relayEvents(sessionId)).filter((record) => record.event.type === 'settled').length;
+  process.kill(Number(sshChild.trim().split(/\s+/u)[0]), 'SIGKILL');
+  await expect(hostRow(page).getByRole('img', { name: /Disconnected|Connecting/u })).toBeVisible({ timeout: 10_000 });
+  await expect.poll(async () => (await relayEvents(sessionId)).filter((record) => record.event.type === 'settled').length, { timeout: 15_000 }).toBe(settledAtDrop + 1);
+  await rm(downMark);
+  await expect(turnFor('Drop the connection mid-turn').locator('.response p')).toHaveText(/^Fake Pi completed: Drop the connection mid-turn \(turn \d+\)$/u, { timeout: 20_000 });
+  await expect(turnFor('Drop the connection mid-turn').locator('.activity')).toContainText('Completed');
+  await expect(hostRow(page).getByRole('img', { name: 'Connected' })).toBeVisible({ timeout: 20_000 });
+
   // Criterion 2: quit during a remote turn. No prompt; the turn finishes on the host.
   await message.fill('Finish while Railyard is closed');
   await page.keyboard.press('Enter');
@@ -135,7 +154,7 @@ try {
   assert.deepEqual(sshChildren(app.process().pid), [], 'no ssh child process');
   await lastSeen.click();
   await expect(page.getByText('Pi was working on this when you left. Connecting to Remote one…')).toBeVisible();
-  await expect(page.getByText('Fake Pi completed: Finish while Railyard is closed (turn 3)')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText('Fake Pi completed: Finish while Railyard is closed (turn 4)')).toBeVisible({ timeout: 20_000 });
   await expect(page.locator('.turn').last().locator('.activity')).toContainText('Completed');
   await expect(page.getByText('Pi was working on this when you left.', { exact: false })).toHaveCount(0);
   await expect(lastSeen.getByRole('img', { name: 'Last seen working' })).toHaveCount(0);
@@ -144,7 +163,7 @@ try {
   // Criterion 3: the host is unreachable. The cached transcript stays, with an error and Retry.
   page = await launch({ RAILYARD_FAKE_SSH_DOWN: 'remote-one' });
   await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
-  await expect(page.getByText('Fake Pi completed: Finish while Railyard is closed (turn 3)')).toBeVisible();
+  await expect(page.getByText('Fake Pi completed: Finish while Railyard is closed (turn 4)')).toBeVisible();
   const banner = page.locator('.local-banner');
   await expect(banner).toContainText('Railyard could not reach dev@remote-one', { timeout: 15_000 });
   await expect(banner.getByRole('button', { name: 'Retry' })).toBeVisible();

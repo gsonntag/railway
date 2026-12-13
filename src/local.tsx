@@ -157,7 +157,8 @@ export function LocalApp() {
       });
       if (nextTurn) void runTurn(event.sessionId, nextTurn, true);
     };
-    if (event.replayed > 0 && session.saved !== false) {
+    // Replayed events went only to the cache, so reload from it, including for sessions started this run.
+    if (event.replayed > 0) {
       api.loadSession(event.sessionId).then(({ turns }) => finish(turns.map((turn) => restoredTurn(turn, true)))).catch(() => finish());
     } else finish();
   }
