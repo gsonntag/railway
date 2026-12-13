@@ -89,6 +89,11 @@ echo "result=ok"
 `;
 
 const CONNECT_COMMAND = '~/.railyard/relay/current/railyard-relay connect';
+// Followed by one of PI_SETUP_OPS. The request travels on stdin only.
+const PI_SETUP_COMMAND = '~/.railyard/relay/current/railyard-relay pi-setup';
+const PI_SETUP_OPS = new Set(['summary', 'export', 'apply']);
+const PI_SETUP_TIMEOUT_MS = 60_000;
+const PI_SETUP_MAX_OUTPUT = 4 * 1024 * 1024;
 
 function sshArgs(alias, remoteCommand, configFile) {
   return [...SSH_OPTIONS, ...(configFile ? ['-F', configFile] : []), '--', validateAlias(alias), remoteCommand];
@@ -160,19 +165,27 @@ class SshHost extends EventEmitter {
     this.hello = null;
   }
 
-  run(remoteCommand, input, timeout = CHECK_TIMEOUT_MS) {
+  // Runs one remote command with `input` on stdin. stdout is kept up to `maxStdout` bytes;
+  // `truncated` says whether there was more.
+  run(remoteCommand, input, timeout = CHECK_TIMEOUT_MS, maxStdout = 65_536) {
     return new Promise((resolve, reject) => {
       const child = spawn(this.sshPath, sshArgs(this.alias, remoteCommand, this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(this.env), windowsHide: true });
-      let stdout = '';
+      const chunks = [];
+      let size = 0;
+      let truncated = false;
       let stderr = '';
       const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new HostError(`${this.alias} did not answer in time. Check that "ssh ${this.alias}" works in a terminal, then retry.`, 'timeout')); }, timeout);
-      child.stdout.on('data', (chunk) => { if (stdout.length < 65_536) stdout += chunk; });
+      child.stdout.on('data', (chunk) => {
+        if (size + chunk.length > maxStdout) { truncated = true; chunk = chunk.subarray(0, Math.max(0, maxStdout - size)); }
+        size += chunk.length;
+        if (chunk.length) chunks.push(chunk);
+      });
       child.stderr.on('data', (chunk) => { if (stderr.length < 65_536) stderr += chunk; });
       child.on('error', () => { clearTimeout(timer); reject(new HostError('Railyard could not run ssh. Install OpenSSH on this computer, then retry.', 'no_ssh')); });
       child.on('close', (code) => {
         clearTimeout(timer);
         if (code === 255) reject(sshFailure(this.alias, stderr));
-        else resolve({ code, stdout });
+        else resolve({ code, stdout: Buffer.concat(chunks).toString('utf8'), truncated });
       });
       child.stdin.on('error', () => {});
       child.stdin.end(input);
@@ -199,6 +212,46 @@ class SshHost extends EventEmitter {
     if (result !== 'ok') throw new HostError(`Railyard could not install its relay on ${this.alias}. Check that your home folder there is writable, then retry.`, 'install');
     this.facts = { ...this.facts, relay: version };
     return { uploaded: true };
+  }
+
+  // Checks the host and installs the relay once per SshHost, without opening the relay
+  // connection, so it works while Pi on the host is not signed in or has no models.
+  prepareRelay() {
+    this.prepared ??= (async () => {
+      await this.check();
+      await this.install();
+    })().catch((error) => {
+      this.prepared = null;
+      throw error;
+    });
+    return this.prepared;
+  }
+
+  // Runs `railyard-relay pi-setup <op>` on the host with the same ssh options, alias check and
+  // minimal environment as connect(). The request, which may hold API keys, goes only on
+  // stdin; the reply is one JSON line on stdout. No relay daemon is needed. Returns the reply's
+  // `data`, unchecked: the caller checks it, since the host is not trusted.
+  async piSetup(op, request, timeout = PI_SETUP_TIMEOUT_MS) {
+    if (!PI_SETUP_OPS.has(op)) throw new HostError('Unknown Pi setup operation.', 'invalid_request');
+    await this.prepareRelay();
+    const { code, stdout, truncated } = await this.run(`${PI_SETUP_COMMAND} ${op}`, `${JSON.stringify(request)}\n`, timeout, PI_SETUP_MAX_OUTPUT);
+    if (truncated) throw invalidResponse('Pi setup reply');
+    let reply;
+    try { reply = JSON.parse(stdout.trim().split('\n').at(-1)); } catch {
+      throw code === 127
+        ? new HostError(`Railyard's relay is missing on ${this.alias}. Retry to install it again.`, 'relay_missing')
+        : invalidResponse('Pi setup reply');
+    }
+    if (!isRecord(reply) || typeof reply.ok !== 'boolean') throw invalidResponse('Pi setup reply');
+    if (!reply.ok) {
+      const message = typeof reply.error === 'string' ? reply.error.replace(/[^\x20-\x7e]/gu, '').slice(0, 500) : '';
+      const code = typeof reply.code === 'string' && /^[a-z_]{1,40}$/u.test(reply.code) ? reply.code : 'failed';
+      const error = new HostError(`Pi's setup on ${this.alias} could not be ${op === 'apply' ? 'changed' : 'read'}. ${message || 'See ~/.railyard/relay/relay.log there.'}`, 'pi_setup');
+      error.hostCode = code;
+      if (isRecord(reply.result)) error.result = reply.result;
+      throw error;
+    }
+    return reply.data;
   }
 
   // Check, install if needed, then open the relay connection and say hello.
@@ -376,4 +429,4 @@ function checkListing(value) {
   return { path: value.path, parent: value.parent, home: value.home, entries: [...value.entries] };
 }
 
-module.exports = { checkRuntime, checkAuthInfo, checkLevels, checkListing, SshHost, HostError, validateAlias, sshArgs, sshFailure, checkFacts, parseKeyValues, SSH_OPTIONS, CONNECT_COMMAND };
+module.exports = { checkRuntime, checkAuthInfo, checkLevels, checkListing, SshHost, HostError, validateAlias, sshArgs, sshFailure, checkFacts, parseKeyValues, SSH_OPTIONS, CONNECT_COMMAND, PI_SETUP_COMMAND };

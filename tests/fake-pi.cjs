@@ -13,20 +13,26 @@ if (args[0] === '--version') {
   process.stdout.write(`${process.env.RAILYARD_FAKE_VERSION || '1.9.1'}\n`);
   process.exit(0);
 }
-// With RAILYARD_FAKE_AUTH_FROM_FILES=1, `auth check --provider <p>` reads Pi's agent folder
-// ($PI_CODING_AGENT_DIR, else $HOME/.pi/agent) the way Pi does: an auth.json entry first,
-// then a literal models.json apiKey. Otherwise the check reports RAILYARD_FAKE_AUTH as before.
-const providerIndex = args.indexOf('--provider');
-if (args[0] === 'auth' && args[1] === 'check' && process.env.RAILYARD_FAKE_AUTH_FROM_FILES === '1' && providerIndex >= 0) {
-  const { readFileSync } = require('node:fs');
-  const provider = args[providerIndex + 1];
+// Pi's agent folder: $PI_CODING_AGENT_DIR, else $HOME/.pi/agent.
+function agentDir() {
   const configured = process.env.PI_CODING_AGENT_DIR;
   const home = process.env.HOME || '';
-  const dir = !configured ? join(home, '.pi', 'agent')
+  return !configured ? join(home, '.pi', 'agent')
     : configured === '~' ? home : configured.startsWith('~/') ? join(home, configured.slice(2)) : configured;
-  const read = (name) => {
-    try { return JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch (error) { return error.code === 'ENOENT' ? {} : null; }
-  };
+}
+function readAgentFile(name) {
+  try { return JSON.parse(require('node:fs').readFileSync(join(agentDir(), name), 'utf8')); } catch (error) { return error.code === 'ENOENT' ? {} : null; }
+}
+// With RAILYARD_FAKE_AUTH_FROM_FILES=1, `auth check --provider <p>` (or `--model <p>/<id>`) reads
+// Pi's agent folder the way Pi does: an auth.json entry first, then a literal models.json apiKey.
+// Otherwise the check reports RAILYARD_FAKE_AUTH as before.
+const providerIndex = args.indexOf('--provider');
+const modelIndex = args.indexOf('--model');
+const checkedProvider = providerIndex >= 0 ? args[providerIndex + 1]
+  : modelIndex >= 0 && String(args[modelIndex + 1]).includes('/') ? args[modelIndex + 1].slice(0, args[modelIndex + 1].indexOf('/')) : undefined;
+if (args[0] === 'auth' && args[1] === 'check' && process.env.RAILYARD_FAKE_AUTH_FROM_FILES === '1' && checkedProvider) {
+  const provider = checkedProvider;
+  const read = readAgentFile;
   // A usable key: not a !command, and every $NAME it reads is supplied by the credential's own `env`.
   const literal = (value, env = {}) => typeof value === 'string' && value !== '' && !value.startsWith('!')
     && [...value.replace(/\$[$!]/gu, '').matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)/gu)].every(([, name]) => typeof env[name] === 'string' && env[name]);
@@ -58,6 +64,16 @@ let aborting = false;
 let promptToken = 0; // An aborted turn's loop must not resume when the next prompt starts.
 let models = [{ id: 'test-model', name: 'Test Model', provider: 'test' }];
 try { if (process.env.RAILYARD_FAKE_MODELS) models = JSON.parse(process.env.RAILYARD_FAKE_MODELS); } catch {}
+// With RAILYARD_FAKE_MODELS_FROM_FILES=1, the custom providers' models in models.json are
+// available too, read once at start as Pi does.
+if (process.env.RAILYARD_FAKE_MODELS_FROM_FILES === '1') {
+  const providers = readAgentFile('models.json')?.providers ?? {};
+  for (const [provider, entry] of Object.entries(providers)) {
+    for (const model of Array.isArray(entry?.models) ? entry.models : []) {
+      if (typeof model?.id === 'string') models.push({ id: model.id, name: typeof model.name === 'string' ? model.name : model.id, provider });
+    }
+  }
+}
 const scopedModels = process.env.RAILYARD_FAKE_SCOPED?.split(',').map((id) => models.find((model) => model.id === id)).filter(Boolean) ?? [];
 const cycleModels = scopedModels.length ? scopedModels : models;
 let currentModel = cycleModels[0];

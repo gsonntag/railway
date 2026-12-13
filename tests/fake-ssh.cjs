@@ -9,7 +9,7 @@
 //   oldnode*      Node.js 20                      nopi*      no Pi on PATH
 //   oldpi*        Pi 1.8.0                        nosignin*  Pi not signed in
 //   linger*       logind KillUserProcesses=yes and no linger
-// RAILYARD_FAKE_SSH_DOWN=<name,...> makes those hosts unreachable, as does a file $RAILYARD_FAKE_SSH_ROOT/down-<name> while it exists. RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads. RAILYARD_FAKE_SSH_PI is the Pi to install.
+// RAILYARD_FAKE_SSH_DOWN=<name,...> makes those hosts unreachable, as does a file $RAILYARD_FAKE_SSH_ROOT/down-<name> while it exists. RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads; RAILYARD_FAKE_SSH_STDIN_LOG=1 records stdin. RAILYARD_FAKE_SSH_PI is the Pi to install.
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const { join } = require('node:path');
@@ -72,14 +72,24 @@ const env = {
   ...(name.startsWith('nosignin') ? { RAILYARD_FAKE_AUTH: 'not_ready' } : {}),
 };
 const corrupt = process.env.RAILYARD_FAKE_SSH_CORRUPT === '1' && command.includes('railyard-upload');
-const child = spawn('/bin/sh', ['-c', command], { cwd: home, env, stdio: [corrupt ? 'pipe' : 'inherit', 'inherit', 'inherit'], detached: true });
-if (corrupt) {
+// RAILYARD_FAKE_SSH_STDIN_LOG=1 appends what each command (but a relay upload) got on stdin to
+// $RAILYARD_FAKE_SSH_ROOT/ssh-stdin.log, so tests can check what crossed the connection.
+const captureStdin = process.env.RAILYARD_FAKE_SSH_STDIN_LOG === '1' && !command.includes('railyard-upload');
+const piped = corrupt || captureStdin;
+const child = spawn('/bin/sh', ['-c', command], { cwd: home, env, stdio: [piped ? 'pipe' : 'inherit', 'inherit', 'inherit'], detached: true });
+if (piped) {
   let first = true;
+  const captured = [];
+  child.stdin.on('error', () => {});
   process.stdin.on('data', (chunk) => {
-    if (first) { chunk = Buffer.from(chunk); chunk[chunk.length - 1] ^= 0xff; first = false; }
+    if (corrupt && first) { chunk = Buffer.from(chunk); chunk[chunk.length - 1] ^= 0xff; first = false; }
+    if (captureStdin) captured.push(chunk);
     child.stdin.write(chunk);
   });
-  process.stdin.on('end', () => child.stdin.end());
+  process.stdin.on('end', () => {
+    if (captureStdin) fs.appendFileSync(join(root, 'ssh-stdin.log'), `${JSON.stringify({ pid: process.pid, command, stdin: Buffer.concat(captured).toString('utf8') })}\n`);
+    child.stdin.end();
+  });
 }
 // Closing the connection ends the remote command, as sshd does.
 const hangUp = () => { try { process.kill(-child.pid, 'SIGHUP'); } catch {} try { process.kill(-child.pid, 'SIGKILL'); } catch {} process.exit(255); };

@@ -214,6 +214,7 @@ class RelayDaemon {
     switch (type) {
       case 'hello': return this.hello(client, requestId, params);
       case 'ping': return { pong: true };
+      case 'reload_pi': return this.reloadPi();
       case 'inspect': return this.inspect();
       case 'check_auth': await this.ensureCatalog(); return this.runner.checkAuth(params.modelId);
       case 'thinking_levels': await this.ensureCatalog(); return { levels: await this.runner.thinkingLevels(params.modelId) };
@@ -262,6 +263,20 @@ class RelayDaemon {
     const result = await this.runner.inspect();
     if (result.status !== 'ready') this.runner.inspectPromise = null;
     return result;
+  }
+
+  // The Pi setup changed: drop the catalog and stop every idle session's Pi, so the next
+  // request reads the new setup. Sessions that are working, or about to, are left alone and
+  // pick up the change when their Pi next starts.
+  async reloadPi() {
+    const idle = [...this.runner.sessions.keys()].filter((id) => !this.sessionState(id).busy && !this.runner.isWorking(id));
+    let stopped = 0;
+    for (const sessionId of idle) {
+      if (await this.runner.releaseSession(sessionId).catch(() => false)) stopped++;
+    }
+    await this.runner.resetCatalog();
+    this.log(`Pi setup changed; stopped ${stopped} idle Pi process${stopped === 1 ? '' : 'es'} and dropped the model catalog`);
+    return { stopped };
   }
 
   async startSession({ sessionId, cwd, modelId, thinkingLevel }) {

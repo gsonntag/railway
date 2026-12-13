@@ -147,6 +147,23 @@ class PiRunner {
     this.models = [];
     this.inspectPromise = null;
     this.catalogQueue = Promise.resolve();
+    this.catalogGeneration = 0;
+  }
+
+  // Forgets the cached model catalog and closes its Pi process, so the next inspect() starts
+  // Pi again and reads the current setup (after a Pi setup copy). Session processes are left
+  // alone. A catalog that a load running now is about to create is dropped too.
+  async resetCatalog() {
+    const generation = ++this.catalogGeneration;
+    const loading = this.inspectPromise;
+    this.inspectPromise = null;
+    await loading?.catch(() => {});
+    await this.withCatalog(async () => {
+      const catalog = this.catalog;
+      if (!catalog || catalog.generation >= generation) return;
+      this.catalog = null;
+      await catalog.close();
+    });
   }
 
   async inspect() {
@@ -179,6 +196,7 @@ class PiRunner {
 
     if (this.closing) throw new Error('Railyard is closing.');
     const catalog = new PiRpc(executable, homedir(), this.env);
+    catalog.generation = this.catalogGeneration;
     this.track(catalog);
     this.catalog = catalog;
     try {

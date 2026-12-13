@@ -9,6 +9,8 @@ const { join } = require('node:path');
 const { SshHost, HostError, validateAlias, checkRuntime, checkAuthInfo, checkLevels, checkListing } = require('./ssh-host.cjs');
 const { ID_PATTERN, turnFromStarted, settledStatus, settledState } = require('../relay/protocol.cjs');
 const { sessionTitle, validateId } = require('../runner/pi-runner.cjs');
+const { agentDir } = require('../runner/pi-setup.cjs');
+const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
 
 const HOSTS_VERSION = 1;
 const HOST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -53,6 +55,12 @@ class LocalHost {
   prompt(options) { return this.server.prompt(options); }
   stop(sessionId) { return this.server.stopSession(sessionId); }
   subscribe() { return Promise.resolve(); }
+  // After a Pi setup import: forget the cached model catalog and read Pi's again. Open
+  // sessions pick the change up when their Pi next starts.
+  async refreshSetup() {
+    await this.server.resetCatalog();
+    return this.server.inspect();
+  }
   close() { return this.server.close(); }
 }
 
@@ -173,7 +181,7 @@ class RemoteHost extends EventEmitter {
 }
 
 class HostRegistry {
-  constructor({ dir, localServer, store, relay = null, env = process.env, emit = () => {}, makeSsh = (options) => new SshHost(options), retryBaseMs, retryMaxMs, idleMs } = {}) {
+  constructor({ dir, localServer, store, relay = null, env = process.env, emit = () => {}, makeSsh = (options) => new SshHost(options), retryBaseMs, retryMaxMs, idleMs, localAgentDir } = {}) {
     this.path = join(dir, 'hosts.json');
     this.dir = dir;
     this.local = new LocalHost(localServer);
@@ -196,6 +204,9 @@ class HostRegistry {
     this.retryMax = retryMaxMs ?? envMs('RAILYARD_RECONNECT_MAX_MS', 60_000);
     this.idleMs = idleMs ?? envMs('RAILYARD_HOST_IDLE_MS', 10_000);
     this.closed = false;
+    // This computer's Pi agent folder, for Pi setup copies.
+    this.localAgentDir = localAgentDir ?? agentDir(env);
+    this.copies = new PiSetupCopies();
   }
 
   load() {
@@ -332,6 +343,59 @@ class HostRegistry {
   async thinkingLevels(hostId, modelId) {
     const host = this.host(hostId);
     return host === this.local ? host.thinkingLevels(modelId) : checkLevels(await host.request('thinking_levels', { modelId }));
+  }
+
+  // ---- Copying a Pi setup ------------------------------------------------------
+  // Only ever started by the user; nothing here runs on connect or reconnect. The renderer
+  // gets plans and results without secrets; exported items stay in this process.
+
+  // direction: 'to_host' (this computer → host) | 'from_host' (host → this computer).
+  // Returns a plan with an opaque `token` for applyPiSetupCopy (see electron/pi-setup-copy.cjs).
+  async planPiSetupCopy(hostId, direction) {
+    const host = this.remote(hostId);
+    if (!this.relay) throw new HostError('This copy of Railyard has no relay to install. Rebuild it with npm run build.', 'bundle');
+    const { id, label, alias } = host.record;
+    const ssh = this.makeSsh({ id, alias, relay: this.relay, env: this.env });
+    return this.copies.plan({ direction, host: { id, label, alias }, ends: { local: localEnd(this.localAgentDir), host: remoteEnd(ssh) } });
+  }
+
+  // choices: { providers: string[], selection?: 'add'|'replace'|'keep'|'skip', confirmedBaseUrls?: string[] }.
+  // Applies the copy, then checks Pi again where it landed: a host is reconnected (or
+  // re-verified over its open connection) so verifyPi runs; this computer drops its model
+  // catalog and inspects Pi again.
+  async applyPiSetupCopy(token, choices) {
+    const result = await this.copies.apply(token, choices);
+    return { ...result, refresh: await this.refreshAfterCopy(result) };
+  }
+
+  cancelPiSetupCopy(token) {
+    return this.copies.cancel(token);
+  }
+
+  async refreshAfterCopy({ direction, hostId }) {
+    if (direction === 'from_host') {
+      try {
+        const runtime = await this.local.refreshSetup();
+        return { target: LOCAL, status: runtime.status, models: runtime.models?.length ?? 0, ...(runtime.message ? { message: runtime.message } : {}) };
+      } catch (error) {
+        return { target: LOCAL, status: 'error', models: 0, message: error instanceof Error ? error.message : 'Railyard could not read Pi’s model list.' };
+      }
+    }
+    const host = this.hosts.get(hostId);
+    if (!host) return { target: hostId, status: 'removed' };
+    if (host.connected) {
+      // A working session keeps its connection: verify Pi again over it.
+      try {
+        host.runtime = await host.ssh.verifyPi();
+        host.setStatus('connected');
+        return { target: hostId, status: 'connected' };
+      } catch (error) {
+        return { target: hostId, status: 'attention', code: error?.code ?? 'failed', message: error instanceof HostError ? error.message : `Pi on ${host.record.label} could not be checked.` };
+      }
+    }
+    await host.connect().catch(() => {});
+    this.scheduleIdle(host);
+    return { target: hostId, status: host.status, ...(host.code ? { code: host.code } : {}), ...(host.message ? { message: host.message } : {}) };
   }
 
   // ---- Sessions ------------------------------------------------------------------

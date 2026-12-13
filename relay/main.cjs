@@ -1,5 +1,6 @@
 // railyard-relay: `connect` bridges an SSH session to the relay daemon, `daemon` runs the
-// daemon itself, `version` prints the bundle's version and protocol.
+// daemon itself, `version` prints the bundle's version and protocol, and `pi-setup` reads,
+// exports or applies this host's Pi setup (relay/pi-setup.cjs) without the daemon.
 const { PROTOCOL_VERSION } = require('./protocol.cjs');
 const { RELAY_VERSION } = require('./version.cjs');
 
@@ -11,6 +12,10 @@ async function main(argv, script) {
   }
   if (command === 'connect') {
     await require('./connect.cjs').connect({ script });
+    return;
+  }
+  if (command === 'pi-setup') {
+    await require('./pi-setup.cjs').main(argv.slice(1));
     return;
   }
   if (command === 'daemon') {
@@ -28,7 +33,7 @@ async function main(argv, script) {
     if (!(await daemon.start())) process.exit(0); // Another daemon already runs for this user.
     return;
   }
-  process.stderr.write('Usage: railyard-relay connect | daemon | version\n');
+  process.stderr.write('Usage: railyard-relay connect | daemon | pi-setup | version\n');
   process.exitCode = 2;
 }
 

@@ -11,7 +11,7 @@
     "desktop": "npm run build && electron .",
     "typecheck": "tsc --noEmit",
     "test": "npm run test:server && tsx --test tests/state.test.ts",
-    "test:server": "node --test runner/pi-runner.test.cjs runner/pi-setup.test.cjs relay/relay.test.cjs relay/background.test.cjs electron/ssh-host.test.cjs electron/hosts.test.cjs electron/local-server.test.cjs electron/session-store.test.cjs electron/forge-allowlist.test.cjs",
+    "test:server": "node --test runner/pi-runner.test.cjs runner/pi-setup.test.cjs relay/relay.test.cjs relay/background.test.cjs electron/ssh-host.test.cjs electron/hosts.test.cjs electron/pi-setup-copy.test.cjs electron/local-server.test.cjs electron/session-store.test.cjs electron/forge-allowlist.test.cjs",
     "test:browser": "playwright test",
     "build": "npm run build:relay && vite build",
     "build:relay": "node scripts/build-relay.cjs",

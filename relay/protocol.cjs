@@ -46,6 +46,9 @@ const REQUESTS = {
   subscribe: { sessionId: id, afterSeq: (value) => Number.isSafeInteger(value) && value >= 0 },
   unsubscribe: { sessionId: id },
   ping: {},
+  // The Pi setup on this host changed (railyard-relay pi-setup apply): stop idle Pi processes
+  // and drop the model catalog, so the next prompt reads the new setup.
+  reload_pi: {},
 };
 const REQUIRED = { hello: ['protocol'], check_auth: ['modelId'], thinking_levels: ['modelId'], start_session: ['sessionId', 'modelId', 'thinkingLevel'], prompt: ['sessionId', 'turnId', 'message', 'modelId', 'thinkingLevel'], stop: ['sessionId'], subscribe: ['sessionId', 'afterSeq'], unsubscribe: ['sessionId'] };
 
