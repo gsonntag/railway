@@ -17,7 +17,7 @@ const { join } = require('node:path');
 const args = process.argv.slice(2);
 const root = process.env.RAILYARD_FAKE_SSH_ROOT;
 if (!root) { process.stderr.write('fake ssh: RAILYARD_FAKE_SSH_ROOT is not set\n'); process.exit(255); }
-fs.appendFileSync(join(root, 'ssh-args.log'), `${JSON.stringify({ pid: process.pid, args })}\n`);
+fs.appendFileSync(join(root, 'ssh-args.log'), `${JSON.stringify({ pid: process.pid, args, envNames: Object.keys(process.env).sort() })}\n`);
 
 const WITH_VALUE = new Set(['-o', '-F', '-p', '-i', '-l', '-J', '-E', '-b', '-c', '-m', '-L', '-R', '-D', '-W']);
 let index = 0;

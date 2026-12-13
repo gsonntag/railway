@@ -11,7 +11,17 @@ const { isSupportedVersion } = require('../runner/pi-runner.cjs');
 const ALIAS_PATTERN = /^[A-Za-z0-9._@:-]{1,253}$/u;
 // No agent, X11 or port forwarding, whatever ~/.ssh/config says: the host gets nothing of this computer's.
 const SSH_OPTIONS = ['-T', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=20',
-  '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes'];
+  '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
+  // The first SetEnv wins, so one harmless value here overrides any SetEnv in ssh_config.
+  '-o', 'SetEnv=RAILYARD=1'];
+
+// ssh gets only what it needs to sign in. SendEnv in ssh_config cannot be cleared from the
+// command line, but it can only send variables that exist, so local credentials such as
+// provider API keys never reach the host.
+const SSH_ENV_NAMES = new Set(['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'SSH_AUTH_SOCK', 'KRB5CCNAME', 'XDG_RUNTIME_DIR']);
+function sshEnv(env) {
+  return Object.fromEntries(Object.entries(env ?? {}).filter(([name]) => SSH_ENV_NAMES.has(name) || name.startsWith('RAILYARD_')));
+}
 const MIN_NODE = [22, 13, 0];
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const CHECK_TIMEOUT_MS = 45_000;
@@ -152,7 +162,7 @@ class SshHost extends EventEmitter {
 
   run(remoteCommand, input, timeout = CHECK_TIMEOUT_MS) {
     return new Promise((resolve, reject) => {
-      const child = spawn(this.sshPath, sshArgs(this.alias, remoteCommand, this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: this.env, windowsHide: true });
+      const child = spawn(this.sshPath, sshArgs(this.alias, remoteCommand, this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(this.env), windowsHide: true });
       let stdout = '';
       let stderr = '';
       const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new HostError(`${this.alias} did not answer in time. Check that "ssh ${this.alias}" works in a terminal, then retry.`, 'timeout')); }, timeout);
@@ -236,7 +246,7 @@ class SshHost extends EventEmitter {
 
   open() {
     this.close();
-    const child = spawn(this.sshPath, sshArgs(this.alias, CONNECT_COMMAND, this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: this.env, windowsHide: true });
+    const child = spawn(this.sshPath, sshArgs(this.alias, CONNECT_COMMAND, this.configFile), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(this.env), windowsHide: true });
     let stderr = '';
     child.stderr.on('data', (chunk) => { if (stderr.length < 65_536) stderr += chunk; });
     child.stdin.on('error', () => {});

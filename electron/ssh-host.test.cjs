@@ -36,7 +36,7 @@ test('R4.1: adding a fresh host installs the relay and reaches ready, with exact
   const calls = fixture.sshCalls();
   for (const args of calls) {
     assert.deepEqual(args.slice(0, SSH_OPTIONS.length), ['-T', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=20',
-      '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes']);
+      '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes', '-o', 'SetEnv=RAILYARD=1']);
     assert.deepEqual(args.slice(SSH_OPTIONS.length, SSH_OPTIONS.length + 2), ['--', 'dev@fresh-box'], 'the alias follows --, as one argument');
     assert.equal(args.length, SSH_OPTIONS.length + 3, 'one fixed remote command');
   }
@@ -161,4 +161,18 @@ test('R4.6: an alias with shell metacharacters is rejected before ssh runs', asy
   }
   assert.deepEqual(fixture.sshCalls(), [], 'ssh never ran');
   for (const alias of ['dev-box', 'me@example.com', 'build.internal', 'me@10.0.0.2', 'me@::1']) assert.equal(validateAlias(alias), alias);
+});
+
+test('ssh runs with a minimal environment, so SendEnv in ssh_config has nothing to send', async (t) => {
+  const fixture = await makeSshFixture({ ANTHROPIC_API_KEY: 'sk-local-secret', AWS_SECRET_ACCESS_KEY: 'local-secret', SSH_AUTH_SOCK: '/tmp/agent.sock' });
+  t.after(fixture.cleanup);
+  const host = new SshHost({ id: 'env', alias: 'dev@env-box', relay: fixture.relay, env: fixture.env });
+  t.after(() => host.close());
+  await host.connect();
+  const logged = fs.readFileSync(join(fixture.root, 'ssh-args.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.ok(logged.length > 0);
+  for (const { envNames } of logged) {
+    assert.ok(!envNames.includes('ANTHROPIC_API_KEY') && !envNames.includes('AWS_SECRET_ACCESS_KEY'), 'local credentials are not in ssh’s environment');
+    assert.ok(envNames.includes('SSH_AUTH_SOCK') && envNames.includes('HOME') && envNames.includes('PATH'), 'what ssh needs to sign in is kept');
+  }
 });
