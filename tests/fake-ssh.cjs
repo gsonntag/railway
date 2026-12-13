@@ -43,6 +43,10 @@ fs.mkdirSync(home, { recursive: true, mode: 0o700 });
 fs.mkdirSync(bin, { recursive: true });
 const link = (target, file) => { try { fs.symlinkSync(target, join(bin, file)); } catch {} };
 // Basic tools only, so a host without Node really has none (this machine has /usr/bin/node).
+// A linger host is Linux (logind is checked only there), even when the tests run on macOS.
+if (name.startsWith('linger') && !fs.existsSync(join(bin, 'uname'))) {
+  fs.writeFileSync(join(bin, 'uname'), '#!/bin/sh\nif [ "$1" = -s ]; then echo Linux; else exec /usr/bin/uname "$@"; fi\n', { mode: 0o755 });
+}
 for (const tool of ['sh', 'cat', 'mkdir', 'mv', 'rm', 'ln', 'chmod', 'uname', 'head', 'id', 'dirname', 'env', 'sleep', 'kill', 'printf', 'echo', 'test', 'ls']) {
   for (const dir of ['/usr/bin', '/bin']) if (fs.existsSync(join(dir, tool))) { link(join(dir, tool), tool); break; }
 }

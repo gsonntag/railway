@@ -15,8 +15,10 @@ function processInfo(pid) {
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
     return { session: Number(fields[3]), tty: Number(fields[4]) };
   }
-  const [session, tty] = execFileSync('ps', ['-o', 'sess=,tty=', '-p', String(pid)], { encoding: 'utf8' }).trim().split(/\s+/u);
-  return { session: Number(session), tty: tty === '??' ? 0 : tty };
+  // macOS ps reports 0 as every process's session ID, so use the STAT flag "s" (session
+  // leader) instead: a leader's session ID is its own PID; otherwise compare process groups.
+  const [stat, pgid, tty] = execFileSync('ps', ['-o', 'stat=,pgid=,tty=', '-p', String(pid)], { encoding: 'utf8' }).trim().split(/\s+/u);
+  return { session: stat.includes('s') ? pid : `group ${pgid}`, tty: tty === '??' ? 0 : tty };
 }
 
 test('connect starts the daemon fully detached, with its output in relay.log', async (t) => {

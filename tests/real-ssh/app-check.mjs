@@ -46,7 +46,7 @@ try {
   await page.getByLabel('Host label').fill('Container');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   const hostRow = page.getByRole('region', { name: 'Hosts' }).getByRole('button', { name: /Container/u });
-  await expect(hostRow.getByRole('img', { name: 'Connected' })).toBeVisible({ timeout: 30_000 });
+  await expect(hostRow.getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 30_000 });
   results.installed = remote('readlink ~/.railyard/relay/current').trim();
   // Long, streamed fake-Pi turns for this check: restart the relay with them (ssh forwards no environment).
   remote('kill $(cat ~/.railyard/relay/relay.pid); sleep 0.5; RAILYARD_FAKE_DELAY_MS=6000 RAILYARD_FAKE_CHUNKS=6 RAILYARD_FAKE_SESSION_FILES=1 setsid -f ~/.railyard/relay/current/railyard-relay daemon </dev/null >/dev/null 2>&1; sleep 0.5');

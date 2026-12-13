@@ -129,6 +129,9 @@ test('R4.5: each failure gives its own message and never raw ssh output', async 
     unreachable: 'unreachable', 'refused-key': 'auth', 'hostkey-new': 'host_key', nonode: 'node_missing', oldnode: 'node_old',
     nopi: 'pi_missing', oldpi: 'pi_old', nosignin: 'pi_signin', linger: 'linger',
   };
+  // The host check always adds Homebrew's and /usr/local's bin folders to PATH, so a fake
+  // host on a machine with Node in one of them (a Mac with Homebrew) cannot lack Node.
+  if (['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((path) => fs.existsSync(path))) delete cases.nonode;
   const messages = new Map();
   for (const [alias, code] of Object.entries(cases)) {
     const ssh = host(fixture, `me@${alias}`);

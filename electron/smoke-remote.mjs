@@ -71,7 +71,7 @@ try {
   await page.getByLabel('SSH host').fill('dev@remote-one');
   await page.getByLabel('Host label').fill('Remote one');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
-  await expect(hostRow(page).getByRole('img', { name: 'Connected' })).toBeVisible({ timeout: 20_000 });
+  await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
   assert.ok((await stat(join(relayDir, 'current'))).isDirectory(), 'the relay was installed');
   await mkdir(join(hostHome, 'work', 'nested'), { recursive: true });
 
@@ -183,7 +183,7 @@ try {
   const savedHosts = JSON.parse(await readFile(hostsFile, 'utf8'));
   assert.equal(savedHosts.hosts[0].autoReconnect, true);
   await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
-  await expect(hostRow(page).getByRole('img', { name: 'Connected' })).toBeVisible({ timeout: 20_000 });
+  await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Catch up without opening');
   await page.keyboard.press('Enter');
   await expect(page.locator('.turn', { hasText: 'Catch up without opening' }).locator('.response p')).toHaveText(/^Fake Pi/u, { timeout: 15_000 });
