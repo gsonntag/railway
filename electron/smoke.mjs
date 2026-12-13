@@ -11,7 +11,8 @@ const executablePath = platform === 'darwin'
   ? join(packaged, 'Railyard.app', 'Contents', 'MacOS', 'Railyard')
   : join(packaged, 'Railyard');
 await access(executablePath);
-const root = await mkdtemp(join(tmpdir(), 'railyard-app-'));
+// Resolve symlinks (macOS /var is /private/var) so paths match what Electron reports.
+const root = await realpath(await mkdtemp(join(tmpdir(), 'railyard-app-')));
 const profile = join(root, 'profile');
 const fakePi = join(root, 'pi');
 const firstProject = join(root, 'first-project');
