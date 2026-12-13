@@ -12,6 +12,7 @@ const { RELAY_VERSION } = require('./version.cjs');
 const { loginPolicy } = require('./system.cjs');
 
 const MINUTE = 60_000;
+const LOCK_START_GRACE_MS = 10_000;
 const envMs = (name, fallback) => {
   const value = Number(process.env[name]);
   return Number.isFinite(value) && value > 0 ? value : fallback;
@@ -61,7 +62,7 @@ class RelayDaemon {
 
   async start() {
     secureFolder(this.paths.dir);
-    if (!this.acquireLock()) return false;
+    if (!(await this.acquireLock())) return false;
     process.umask(0o077);
     try {
       this.recover();
@@ -81,9 +82,11 @@ class RelayDaemon {
     return true;
   }
 
-  // One daemon per user: relay.pid is created exclusively. A lock left by a dead process is replaced.
-  acquireLock() {
-    for (let attempt = 0; attempt < 2; attempt++) {
+  // One daemon per user: relay.pid is created exclusively. A pid can be reused by an unrelated
+  // process after a crash or reboot, so the lock counts as held only while relay.sock answers,
+  // or while the lock is young enough that its daemon may still be starting.
+  async acquireLock() {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const fd = fs.openSync(this.paths.lock, 'wx', 0o600);
         fs.writeSync(fd, `${process.pid}\n`);
@@ -92,10 +95,18 @@ class RelayDaemon {
         return true;
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        const pid = Number(fs.readFileSync(this.paths.lock, 'utf8').trim());
-        if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid)) return false;
-        fs.rmSync(this.paths.lock, { force: true });
       }
+      let stat;
+      try { stat = fs.statSync(this.paths.lock); } catch { continue; } // removed meanwhile: try again
+      if (await socketAnswers(this.paths.socket)) return false;
+      let pid = 0;
+      try { pid = Number(fs.readFileSync(this.paths.lock, 'utf8').trim()); } catch {}
+      const starting = Date.now() - stat.mtimeMs < LOCK_START_GRACE_MS && Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid);
+      if (starting) return false;
+      try {
+        // Remove only the lock that was judged stale, not one another daemon just created.
+        if (fs.statSync(this.paths.lock).ino === stat.ino) fs.rmSync(this.paths.lock, { force: true });
+      } catch {}
     }
     return false;
   }
@@ -396,6 +407,18 @@ class RelayDaemon {
     await this.runner.close().catch(() => {});
     this.onExit(0);
   }
+}
+
+// True when something accepts connections on the socket. Only a missing socket or a refused
+// connection means no daemon; a slow answer is treated as a running daemon.
+function socketAnswers(path) {
+  return new Promise((resolve) => {
+    const socket = net.connect(path);
+    const done = (answer) => { clearTimeout(timer); socket.destroy(); resolve(answer); };
+    const timer = setTimeout(() => done(true), 2_000);
+    socket.once('connect', () => done(true));
+    socket.once('error', (error) => done(!['ENOENT', 'ECONNREFUSED', 'ENOTSOCK'].includes(error.code)));
+  });
 }
 
 function alive(pid) {

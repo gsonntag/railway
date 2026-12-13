@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { execFileSync, spawnSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
@@ -143,6 +143,30 @@ test('R2.4: killing the daemon mid-turn and starting it again marks the session 
   assert.equal(log.at(-2).event.interrupted, true);
   assert.deepEqual(log.at(-1).event, { type: 'state', state: 'interrupted' });
   assert.equal(turnsFromEvents(log.map((record) => record.event))[0].status, 'stopped');
+});
+
+test('a stale relay.pid naming a live unrelated process does not block startup', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const relayDir = join(fixture.home, '.railyard', 'relay');
+  fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(join(fixture.home, '.railyard'), 0o700);
+  // The pid of a crashed daemon now belongs to some other live process.
+  const other = spawn('sleep', ['60'], { stdio: 'ignore' });
+  t.after(() => other.kill('SIGKILL'));
+  const lock = join(relayDir, 'relay.pid');
+  fs.writeFileSync(lock, `${other.pid}\n`, { mode: 0o600 });
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, old, old);
+  const connection = await connectLocal(fixture, { env: { RAILYARD_RELAY_START_TIMEOUT_MS: '4000' } });
+  t.after(connection.close);
+  assert.notEqual(connection.hello.pid, other.pid);
+  assert.equal(daemonPid(fixture.home), connection.hello.pid);
+
+  // A lock whose socket answers is a running daemon: a second start leaves it alone.
+  const second = await connectLocal(fixture);
+  t.after(second.close);
+  assert.equal(second.hello.pid, connection.hello.pid);
 });
 
 test('R2.5: the daemon exits after its idle timeout, but not while a session is working', async (t) => {
