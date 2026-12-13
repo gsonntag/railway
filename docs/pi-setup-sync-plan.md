@@ -284,6 +284,21 @@ Paths are in the `@earendil-works/pi-coding-agent` 1.9.1 package, except `pi-ai/
 - The sign-in command's Copy button falls back to `execCommand`, so no clipboard permission was changed.
 - The result lists what was copied, kept and skipped, the models, and the backups with their full paths on the destination.
 
+### Review fixes
+
+A reviewer subagent read the finished S1 to S5 work. Its confirmed findings were fixed, each with a test that fails without the fix:
+
+1. **An import wrote providers the user didn't choose** (b9d4fba). Main now passes on only the chosen providers, and only the selection the user asked for. A provider that is new on the destination and sends its key to a new URL is held like any other `baseUrl` change.
+2. **A merged `models.json` that Pi would reject was written** (3ef8d79). Before writing, Railyard runs `pi --list-models` on the merged file in a private temporary folder, and refuses the copy if Pi reports a schema error. Checked with real Pi 1.9.1.
+3. **The copied selection lost the destination's own providers** (c257740). The export now keeps selection entries for providers the destination already has. An unchecked new provider still stays out.
+4. **`PI_CODING_AGENT_DIR=file://…` was read as a relative path** (5ce1ea5). It is now converted like Pi's `normalizePath` does.
+
+Also fixed:
+- **Base URLs in the dialog hide credentials** (e210ef1). A user name, password, query or fragment is shown as `…`. This was a "plausible" finding; it was fixed because it is the safer choice. The full URLs are still what is compared.
+- **Lock race in the relay** (c34e601). This came from the remote-hosts work and showed up under the full gate's load. A daemon holding the takeover deleted `relay.pid` even when its second look found the file missing, so it could delete a lock a rival daemon had just created. Now it deletes the lock only if the file is still there, still stale, and the same file it checked.
+
+Plausible findings that were not fixed: none besides the base URL one above.
+
 ### Not run
 
 - A real prompt on a host after copying a real API key. No real key was available, so the container check used a marker key and stopped at `pi auth check` and `connected`.
