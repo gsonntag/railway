@@ -50,6 +50,8 @@
 //   shellfail*    ~/.bashrc exits with status 3
 // H6 explain-only cases:
 //   foreign-owner* ~/.railyard and ~/.railyard/relay belong to "another user" (its id -u says 4242)
+//   nonode-foreign* no Node.js, and id -u says 4242, so the folders Railyard would install
+//                 Node.js in look like another user's
 //   relaystuck*   the relay daemon can't start: ~/.railyard/relay/relay.sock is a folder
 //   nopi-nospace* Node.js but no Pi, and 10 MB free     nonode-riscv*  a riscv64 CPU, no Node.js
 // Sign-in (H5):
@@ -221,7 +223,8 @@ const script = (path, text) => { if (!fs.existsSync(path)) { fs.mkdirSync(join(p
 if ((name.startsWith('foreign-owner') || name.startsWith('relaystuck')) && !fs.existsSync(join(home, '.railyard'))) {
   fs.mkdirSync(join(home, '.railyard', 'relay', ...(name.startsWith('relaystuck') ? ['relay.sock'] : [])), { recursive: true, mode: 0o700 });
 }
-if (name.startsWith('foreign-owner')) script(join(bin, 'id'), '#!/bin/sh\nif [ "$1" = -u ]; then echo 4242; else exec /usr/bin/id "$@"; fi\n');
+// nonode-foreign*: no Node.js, and every folder looks like another user's (id -u says 4242).
+if (name.startsWith('foreign-owner') || name.startsWith('nonode-foreign')) script(join(bin, 'id'), '#!/bin/sh\nif [ "$1" = -u ]; then echo 4242; else exec /usr/bin/id "$@"; fi\n');
 const shellHost = /^shell(?:env|noise|hang|fail)/u.exec(name)?.[0];
 if (shellHost && !fs.existsSync(join(home, '.bashrc'))) {
   const noise = shellHost === 'shellenv' ? '' : 'echo "Welcome to the fake host"\nprintf "__RAILYARD_ENV_0123456789abcdef__ not a marker\\n"\n';

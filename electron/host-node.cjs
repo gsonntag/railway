@@ -80,16 +80,27 @@ for f in /lib/ld-musl-*; do [ -e "$f" ] && echo "libc=musl"; break; done
 r=; for d in "$HOME"/.railyard/node/v*; do [ -d "$d" ] && r="$r \${d##*/}"; done; echo "railyardNodes=$r"
 `;
 
+// Shell, one line (it also goes inside `sh -c '...'`), with no single quote: `railyard_dir
+// <folder> <name>` makes sure one of Railyard's folders under $HOME (name: .railyard,
+// .railyard/node or .railyard/pi) is a real folder this user owns, creating it owner-only when
+// it is missing. Otherwise nothing is written: it prints result=unsafe, unsafe=<link|notdir|
+// foreign> and unsafeDir=<name> and ends the script (result=failed when it can't be created).
+const RAILYARD_DIR_GUARD = 'railyard_dir() { if [ ! -e "$1" ] && [ ! -L "$1" ]; then mkdir -m 700 "$1" 2>/dev/null || { echo "result=failed"; exit 0; }; fi; '
+  + 'if [ -L "$1" ]; then k=link; elif [ ! -d "$1" ]; then k=notdir; else set -f; set -- "$1" "$2" $(ls -ldn "$1" 2>/dev/null); set +f; '
+  + '[ "$5" = "$(id -u)" ] && return 0; k=foreign; fi; echo "result=unsafe"; echo "unsafe=$k"; echo "unsafeDir=$2"; exit 0; }';
+
 // Sent on stdin to `sh -s -- <mode> <version> <archive> <sha256> <url> [old versions...]`.
 // mode "download": fetch the archive on the host. mode "uploaded": this computer has uploaded
 // it already. Checks the SHA-256 (deleting the archive on a mismatch), unpacks it next to the
 // others, checks that its node runs and prints the pinned version, moves it into place and
-// removes the old versions named. Prints result=<ok|nodl|download|checksum|unpack|broken|failed>.
+// removes the old versions named. Prints result=<ok|nodl|download|checksum|unpack|broken|failed|unsafe>.
 const NODE_INSTALL_SCRIPT = `
 umask 077
 mode=$1; version=$2; file=$3; expected=$4; url=$5; shift 5
 base="$HOME/.railyard/node"; archive="$base/.$file.partial"; tmp="$base/.unpack-$version-$$"
-mkdir -p "$base" || { echo "result=failed"; exit 0; }
+${RAILYARD_DIR_GUARD}
+railyard_dir "$HOME/.railyard" .railyard
+railyard_dir "$base" .railyard/node
 chmod 700 "$HOME/.railyard" "$base" 2>/dev/null
 rm -rf "$base"/.unpack-*
 if [ "$mode" = download ]; then
@@ -123,8 +134,8 @@ echo "path=$base/$version/bin/node"
 `;
 
 // Run as `sh -c '<this>' railyard-node-upload <archive>`: writes the uploaded archive where the
-// install script expects it.
-const NODE_UPLOAD_COMMAND = `sh -c 'umask 077 && mkdir -p "$HOME/.railyard/node" && chmod 700 "$HOME/.railyard" "$HOME/.railyard/node" && cat > "$HOME/.railyard/node/.$1.partial"' railyard-node-upload`;
+// install script expects it, after the same folder checks (result=unsafe and nothing read).
+const NODE_UPLOAD_COMMAND = `sh -c 'umask 077; ${RAILYARD_DIR_GUARD}; railyard_dir "$HOME/.railyard" .railyard; railyard_dir "$HOME/.railyard/node" .railyard/node; chmod 700 "$HOME/.railyard" "$HOME/.railyard/node" && cat > "$HOME/.railyard/node/.$1.partial"' railyard-node-upload`;
 
 function parseVersion(value) {
   const match = /^v?(\d+)\.(\d+)\.(\d+)/u.exec(value ?? '');
@@ -324,6 +335,7 @@ function relayCommand(nodePath, extraPath, args, piPath = null) {
 }
 
 module.exports = {
+  RAILYARD_DIR_GUARD,
   NODE_RELEASE, NODE_CHECK_SCRIPT, NODE_INSTALL_SCRIPT, NODE_UPLOAD_COMMAND, NODE_INSTALL_TIMEOUT_MS, NODE_SPACE_NEEDED_KB, MIN_NODE,
   nodeRelease, selectNode, nodeInstallPlan, checkNodeBuild, localArchive, describeNode, relayCommand, validNodePath, parseVersion, compareVersions, VERSION_PATTERN,
 };

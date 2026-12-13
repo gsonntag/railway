@@ -370,3 +370,45 @@ test('H3.5: ~/.pi is never deleted or rewritten by any of this', { skip: machine
     assert.equal(checks.ok, true, name);
   }
 });
+
+test('Review fix: Pi is never installed or staged through a ~/.railyard or ~/.railyard/pi that is a link, not a folder or another user\'s', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const elsewhere = join(fixture.root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  const cases = [
+    ['nopi-pilink', (home) => { fs.mkdirSync(join(home, '.railyard'), { mode: 0o700 }); fs.symlinkSync(elsewhere, join(home, '.railyard', 'pi')); }, '~/.railyard/pi'],
+    ['nopi-toplink', (home) => fs.symlinkSync(elsewhere, join(home, '.railyard')), '~/.railyard'],
+    ['nopi-pifile', (home) => { fs.mkdirSync(join(home, '.railyard'), { mode: 0o700 }); fs.writeFileSync(join(home, '.railyard', 'pi'), 'mine\n'); }, '~/.railyard/pi'],
+    // An old npm Pi: the update stages in ~/.railyard/pi too.
+    ['oldpi-npm-pilink', (home) => { fs.mkdirSync(join(home, '.railyard'), { mode: 0o700 }); fs.symlinkSync(elsewhere, join(home, '.railyard', 'pi')); }, '~/.railyard/pi'],
+  ];
+  for (const [name, prepare, folder] of cases) {
+    const home = fixture.home(name);
+    fs.mkdirSync(home, { recursive: true });
+    prepare(home);
+    const ssh = sshHost(fixture, `dev@${name}`);
+    const error = await ssh.connect().then(() => null, (failure) => failure);
+    ssh.close();
+    assert.equal(error?.code, 'not_folder', `${name}: ${error?.message}`);
+    assert.ok(error.message.includes(`${folder} on dev@${name} is not a folder (it is a link or a file)`), `${name}: ${error.message}`);
+    assert.deepEqual(fs.readdirSync(elsewhere), [], `${name}: nothing written through the link`);
+  }
+  // Another user's folder (the host script run directly, as if its user ID were another's).
+  const { piHostInput } = require('./host-pi.cjs');
+  const { execFileSync } = require('node:child_process');
+  const release = piRelease(fixture.env);
+  const home = join(fixture.root, 'foreign-home');
+  fs.mkdirSync(home);
+  const run = (op, args) => execFileSync(process.execPath, ['-', op, Buffer.from(JSON.stringify(args)).toString('base64url')], {
+    input: `process.getuid = () => 4242;\n${piHostInput(op === 'install' ? { packageJson: release.packageJson, packageLock: release.packageLock } : null)}`,
+    env: { HOME: home, PATH: process.env.PATH }, encoding: 'utf8' });
+  const install = run('install', { node: process.execPath, version: release.version, packageSha256: release.packageSha256, lockSha256: release.lockSha256, remove: [] });
+  assert.match(install, /^result=unsafe$/mu);
+  assert.match(install, /^unsafe=foreign$/mu);
+  assert.match(install, /^unsafeDir=\.railyard$/mu);
+  assert.deepEqual(fs.readdirSync(join(home, '.railyard')), [], 'nothing staged');
+  const update = run('update-npm', { node: process.execPath, prefix: join(home, 'prefix'), spec: release.spec, integrity: release.integrity, version: release.version });
+  assert.match(update, /^result=unsafe$/mu);
+  assert.deepEqual(fs.readdirSync(join(home, '.railyard')), [], 'nothing staged');
+});

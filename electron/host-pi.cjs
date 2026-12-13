@@ -281,6 +281,18 @@ function piVersion(bin) {
   const result = spawnSync(bin, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000, env: { ...process.env, PATH: nodeFirst() } });
   return result.status === 0 ? String(result.stdout).trim().split('\n')[0] : '';
 }
+// One of Railyard's folders: a real folder this user owns, created owner-only when missing.
+// Otherwise prints result=unsafe (unsafe=<link|notdir|foreign>, unsafeDir=<name>) and returns
+// false, and nothing is written there.
+function railyardDir(dir, name) {
+  try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const stat = fs.lstatSync(dir);
+  const kind = stat.isSymbolicLink() ? 'link' : !stat.isDirectory() ? 'notdir' : stat.uid !== process.getuid() ? 'foreign' : null;
+  if (!kind) return true;
+  out({ result: 'unsafe', unsafe: kind, unsafeDir: name });
+  return false;
+}
+const railyardPiDir = () => railyardDir(path.dirname(base), '.railyard') && railyardDir(base, '.railyard/pi');
 const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 const sri = (data) => 'sha512-' + crypto.createHash('sha512').update(data).digest('base64');
 
@@ -288,7 +300,7 @@ function install() {
   if (sha256(PAYLOAD.packageJson) !== args.packageSha256 || sha256(PAYLOAD.packageLock) !== args.lockSha256) return out({ result: 'checksum' });
   const cli = npmCli(null);
   if (!cli) return out({ result: 'nonpm' });
-  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  if (!railyardPiDir()) return;
   fs.chmodSync(path.dirname(base), 0o700);
   fs.chmodSync(base, 0o700);
   for (const name of fs.readdirSync(base)) if (name.startsWith('.stage-') || name === '.npm-cache') fs.rmSync(path.join(base, name), { recursive: true, force: true });
@@ -316,7 +328,7 @@ function install() {
 function updateNpm() {
   const cli = npmCli(path.join(args.prefix, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'));
   if (!cli) return out({ result: 'nonpm' });
-  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  if (!railyardPiDir()) return;
   const stage = path.join(base, '.update-' + process.pid);
   const cache = path.join(base, '.npm-cache');
   const clean = () => { fs.rmSync(stage, { recursive: true, force: true }); fs.rmSync(cache, { recursive: true, force: true }); };

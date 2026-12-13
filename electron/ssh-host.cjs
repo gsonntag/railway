@@ -188,6 +188,17 @@ function checkRelayFolder(alias, values) {
   if (state === 'open') throw new HostError(`The relay folder on ${alias} can be read by other users, so the relay will not start. ${dir} can be accessed by other users. Run "chmod 700 ${dir}" and retry.`, 'insecure_folder');
 }
 
+// Explains one of Railyard's folders that an install script refused to write in (result=unsafe):
+// ~/.railyard, ~/.railyard/node or ~/.railyard/pi is a link, not a folder, or another user's.
+const UNSAFE_DIRS = new Set(['.railyard', '.railyard/node', '.railyard/pi']);
+function unsafeFolder(alias, values) {
+  const dir = `~/${UNSAFE_DIRS.has(values.unsafeDir) ? values.unsafeDir : '.railyard'}`;
+  if (values.unsafe === 'foreign') {
+    return new HostError(`${dir} on ${alias} belongs to another user, which can mean someone tampered with it, so Railyard won't install anything there or change it. Check who owns it (ls -ld ${dir}) and have it removed, then retry.`, 'foreign_folder');
+  }
+  return new HostError(`${dir} on ${alias} is not a folder (it is a link or a file), so Railyard won't install anything there or change it. Move it out of the way there, then retry.`, 'not_folder');
+}
+
 const factsOf = (values) => ({ os: values.os, osVersion: values.osVersion, arch: values.arch, node: values.node, pi: values.pi, relay: values.relay });
 const lines = (stdout, key, max = 40) => String(stdout).split('\n').map((line) => new RegExp(`^${key}=(.{1,2200})$`, 'u').exec(line.trim())?.[1]).filter(Boolean).slice(0, max);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -309,10 +320,13 @@ class SshHost extends EventEmitter {
     if (result.result === 'nodl' || result.result === 'download') {
       const archive = await localArchive(plan, this.nodeCacheDir, this.alias, HostError);
       const upload = await this.run(`${NODE_UPLOAD_COMMAND} ${plan.file}`, archive, NODE_INSTALL_TIMEOUT_MS);
+      const uploadResult = parseKeyValues(upload.stdout);
+      if (uploadResult.result === 'unsafe') throw unsafeFolder(this.alias, uploadResult);
       if (upload.code !== 0) throw new HostError(`Railyard could not copy Node.js to ${this.alias}. Check that your home folder there is writable, then retry.`, 'node_install');
       uploaded = true;
       result = await install('uploaded');
     }
+    if (result.result === 'unsafe') throw unsafeFolder(this.alias, result);
     if (result.result === 'checksum') {
       throw new HostError(uploaded
         ? `The Node.js archive copied to ${this.alias} was damaged in transfer and was deleted. Retry to copy it again.`
@@ -361,7 +375,7 @@ class SshHost extends EventEmitter {
     if (choice.update) {
       await this.waitForIdlePi(onWait, stopIfCancelled);
       const updated = await this.updatePi(choice.update, choice.release).catch((error) => {
-        if (error?.code === 'cancelled') throw error;
+        if (['cancelled', 'not_folder', 'foreign_folder'].includes(error?.code)) throw error;
         return null;
       });
       if (updated) return updated;
@@ -390,6 +404,7 @@ class SshHost extends EventEmitter {
       : piHostCommand(this.nodePath(), 'update-npm', { node: this.nodePath(), prefix: candidate.prefix, spec: release.spec, integrity: release.integrity, version: release.version });
     const { stdout } = await this.run(command, piHostInput(), PI_INSTALL_TIMEOUT_MS);
     const result = parseKeyValues(stdout);
+    if (result.result === 'unsafe') throw unsafeFolder(this.alias, result);
     if (result.result !== 'ok' || !isSupportedVersion(result.version ?? '')) return null;
     this.pi = { path: candidate.path, version: result.version, source: candidate.kind, onPath: candidate.onPath, updated: true, from: candidate.version };
     this.facts = { ...this.facts, pi: this.pi.version, piPath: this.pi.path };
@@ -406,6 +421,7 @@ class SshHost extends EventEmitter {
       checksum: [`A Pi package downloaded on ${this.alias} did not match Railyard's pinned integrity hash, so nothing was installed. Retry; if it happens again, something on that network may be changing downloads.`, 'pi_checksum'],
       space: [`${this.alias} ran out of disk space while installing Pi. Free some space in your home folder there, then retry.`, 'pi_space'],
     };
+    if (result.result === 'unsafe') throw unsafeFolder(this.alias, result);
     if (failures[result.result]) throw new HostError(...failures[result.result]);
     if (result.result !== 'ok' || !validPiPath(result.path)) {
       throw new HostError(`Railyard could not install Pi ${plan.version} in ~/.railyard/pi on ${this.alias}. Check that your home folder there is writable, then retry.`, 'pi_install');

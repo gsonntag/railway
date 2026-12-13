@@ -290,3 +290,38 @@ test('H2: hosts.json keeps only a valid Node.js record, and a failed later step 
   assert.equal(hostsFile().hosts[2].node.path, join(hostDir(fixture, 'nosignin-c'), 'bin', 'node'));
   assert.equal(hostsFile().hosts[2].node.source, 'path');
 });
+
+test('Review fix: Node.js is never installed through a ~/.railyard or ~/.railyard/node that is a link, not a folder or another user\'s', { skip: machineHasSharedNode && 'this machine has Node.js where every fake host finds it' }, async (t) => {
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const elsewhere = join(fixture.root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  const cases = [
+    // [host, prepare(home), expected code, folder named in the message]
+    ['nonode-toplink', (home) => fs.symlinkSync(elsewhere, join(home, '.railyard')), 'not_folder', '~/.railyard'],
+    ['nodl-toplink', (home) => fs.symlinkSync(elsewhere, join(home, '.railyard')), 'not_folder', '~/.railyard'],
+    ['nonode-nodelink', (home) => { fs.mkdirSync(join(home, '.railyard'), { mode: 0o700 }); fs.symlinkSync(elsewhere, join(home, '.railyard', 'node')); }, 'not_folder', '~/.railyard/node'],
+    ['nodl-nodelink', (home) => { fs.mkdirSync(join(home, '.railyard'), { mode: 0o700 }); fs.symlinkSync(elsewhere, join(home, '.railyard', 'node')); }, 'not_folder', '~/.railyard/node'],
+    ['nonode-nodefile', (home) => { fs.mkdirSync(join(home, '.railyard'), { mode: 0o700 }); fs.writeFileSync(join(home, '.railyard', 'node'), 'mine\n'); }, 'not_folder', '~/.railyard/node'],
+    ['nonode-topfile', (home) => fs.writeFileSync(join(home, '.railyard'), 'mine\n'), 'not_folder', '~/.railyard'],
+    ['nonode-foreign-one', () => {}, 'foreign_folder', '~/.railyard'],
+  ];
+  for (const [name, prepare, code, folder] of cases) {
+    const home = fixture.home(name);
+    fs.mkdirSync(home, { recursive: true });
+    prepare(home);
+    const ssh = sshHost(fixture, `dev@${name}`);
+    const reports = [];
+    ssh.on('setup', (steps) => reports.push(steps));
+    const error = await ssh.connect().then(() => null, (failure) => failure);
+    ssh.close();
+    assert.equal(error?.code, code, `${name}: ${error?.message}`);
+    assert.ok(error.message.includes(`${folder} on dev@${name}`), `${name}: ${error.message}`);
+    assert.match(error.message, code === 'foreign_folder' ? /belongs to another user/u : /is not a folder \(it is a link or a file\)/u);
+    const step = reports.at(-1).find((entry) => entry.id === 'node');
+    assert.equal(step.status, 'failed', name);
+    assert.equal(step.message, error.message, name);
+    assert.deepEqual(fs.readdirSync(elsewhere), [], `${name}: nothing written through the link`);
+    if (name.endsWith('file')) assert.equal(fs.readFileSync(join(home, ...(name === 'nonode-topfile' ? ['.railyard'] : ['.railyard', 'node'])), 'utf8'), 'mine\n');
+  }
+});
