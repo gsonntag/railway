@@ -6,8 +6,14 @@ import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from '
 import { TerminalView, closeTerminal, terminalBusy, useUnseenOutput } from './terminal-view';
 import { DiffTab, bridgeMessageWriter } from './diff-view';
 
-/** terminalId: a remote terminal that kept running on the host, which the tab attaches to. */
-export type PanelTab = { id: string; kind: 'diff' | 'terminal'; title: string; terminalId?: string };
+/** An assisted host fix (H5) run in a terminal tab: main builds the command from the host and fix IDs. */
+export type FixTarget = { hostId: string; hostLabel: string; fix: AssistFix; command?: string };
+/**
+ * terminalId: a remote terminal that kept running on the host, which the tab attaches to.
+ * fix: a local terminal running an assisted fix's command instead of a shell, in the home
+ * folder and not tied to this session's folder.
+ */
+export type PanelTab = { id: string; kind: 'diff' | 'terminal'; title: string; terminalId?: string; fix?: FixTarget };
 export type PanelState = { open: boolean; tabs: PanelTab[]; activeId: string | null; terminals: number };
 
 export const emptyPanel: PanelState = { open: false, tabs: [], activeId: null, terminals: 0 };
@@ -27,11 +33,16 @@ export const panel = {
     const tab: PanelTab = { id: crypto.randomUUID(), kind: 'terminal', title: `Terminal ${number}` };
     return { ...show(state, tab.id), tabs: [...state.tabs, tab], terminals: number };
   },
+  /** An assisted fix's terminal tab (H5), shown at once. */
+  addFixTerminal(state: PanelState, fix: FixTarget, title: string): PanelState {
+    const tab: PanelTab = { id: crypto.randomUUID(), kind: 'terminal', title: title.slice(0, 40), fix };
+    return { ...show(state, tab.id), tabs: [...state.tabs, tab] };
+  },
   /** The Terminal toolbar button: the open terminal tab, or a new one when there is none. */
   showTerminal(state: PanelState): PanelState {
     const active = state.tabs.find(({ id }) => id === state.activeId);
-    if (active?.kind === 'terminal') return show(state, active.id);
-    const last = [...state.tabs].reverse().find(({ kind }) => kind === 'terminal');
+    if (active?.kind === 'terminal' && !active.fix) return show(state, active.id);
+    const last = [...state.tabs].reverse().find(({ kind, fix }) => kind === 'terminal' && !fix);
     return last ? show(state, last.id) : panel.addTerminal(state);
   },
   /** The Diff toolbar button: the Diff tab, always first. */
@@ -124,9 +135,11 @@ type SidePanelProps = {
   focusRequest: number;
   onChange: (update: (state: PanelState) => PanelState) => void;
   onHide: () => void;
+  /** H5: opens a terminal tab installing git on the session's host, when git is missing there. */
+  onInstallGit?: () => void;
 };
 
-export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settled, layout, focusRequest, onChange, onHide }: SidePanelProps) {
+export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settled, layout, focusRequest, onChange, onHide, onInstallGit }: SidePanelProps) {
   const root = useRef<HTMLElement>(null);
   const drag = useRef<{ x: number; width: number } | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -256,8 +269,8 @@ export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settl
       className="side-panel-content" hidden={tab.id !== active.id} tabIndex={0}>
       <TabErrorBoundary title={tab.kind === 'diff' ? 'The Diff tab' : 'This terminal tab'}>
         {tab.kind === 'diff'
-          ? <DiffTab sessionId={sessionId} visible={tab.id === active.id} ready={ready} remote={remote} settled={settled} writeMessage={bridgeMessageWriter()} />
-          : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote} ready={ready} attachTo={tab.terminalId} />}
+          ? <DiffTab sessionId={sessionId} visible={tab.id === active.id} ready={ready} remote={remote} settled={settled} writeMessage={bridgeMessageWriter()} onInstallGit={onInstallGit} />
+          : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote && !tab.fix} ready={ready} attachTo={tab.terminalId} fix={tab.fix} />}
       </TabErrorBoundary>
     </div>)}
     {confirming && <div className="side-panel-confirm" role="alertdialog" aria-modal="true" aria-labelledby="side-panel-confirm-title" aria-describedby="side-panel-confirm-text"

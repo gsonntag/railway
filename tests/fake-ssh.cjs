@@ -35,6 +35,15 @@
 //   oldpi*        (any other) Pi 1.8.0 installed another way, a plain file on PATH
 //   farpi-<where>* a supported Pi 1.9.5 only in one search location, where is one of
 //                 nvm fnm volta asdf mise local npmglobal bun railyard
+// Sign-in (H5):
+//   password-only* refuses keys ("Permission denied (publickey,password)") until ssh-copy-id
+//                 has added one: then ~/.ssh/authorized_keys exists in its home and it connects
+//   twofactor*    asks for a code after the key ("Permission denied (keyboard-interactive)")
+// Run as ssh-copy-id (a copy named so), it asks for the host's password on the terminal
+// without echo; the right one ($RAILYARD_FAKE_SSH_PASSWORD, default "secret") adds a key to
+// the host's ~/.ssh/authorized_keys. Run as ssh-add, "-l" exits 0 (keys), 1 (an empty agent)
+// or 2 (no agent) for RAILYARD_FAKE_SSH_AGENT=keys|empty|none (default none). ssh -G names
+// the identity file $RAILYARD_FAKE_SSH_ROOT/keys/id_ed25519.
 // RAILYARD_FAKE_SSH_DOWN=<name,...> makes those hosts unreachable, as does a file $RAILYARD_FAKE_SSH_ROOT/down-<name> while it exists. RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads; RAILYARD_FAKE_SSH_STDIN_LOG=1 records stdin. RAILYARD_FAKE_SSH_PI is the Pi to install.
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -43,8 +52,53 @@ const { join } = require('node:path');
 const args = process.argv.slice(2);
 const root = process.env.RAILYARD_FAKE_SSH_ROOT;
 if (!root) { process.stderr.write('fake ssh: RAILYARD_FAKE_SSH_ROOT is not set\n'); process.exit(255); }
-const keyscan = require('node:path').basename(process.argv[1]) === 'ssh-keyscan';
-fs.appendFileSync(join(root, keyscan ? 'ssh-keyscan-args.log' : 'ssh-args.log'), `${JSON.stringify({ pid: process.pid, args, envNames: Object.keys(process.env).sort() })}\n`);
+const program = require('node:path').basename(process.argv[1]);
+const keyscan = program === 'ssh-keyscan';
+const logName = { 'ssh-keyscan': 'ssh-keyscan-args.log', 'ssh-copy-id': 'ssh-copy-id-args.log', 'ssh-add': 'ssh-add-args.log' }[program] ?? 'ssh-args.log';
+fs.appendFileSync(join(root, logName), `${JSON.stringify({ pid: process.pid, args, envNames: Object.keys(process.env).sort() })}\n`);
+const homeOf = (host) => join(root, 'hosts', host.replace(/^[^@]*@/u, '').replace(/[^\w.-]/gu, '_'), 'home');
+
+if (program === 'ssh-add') {
+  const agent = process.env.RAILYARD_FAKE_SSH_AGENT ?? 'none';
+  if (agent === 'none') { process.stderr.write('Could not open a connection to your authentication agent.\n'); process.exit(2); }
+  if (agent === 'empty' && args.includes('-l')) { process.stdout.write('The agent has no identities.\n'); process.exit(1); }
+  if (args.includes('-l')) { process.stdout.write('256 SHA256:fake me@here (ED25519)\n'); process.exit(0); }
+  process.stdout.write('Identity added: fake\n');
+  process.exit(0);
+}
+
+if (program === 'ssh-copy-id') {
+  // ssh-copy-id [-f] [-n] [-s] [-x] [-i file] [-p port] [-F config] [-t path] [-o option] [user@]host
+  const withValue = new Set(['-i', '-p', '-F', '-t', '-o']);
+  let target = null;
+  for (let i = 0; i < args.length; i++) {
+    if (withValue.has(args[i])) { i++; continue; }
+    if (!args[i].startsWith('-')) target = args[i];
+  }
+  if (!target) { process.stderr.write('Usage: ssh-copy-id [user@]hostname\n'); process.exit(1); }
+  process.stdout.write(`/usr/bin/ssh-copy-id: INFO: 1 key(s) remain to be installed -- if you are prompted now it is to install the new keys\n${target}'s password: `);
+  const stdin = process.stdin;
+  if (stdin.isTTY) stdin.setRawMode(true);
+  let typed = '';
+  stdin.on('data', (chunk) => {
+    for (const char of chunk.toString('utf8')) {
+      if (char === '\r' || char === '\n') {
+        if (stdin.isTTY) stdin.setRawMode(false);
+        process.stdout.write('\r\n');
+        if (typed !== (process.env.RAILYARD_FAKE_SSH_PASSWORD ?? 'secret')) { process.stdout.write('Permission denied, please try again.\r\n'); process.exit(1); }
+        const home = homeOf(target);
+        fs.mkdirSync(join(home, '.ssh'), { recursive: true, mode: 0o700 });
+        fs.appendFileSync(join(home, '.ssh', 'authorized_keys'), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFakeFake me@here\n', { mode: 0o600 });
+        process.stdout.write(`\r\nNumber of key(s) added: 1\r\n\r\nNow try logging into the machine, with: "ssh '${target}'"\r\n`);
+        process.exit(0);
+      }
+      if (char === '\u0003') process.exit(130);
+      typed += char;
+    }
+  });
+  stdin.on('end', () => process.exit(1));
+  return;
+}
 
 // A host's fake ED25519 public key: the SSH wire format of "ssh-ed25519" and 32 bytes.
 const { createHash } = require('node:crypto');
@@ -85,7 +139,7 @@ const defaultKnownHosts = join(root, 'known_hosts');
 const configKnownHosts = (() => { try { return /^\s*UserKnownHostsFile\s+(\S+)/imu.exec(fs.readFileSync(configFile, 'utf8'))?.[1] ?? null; } catch { return null; } })();
 const knownHostsFile = options.userknownhostsfile || configKnownHosts || defaultKnownHosts;
 if (printConfig && alias) {
-  process.stdout.write(`user me\nhostname ${name}\nport 22\n${options.hostkeyalias ? `hostkeyalias ${options.hostkeyalias}\n` : ''}userknownhostsfile ${knownHostsFile}\nproxycommand none\n`);
+  process.stdout.write(`user me\nhostname ${name}\nport 22\n${options.hostkeyalias ? `hostkeyalias ${options.hostkeyalias}\n` : ''}userknownhostsfile ${knownHostsFile}\nproxycommand none\nidentityfile ${join(root, 'keys', 'id_ed25519')}\n`);
   process.exit(0);
 }
 if (!alias || !command) { process.stderr.write('fake ssh: a host and a remote command are required\n'); process.exit(255); }
@@ -118,6 +172,8 @@ if (name.startsWith('hostkey')) {
   }
 }
 if (name.startsWith('refused')) fail(`${alias}: Permission denied (publickey).`);
+if (name.startsWith('password-only') && !fs.existsSync(join(homeOf(name), '.ssh', 'authorized_keys'))) fail(`${alias}: Permission denied (publickey,password).`);
+if (name.startsWith('twofactor')) fail(`${alias}: Permission denied (keyboard-interactive).`);
 
 const hostDir = join(root, 'hosts', name.replace(/[^\w.-]/gu, '_'));
 const home = join(hostDir, 'home');

@@ -125,7 +125,10 @@ function sshFailure(alias, stderr) {
     return new HostError(`${alias}'s host key is not trusted on this computer yet. Check its fingerprint and trust it, or run "ssh ${alias}" once in a terminal to check and accept it, then retry.`, 'host_key');
   }
   if (/Permission denied|Too many authentication failures|no matching host key type/iu.test(text)) {
-    return new HostError(`${alias} did not accept Railyard's SSH sign-in. Railyard uses your SSH keys and agent only, without passwords or two-factor prompts. Run "ssh ${alias}" in a terminal and set up key access, then retry.`, 'auth');
+    const error = new HostError(`${alias} did not accept Railyard's SSH sign-in. Railyard uses your SSH keys and agent only, without passwords or two-factor prompts. Run "ssh ${alias}" in a terminal and set up key access, then retry.`, 'auth');
+    // H5: only the method names the host listed, e.g. ['publickey', 'password'], to choose the fix.
+    error.methods = require('./host-assist.cjs').authMethods(text);
+    return error;
   }
   return new HostError(`Railyard could not reach ${alias}. Check the host name and your network, and that "ssh ${alias}" works in a terminal, then retry.`, 'unreachable');
 }
@@ -511,18 +514,62 @@ class SshHost extends EventEmitter {
 
   // The assisted command for a changed host key: ssh-keygen -R for the file ssh uses.
   async hostKeyRemoval() {
-    const config = await this.sshConfig().catch(() => null);
-    return config ? hostFixes.removeKeyCommand(config, this.env?.HOME || undefined) : null;
+    try { return (await this.assistedCommand('remove_host_key')).display; } catch { return null; }
   }
 
   // Asks logind on the host to keep the user's processes after logout, without sudo or a
-  // password. Returns { enabled: true }, or { enabled: false, command } with the assisted sudo
-  // command (null when the user name can't be shown safely).
+  // password. Returns { enabled: true }, or { enabled: false, user, command } with the user
+  // (name, else ID) and the assisted sudo command run on the host through ssh -t (both null
+  // when the user can't be shown safely).
   async enableLinger() {
     const { stdout } = await this.run('sh -s', hostFixes.LINGER_SCRIPT);
     const values = parseKeyValues(stdout);
     if (values.linger === 'yes') return { enabled: true };
-    return { enabled: false, command: hostFixes.sudoLingerCommand(values) };
+    const user = hostFixes.lingerUser(values);
+    let command = null;
+    try { command = user ? (await this.assistedCommand('sudo_linger', { user })).display : null; } catch {}
+    return { enabled: false, user, command };
+  }
+
+  // ---- Assisted fixes (H5, electron/host-assist.cjs) -----------------------------------
+
+  // The exact command for an assisted fix, from validated values only: this host's alias, the
+  // ssh -F file Railyard uses, ssh -G's known_hosts file, and what the caller recorded (`extra`:
+  // user, provider, piPath, nodePath, os, osVersion). Returns { fix, file, args, display }.
+  async assistedCommand(fix, extra = {}) {
+    const { assistedCommand } = require('./host-assist.cjs');
+    const values = { ...extra, alias: this.alias, configFile: this.configFile ?? null, platform: process.platform };
+    if (fix === 'remove_host_key') Object.assign(values, hostFixes.removeKeyValues(await this.sshConfig(), this.env?.HOME || undefined));
+    return assistedCommand(fix, values);
+  }
+
+  // What to offer when the host refused the key (sign-in step): ssh-copy-id when this computer
+  // has a key, ssh-add when the agent runs but holds none, ssh-keygen when there is no key at
+  // all, or an explanation when the host takes no keys. Reads only file names (ssh -G's
+  // identity files, ~/.ssh/id_*.pub) and `ssh-add -l`'s exit code, never a key.
+  async signInHelp(methods) {
+    const { signInPlan, identityFiles } = require('./host-assist.cjs');
+    const home = this.env?.HOME || require('node:os').homedir();
+    let files = [];
+    try {
+      const { code, stdout } = await this.runLocal(this.sshPath, ['-G', ...(this.configFile ? ['-F', this.configFile] : []), '--', this.alias]);
+      if (code === 0) files = identityFiles(stdout, home);
+    } catch {}
+    if (!files.length) files = ['id_rsa', 'id_ecdsa', 'id_ecdsa_sk', 'id_ed25519', 'id_ed25519_sk'].map((name) => `${home}/.ssh/${name}`);
+    const fs = require('node:fs');
+    const keys = files.some((file) => fs.existsSync(`${file}.pub`) || fs.existsSync(file));
+    let agent = 'none';
+    try {
+      // 0: the agent holds keys; 1: it holds none; 2: no agent. Its output is not read.
+      const { code } = await this.runLocal('ssh-add', ['-l'], 10_000);
+      agent = code === 0 ? 'keys' : code === 1 ? 'empty' : 'none';
+    } catch {}
+    const plan = signInPlan({ methods: methods ?? null, keys, agent });
+    const command = async (fix) => {
+      if (!fix) return null;
+      try { return (await this.assistedCommand(fix)).display; } catch { return null; }
+    };
+    return { ...plan, agent, command: await command(plan.primary), secondaryCommand: await command(plan.secondary) };
   }
 
   // Checks the host and installs the relay once per SshHost, without opening the relay
@@ -619,7 +666,11 @@ class SshHost extends EventEmitter {
     }
     const auth = checkAuthInfo(await this.request('check_auth', { modelId: runtime.models[0].id }, CHECK_TIMEOUT_MS));
     if (auth?.status !== 'ready') {
-      throw new HostError(`Pi on ${this.alias} is not signed in. Run "ssh ${this.alias}", start pi and sign in with /login (or add an API key), then retry.`, 'pi_signin');
+      const error = new HostError(`Pi on ${this.alias} is not signed in. Run "ssh ${this.alias}", start pi and sign in with /login (or add an API key), then retry.`, 'pi_signin');
+      // H5: the provider of the first model, for the assisted "pi auth login <provider>".
+      const provider = auth?.provider ?? runtime.models[0].provider;
+      if (typeof provider === 'string' && require('./host-assist.cjs').PROVIDER_PATTERN.test(provider)) error.provider = provider;
+      throw error;
     }
     this.runtime = runtime;
     return runtime;

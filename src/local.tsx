@@ -205,6 +205,14 @@ export function LocalApp() {
   const eventHandler = useRef<(event: PiEvent) => void>(() => {});
   eventHandler.current = (event) => {
     if (event.type === 'host') { updateHost(event.host); return; }
+    // H5: git was installed on a host (or its command ended): its sessions' Diff tabs refresh.
+    if (event.type === 'host-fix') {
+      if (event.fix === 'install_git') {
+        const ids = sessionsRef.current.filter((session) => session.hostId === event.hostId).map(({ id }) => id);
+        setSettledTurns((current) => ({ ...current, ...Object.fromEntries(ids.map((id) => [id, (current[id] ?? 0) + 1])) }));
+      }
+      return;
+    }
     if (event.type === 'synced') { onSynced(event); return; }
     if (event.type === 'text' || event.type === 'activity') {
       updateSession(event.sessionId, (session) => ({
@@ -391,6 +399,18 @@ export function LocalApp() {
     if (!sessionId) return;
     updatePanel(sessionId, update);
     setPanelFocus((count) => count + 1);
+  }
+
+  /**
+   * H5: opens a terminal tab running an assisted fix's command for a host, in the shown
+   * session's panel. The tab is not tied to that session's folder: main runs the command in the
+   * home folder. Main builds the command from the host and fix IDs; `command` is only shown
+   * until main says what it runs.
+   */
+  function openFix(hostId: string, fix: AssistFix, command?: string) {
+    const host = hostsRef.current.find(({ id }) => id === hostId);
+    if (!host) return;
+    changePanel((state) => panel.addFixTerminal(state, { hostId, hostLabel: host.label, fix, ...(command ? { command } : {}) }, `${fixTitles[fix]} · ${host.label}`));
   }
 
   /** Hides the panel. Focus inside it goes back to the composer. */
@@ -708,7 +728,8 @@ export function LocalApp() {
               <p className="host-alias">{host.alias}</p>
               {host.steps && <HostChecklist host={host} steps={host.steps}
                 onCopyPiSetup={window.railyard?.hosts.planPiSetupCopy ? () => setCopySetup({ hostId: host.id, direction: 'to_host' }) : undefined}
-                onRetry={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})} onHost={updateHost} />}
+                onRetry={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})} onHost={updateHost}
+                onOpenFix={window.railyard?.hosts.openFixTerminal ? (fix, command) => openFix(host.id, fix, command) : undefined} />}
               {host.message && !blockingStep(host) && <p className={host.status === 'attention' ? 'host-error' : 'host-message'}>{host.message}</p>}
               {offersCopy(host) && !blockingStep(host) && window.railyard?.hosts.planPiSetupCopy && <div className="host-actions">
                 <button type="button" className="primary" onClick={() => setCopySetup({ hostId: host.id, direction: 'to_host' })}>Copy Pi setup from this computer…</button>
@@ -864,7 +885,8 @@ export function LocalApp() {
     </main>
     <SidePanel key={selected.id} state={panelState} sessionId={selected.id} sessionTitle={selected.title} remote={Boolean(selected.hostId)}
       ready={selected.saved || selected.runnerStarted} settled={settledTurns[selected.id] ?? 0} layout={panelLayout} focusRequest={panelFocus}
-      onChange={(update) => updatePanel(selected.id, update)} onHide={hidePanel} />
+      onChange={(update) => updatePanel(selected.id, update)} onHide={hidePanel}
+      onInstallGit={selected.hostId && window.railyard?.hosts.openFixTerminal ? () => openFix(selected.hostId as string, 'install_git') : undefined} />
     </div>
       {folderChooser && <div className="folder-chooser-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setFolderChooser(null); }}>
         <div className="folder-chooser" role="dialog" aria-modal="true" aria-label={`Choose a folder on ${hostLabel(folderChooser.hostId)}`}>
@@ -915,7 +937,9 @@ function StepIcon({ status }: { status: HostSetupStepStatus }) {
 }
 
 /** The host's setup checklist: ✓ done, a spinner while checking, ⚠ with its fix, ✕ with its message. */
-function HostChecklist({ host, steps, onCopyPiSetup, onRetry, onHost }: { host: RailyardHost; steps: HostSetupStep[]; onCopyPiSetup?: () => void; onRetry: () => void; onHost: (host: RailyardHost) => void }) {
+type OpenFix = (fix: AssistFix, command?: string) => void;
+
+function HostChecklist({ host, steps, onCopyPiSetup, onRetry, onHost, onOpenFix }: { host: RailyardHost; steps: HostSetupStep[]; onCopyPiSetup?: () => void; onRetry: () => void; onHost: (host: RailyardHost) => void; onOpenFix?: OpenFix }) {
   const blocking = blockingStep(host);
   const done = steps.filter((step) => step.status === 'ok').length;
   const list = (shown: HostSetupStep[], name = 'Setup checks') => <ol className="setup-steps" aria-label={name}>
@@ -923,7 +947,7 @@ function HostChecklist({ host, steps, onCopyPiSetup, onRetry, onHost }: { host: 
       <div className="setup-step-row"><StepIcon status={step.status} /><span title={step.status === 'ok' || step.status === 'running' ? step.note : undefined}>{step.label}{(step.status === 'ok' || step.status === 'running') && step.note && <span className="setup-step-note"> · {step.note}</span>}</span></div>
       {step === blocking && <div className="setup-step-detail">
         {step.message && <p className={step.status === 'failed' || step.code === 'host_key_changed' ? 'host-error' : 'host-message'}>{step.message}</p>}
-        <StepFix key={`${step.id}:${step.code ?? ''}:${step.action?.id ?? ''}`} host={host} step={step} onCopyPiSetup={onCopyPiSetup} onRetry={onRetry} onHost={onHost} />
+        <StepFix key={`${step.id}:${step.code ?? ''}:${step.action?.id ?? ''}`} host={host} step={step} onCopyPiSetup={onCopyPiSetup} onRetry={onRetry} onHost={onHost} onOpenFix={onOpenFix} />
       </div>}
     </li>)}
   </ol>;
@@ -949,28 +973,62 @@ function HostChecklist({ host, steps, onCopyPiSetup, onRetry, onHost }: { host: 
 
 const retryButton = (onRetry: () => void, primary = false) => <button type="button" className={primary ? 'primary' : undefined} onClick={onRetry}><RotateCw /> Check again</button>;
 
-/** An assisted fix's exact command with a copy button. H5 opens it in a terminal tab. */
+/** An assisted fix's exact command with a copy button, so it can always be run by hand. */
 function CommandLine({ command, what }: { command: string; what: string }) {
   const [copied, setCopied] = useState(false);
   return <div className="pi-setup-command"><code>{command}</code>
     <button type="button" aria-label={`Copy the command to ${what}`} onClick={() => void copyText(command).then(setCopied)}>{copied ? <><Check /> Copied</> : 'Copy'}</button></div>;
 }
 
+// Tab titles for assisted fixes, and what each command's copy button copies "to" do.
+const fixTitles: Record<AssistFix, string> = {
+  copy_ssh_key: 'Key sign-in', add_ssh_key: 'SSH agent', create_ssh_key: 'New SSH key', remove_host_key: 'Old host key',
+  sudo_linger: 'Linger', pi_login: 'Pi sign-in', install_git: 'Install git',
+};
+const fixPurposes: Record<AssistFix, string> = {
+  copy_ssh_key: 'copy your SSH key', add_ssh_key: 'add your key to the SSH agent', create_ssh_key: 'create an SSH key', remove_host_key: 'remove the old host key',
+  sudo_linger: 'keep work running after logout', pi_login: 'sign in to Pi', install_git: 'install git',
+};
+
+/**
+ * H5: an assisted fix. What will happen, the exact command (with a copy button), and a button
+ * that opens it in a terminal tab when terminals are available. Railyard checks the host again
+ * when the command exits.
+ */
+function AssistedFix({ action, onOpenFix, primary = true }: { action: HostSetupAction; onOpenFix?: OpenFix; primary?: boolean }) {
+  const fix = action.id as AssistFix;
+  return <div className="assisted-fix" role="group" aria-label={action.label.replace(/…$/u, '')}>
+    {action.description && <p className="setup-fix-description">{action.description}</p>}
+    {action.command && <CommandLine command={action.command} what={fixPurposes[fix] ?? 'fix this'} />}
+    {onOpenFix && <div className="host-actions">
+      <button type="button" className={primary ? 'primary' : undefined} onClick={() => onOpenFix(fix, action.command)}><SquareTerminal /> {action.label}</button>
+    </div>}
+  </div>;
+}
+
 /** A blocking step's fix: its one-click button with what will happen, or its assisted command, or Check again. */
-function StepFix({ host, step, onCopyPiSetup, onRetry, onHost }: { host: RailyardHost; step: HostSetupStep; onCopyPiSetup?: () => void; onRetry: () => void; onHost: (host: RailyardHost) => void }) {
+function StepFix({ host, step, onCopyPiSetup, onRetry, onHost, onOpenFix }: { host: RailyardHost; step: HostSetupStep; onCopyPiSetup?: () => void; onRetry: () => void; onHost: (host: RailyardHost) => void; onOpenFix?: OpenFix }) {
   const action = step.action?.available ? step.action : undefined;
+  const secondary = action?.secondary?.available ? action.secondary : undefined;
   const api = window.railyard?.hosts;
   const description = action?.description ? <p className="setup-fix-description">{action.description}</p> : null;
   if (action?.id === 'copy_pi_setup' && onCopyPiSetup) {
-    return <>{description}<div className="host-actions"><button type="button" className="primary" onClick={onCopyPiSetup}>{action.label}</button></div></>;
+    return <>{description}<div className="host-actions"><button type="button" className="primary" onClick={onCopyPiSetup}>{action.label}</button></div>
+      {secondary && <><AssistedFix action={secondary} onOpenFix={onOpenFix} primary={false} /><div className="host-actions">{retryButton(onRetry)}</div></>}</>;
   }
   if (action?.id === 'accept_host_key' && api?.scanHostKey) return <HostKeyFix host={host} action={action} onRetry={onRetry} onHost={onHost} />;
-  if (action?.id === 'enable_linger' && api?.enableLinger) return <LingerFix host={host} action={action} onRetry={onRetry} onHost={onHost} />;
-  if (action?.id === 'remove_host_key') {
+  if (action?.id === 'enable_linger' && api?.enableLinger) return <LingerFix host={host} action={action} onRetry={onRetry} onHost={onHost} onOpenFix={onOpenFix} />;
+  if (action?.id === 'remove_host_key' && !action.command) {
     // A changed key: no button accepts it. Only the command to remove the old key, run by the user.
-    return <>{description}
-      {action.command ? <CommandLine command={action.command} what="remove the old host key" /> : <p className="host-message">Remove the old key with ssh-keygen -R for this host, then check again.</p>}
+    return <>{description}<p className="host-message">Remove the old key with ssh-keygen -R for this host, then check again.</p>
       <div className="host-actions">{retryButton(onRetry)}</div></>;
+  }
+  if (action?.kind === 'assisted' && action.command) {
+    return <>
+      <AssistedFix action={action} onOpenFix={onOpenFix} />
+      {secondary && <AssistedFix action={secondary} onOpenFix={onOpenFix} primary={false} />}
+      <div className="host-actions">{retryButton(onRetry, !onOpenFix)}</div>
+    </>;
   }
   return <div className="host-actions">{retryButton(onRetry, step.status === 'action')}</div>;
 }
@@ -1029,7 +1087,7 @@ function HostKeyFix({ host, action, onRetry, onHost }: { host: RailyardHost; act
 }
 
 /** Linger: enable it without sudo; when the host refuses, show the sudo command to run there. */
-function LingerFix({ host, action, onRetry, onHost }: { host: RailyardHost; action: HostSetupAction; onRetry: () => void; onHost: (host: RailyardHost) => void }) {
+function LingerFix({ host, action, onRetry, onHost, onOpenFix }: { host: RailyardHost; action: HostSetupAction; onRetry: () => void; onHost: (host: RailyardHost) => void; onOpenFix?: OpenFix }) {
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<{ command: string | null } | null>(null);
   const [error, setError] = useState('');
@@ -1045,9 +1103,10 @@ function LingerFix({ host, action, onRetry, onHost }: { host: RailyardHost; acti
   }
   if (refused) {
     return <>
-      <p className="host-message">{host.alias} did not allow this without an administrator. Run this command on {host.alias} in a terminal (it asks for your password there), then check again.</p>
-      {refused.command ? <CommandLine command={refused.command} what="keep work running after logout" /> : <p className="host-message">Ask an administrator of {host.alias} to run “sudo loginctl enable-linger” for your user.</p>}
-      <div className="host-actions">{retryButton(onRetry, true)}</div>
+      <p className="host-message">{host.alias} did not allow this without an administrator. This command runs sudo on {host.alias}, which asks for your password there. Railyard doesn’t see what you type, and checks again when it finishes.</p>
+      {refused.command ? <AssistedFix action={{ id: 'sudo_linger', kind: 'assisted', label: 'Run it in a terminal…', available: true, command: refused.command }} onOpenFix={onOpenFix} />
+        : <p className="host-message">Ask an administrator of {host.alias} to run “sudo loginctl enable-linger” for your user.</p>}
+      <div className="host-actions">{retryButton(onRetry, !refused.command || !onOpenFix)}</div>
     </>;
   }
   return <>

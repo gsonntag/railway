@@ -6,8 +6,8 @@
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
-import { SquareTerminal } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import { Check, SquareTerminal } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { EarlyOutput } from './terminal-early';
 
 type Entry = {
@@ -25,7 +25,13 @@ type Entry = {
   closed: boolean;
   /** A remote terminal still running on the host, to attach to instead of opening a new one. */
   attachTo?: string;
+  /** H5: runs an assisted host fix's command instead of a shell. */
+  fix?: FixTarget;
+  /** The fix's command exactly as main runs it, once it has started. */
+  command: string;
+  exitCode: number | null;
 };
+type FixTarget = { hostId: string; hostLabel: string; fix: AssistFix; command?: string };
 
 const entries = new Map<string, Entry>();
 const byTerminal = new Map<string, Entry>();
@@ -63,6 +69,7 @@ function subscribe() {
       entry.term.write('\r\n\x1b[2m[Connection to the host lost. The shell keeps running there; its output comes back when Railyard reconnects.]\x1b[0m\r\n');
     } else {
       entry.state = 'exited';
+      entry.exitCode = event.exitCode;
       byTerminal.delete(event.terminalId);
       early.closed(event.terminalId);
       entry.term.write(`\r\n\x1b[2m[Process exited${event.exitCode ? ` with code ${event.exitCode}` : ''}]\x1b[0m\r\n`);
@@ -85,7 +92,7 @@ function receive(entry: Entry, data: string) {
 const appShortcut = (event: KeyboardEvent) => (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
   && (['j', 'n', '\\'].includes(event.key.toLowerCase()) || event.code === 'Backslash');
 
-function entryFor(tabId: string, attachTo?: string): Entry {
+function entryFor(tabId: string, attachTo?: string, fix?: FixTarget): Entry {
   let entry = entries.get(tabId);
   if (entry) return entry;
   const term = new Terminal({
@@ -101,7 +108,7 @@ function entryFor(tabId: string, attachTo?: string): Entry {
   term.attachCustomKeyEventHandler((event) => !appShortcut(event));
   const element = document.createElement('div');
   element.className = 'terminal-surface';
-  entry = { tabId, terminalId: null, term, fit, element, state: 'idle', message: '', unseen: false, visible: false, opened: false, closed: false, attachTo };
+  entry = { tabId, terminalId: null, term, fit, element, state: 'idle', message: '', unseen: false, visible: false, opened: false, closed: false, attachTo, fix, command: fix?.command ?? '', exitCode: null };
   const current = entry;
   term.onData((data) => { if (current.terminalId && current.state === 'open') api()?.input(current.terminalId, data).catch(() => {}); });
   term.onResize(({ cols, rows }) => { if (current.terminalId && current.state === 'open') api()?.resize(current.terminalId, cols, rows).catch(() => {}); });
@@ -122,7 +129,15 @@ async function start(entry: Entry, sessionId: string) {
   notify();
   try {
     let terminalId: string;
-    if (entry.attachTo) {
+    const hosts = window.railyard?.hosts;
+    if (entry.fix) {
+      // H5: main builds the command from the host and fix IDs, and says exactly what it runs.
+      if (!hosts?.openFixTerminal) throw new Error('Terminals need the Railyard desktop app. Copy the command and run it in a terminal.');
+      const opened = await hosts.openFixTerminal(entry.fix.hostId, entry.fix.fix, Math.max(2, entry.term.cols), Math.max(1, entry.term.rows));
+      terminalId = opened.terminalId;
+      entry.command = opened.command;
+      if (entry.closed) { early.closed(terminalId); terminals.close(terminalId).catch(() => {}); return; }
+    } else if (entry.attachTo) {
       // A remote shell that kept running: its recent output first, then live output.
       const attached = await terminals.attach(sessionId, entry.attachTo);
       terminalId = attached.terminalId;
@@ -179,6 +194,16 @@ export function useUnseenOutput() {
   return (tabId: string) => entries.get(tabId)?.unseen ?? false;
 }
 
+/** An assisted fix's command line, with a copy button: it can always be run by hand instead. */
+function FixCommand({ command }: { command: string }) {
+  const [copied, setCopied] = useState(false);
+  async function copy() {
+    try { await navigator.clipboard.writeText(command); setCopied(true); } catch { setCopied(false); }
+  }
+  return <div className="terminal-fix-command"><code>{command}</code>
+    <button type="button" aria-label="Copy the command" onClick={() => void copy()}>{copied ? <><Check /> Copied</> : 'Copy'}</button></div>;
+}
+
 type TerminalViewProps = {
   tabId: string;
   sessionId: string;
@@ -191,18 +216,20 @@ type TerminalViewProps = {
   ready: boolean;
   /** A remote terminal that kept running, restored as this tab. */
   attachTo?: string;
+  /** H5: an assisted host fix: runs its command on this computer, whatever the session. */
+  fix?: FixTarget;
 };
 
-export function TerminalView({ tabId, sessionId, title, visible, remote, ready, attachTo }: TerminalViewProps) {
+export function TerminalView({ tabId, sessionId, title, visible, remote, ready, attachTo, fix }: TerminalViewProps) {
   useRegistry();
   const host = useRef<HTMLDivElement>(null);
   const available = Boolean(api());
   const existing = entries.get(tabId);
-  const show = available && (ready || existing !== undefined && existing.state !== 'idle');
+  const show = available && (ready || Boolean(fix) || existing !== undefined && existing.state !== 'idle');
 
   useLayoutEffect(() => {
     if (!show || !host.current) return;
-    const entry = entryFor(tabId, attachTo);
+    const entry = entryFor(tabId, attachTo, fix);
     host.current.appendChild(entry.element);
     if (!entry.opened) {
       entry.term.open(entry.element);
@@ -235,15 +262,25 @@ export function TerminalView({ tabId, sessionId, title, visible, remote, ready, 
   }, [show, visible, tabId, sessionId]);
 
   if (!available) {
+    // Without terminals, an assisted fix is still its command, to copy and run by hand.
+    if (fix?.command) return <div className="side-panel-placeholder"><SquareTerminal /><p>Run this command in a terminal, then check {fix.hostLabel} again.</p><FixCommand command={fix.command} /></div>;
     return <div className="side-panel-placeholder"><SquareTerminal /><p>Terminals need the Railyard desktop app.</p></div>;
   }
   if (!show) {
     return <div className="side-panel-placeholder"><SquareTerminal /><p>Send a first message in this session, then {title} opens a shell in its folder.</p></div>;
   }
   const state = existing?.state;
+  const command = existing?.command || fix?.command || '';
+  const after = fix?.fix === 'install_git' ? 'Railyard refreshes the Diff tab.' : `Railyard checks ${fix?.hostLabel} again.`;
+  const exitCode = existing?.exitCode;
   return <div className="terminal-view">
+    {fix && <div className="terminal-fix" role="group" aria-label="Command">
+      <p>{state === 'exited' ? `The command finished${exitCode ? ` with code ${exitCode}` : ''}. ${after}`
+        : `Runs on this computer. Type what it asks for here; Railyard doesn’t see it. When it finishes, ${after}`}</p>
+      {command && <FixCommand command={command} />}
+    </div>}
     <div ref={host} className="terminal-host" aria-label={`${title} terminal`} />
     {state === 'failed' && <p className="terminal-message" role="alert">{existing?.message}</p>}
-    {state === 'opening' && <p className="terminal-message" role="status">{attachTo ? 'Reattaching to the shell on the host…' : remote ? 'Starting the shell on the host…' : 'Starting the shell…'}</p>}
+    {state === 'opening' && <p className="terminal-message" role="status">{fix ? 'Starting the command…' : attachTo ? 'Reattaching to the shell on the host…' : remote ? 'Starting the shell on the host…' : 'Starting the shell…'}</p>}
   </div>;
 }

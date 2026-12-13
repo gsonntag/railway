@@ -228,13 +228,28 @@ class TerminalService {
     this.closing = false;
   }
 
-  /** Starts the login shell in cwd. The caller has already resolved cwd from a session. */
-  async open({ owner, cwd, cols = 80, rows = 24 }) {
+  /**
+   * Starts the login shell in cwd. The caller has already resolved cwd from a session.
+   * command: { file, args } runs that program instead of the shell, with that argument array
+   * and no shell in between (host setup's assisted fixes, electron/host-assist.cjs). onExit
+   * gets only { exitCode, signal } when it ends: the output still goes only to the owner.
+   */
+  async open({ owner, cwd, cols = 80, rows = 24, command = null, onExit = null }) {
     if (this.closing) throw new Error('Railyard is closing.');
     const shell = this.shell ?? loginShell(this.env);
+    let file = shell;
+    let args = ['-l'];
+    if (command) {
+      if (typeof command.file !== 'string' || !command.file || !Array.isArray(command.args)
+        || ![command.file, ...command.args].every((word) => typeof word === 'string' && !word.includes('\0'))) throw new Error('Invalid terminal command.');
+      // Found on PATH as a shell would find it, so the program run is the one the command names.
+      file = command.file.includes('/') ? command.file : findProgram(command.file, this.env);
+      if (!file || !isExecutable(file)) throw new Error(`${command.file} was not found on this computer.`);
+      args = [...command.args];
+    }
     const terminalId = randomBytes(16).toString('base64url');
-    const child = this.backend.spawn(shell, ['-l'], { cwd, env: shellEnvironment(this.env, shell), cols: dimension(cols, 80), rows: dimension(rows, 24) });
-    const terminal = { id: terminalId, owner, child, pending: '', timer: null, unacked: 0, paused: false, exited: false, ending: false, closing: null };
+    const child = this.backend.spawn(file, args, { cwd, env: shellEnvironment(this.env, shell), cols: dimension(cols, 80), rows: dimension(rows, 24) });
+    const terminal = { id: terminalId, owner, child, command: Boolean(command), pending: '', timer: null, unacked: 0, paused: false, exited: false, ending: false, closing: null };
     this.terminals.set(terminalId, terminal);
     child.onData((data) => this.output(terminal, data));
     child.onExit(({ exitCode, signal: exitSignal }) => {
@@ -242,6 +257,9 @@ class TerminalService {
       this.flush(terminal);
       this.terminals.delete(terminalId);
       this.emit(owner, { type: 'exit', terminalId, exitCode: exitCode ?? null, signal: exitSignal ?? null });
+      if (onExit) {
+        try { onExit({ exitCode: exitCode ?? null, signal: exitSignal ?? null }); } catch {}
+      }
     });
     // A backend that learns the shell's process ID after spawning (scriptBackend) says when.
     if (child.ready) {
@@ -306,6 +324,8 @@ class TerminalService {
   async busy(owner, terminalId) {
     const terminal = this.get(owner, terminalId);
     if (terminal.exited) return false;
+    // A command terminal is its program: closing it stops that program.
+    if (terminal.command) return true;
     try {
       const group = Number((await this.ps(['-o', 'tpgid=', '-p', String(terminal.child.pid)])).trim());
       return Number.isInteger(group) && group > 0 && group !== terminal.child.pid;

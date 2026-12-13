@@ -43,15 +43,19 @@ declare global {
   type HostSetupStepStatus = 'pending' | 'running' | 'ok' | 'action' | 'failed' | 'unchecked';
   /** A one-click or assisted fix. `available: false` until a later goal adds it; the window offers Retry. */
   interface HostSetupAction {
-    id: 'accept_host_key' | 'remove_host_key' | 'copy_ssh_key' | 'enable_linger' | 'copy_pi_setup';
+    id: 'accept_host_key' | 'enable_linger' | 'copy_pi_setup' | AssistFix;
     kind: 'one-click' | 'assisted';
     label: string;
     available: boolean;
     /** What will happen, in plain words. */
     description?: string;
-    /** An assisted fix's exact command, for the user to run. */
+    /** An assisted fix's exact command, shown as it will run. */
     command?: string;
+    /** A second fix offered next to this one, e.g. ssh-add beside ssh-copy-id. */
+    secondary?: HostSetupAction;
   }
+  /** H5: assisted fixes, run in a local terminal tab by host ID and fix ID. */
+  type AssistFix = 'copy_ssh_key' | 'add_ssh_key' | 'create_ssh_key' | 'remove_host_key' | 'sudo_linger' | 'pi_login' | 'install_git';
   /** An unknown host key, fetched for the user to compare. Only types and fingerprints. */
   type HostKeyScan = { trusted: true } | { trusted?: undefined; alias: string; hostname: string; port: number; keys: { type: string; name: string; fingerprint: string }[] };
   interface HostSetupStep {
@@ -155,6 +159,8 @@ declare global {
     | { type: 'settled'; sessionId: string; turnId: string; aborted: boolean; failed: boolean; errorMessage?: string }
     | { type: 'exit'; sessionId: string }
     | { type: 'host'; host: RailyardHost }
+    /** An assisted fix's command exited (its exit code only). Setup fixes check the host again. */
+    | { type: 'host-fix'; hostId: string; fix: AssistFix; exitCode: number | null }
     | { type: 'synced'; sessionId: string; hostId: string; state: SavedSessionState; activeTurnId: string | null; replayed: number };
 
   type TerminalEvent =
@@ -322,6 +328,8 @@ declare global {
         cancelHostKey?(hostId: string): Promise<{ cancelled: boolean }>;
         /** loginctl enable-linger on the host, without sudo; when refused, the sudo command to run. */
         enableLinger?(hostId: string): Promise<{ enabled: true; host: RailyardHost } | { enabled: false; command: string | null }>;
+        /** H5: opens a terminal running an assisted fix's command; main builds it. Returns the command as it runs. */
+        openFixTerminal?(hostId: string, fix: AssistFix, cols: number, rows: number): Promise<{ terminalId: string; command: string }>;
         /** Terminals still open on a host (none known while it is disconnected). */
         terminals(hostId: string): Promise<{ connected: boolean; terminals: HostTerminalInfo[] }>;
         closeTerminal(hostId: string, terminalId: string): Promise<{ closed: boolean }>;

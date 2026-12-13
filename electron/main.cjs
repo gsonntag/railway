@@ -11,6 +11,7 @@ const { createTerminalHandlers, registerTerminalHandlers } = require('./terminal
 const { createGitHandlers, registerGitHandlers, createCommitMessageHandlers, registerOwnedHandlers } = require('./git-handlers.cjs');
 const { TerminalService } = require('../runner/terminal.cjs');
 const { RemoteTerminals } = require('./remote-terminals.cjs');
+const { createAssistHandlers } = require('./host-assist.cjs');
 
 const origin = 'railyard://workspace';
 // xterm.js sets its theme and cell sizes in <style> elements, hence style-src-elem. default-src
@@ -112,6 +113,9 @@ app.whenReady().then(async () => {
   // Remote sessions' terminals run in the relay on their host and survive Railyard quitting.
   remoteTerminals = new RemoteTerminals({ hosts: hostRegistry, emit: terminalEvent });
   registerTerminalHandlers(ipcMain, createTerminalHandlers({ terminals, store: sessionStore, server: localServer, remote: remoteTerminals }), () => mainWindow);
+  // Host setup's assisted fixes (H5): a local terminal running the exact command, in the home
+  // folder, owned by the window like any terminal. Main learns only its exit code.
+  registerTerminalHandlers(ipcMain, createAssistHandlers({ terminals, hosts: hostRegistry, home: app.getPath('home') }), () => mainWindow);
   // The Diff tab's git operations, by session ID: here, or on a remote session's host through
   // its relay. Diffs and commit messages are never logged.
   registerGitHandlers(ipcMain, createGitHandlers({ store: sessionStore, server: localServer, hosts: hostRegistry }), () => mainWindow);

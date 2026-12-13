@@ -71,6 +71,13 @@ async function makeSshFixture(extraEnv = {}) {
   // The same script answers as ssh-keyscan (H4), with the fake hosts' keys.
   fs.copyFileSync(join(__dirname, 'fake-ssh.cjs'), join(bin, 'ssh-keyscan'));
   fs.chmodSync(join(bin, 'ssh-keyscan'), 0o755);
+  // H5: and as ssh-copy-id and ssh-add. ssh -G names keys/id_ed25519 as this computer's key.
+  for (const program of ['ssh-copy-id', 'ssh-add']) {
+    fs.copyFileSync(join(__dirname, 'fake-ssh.cjs'), join(bin, program));
+    fs.chmodSync(join(bin, program), 0o755);
+  }
+  fs.mkdirSync(join(root, 'keys'));
+  fs.writeFileSync(join(root, 'keys', 'id_ed25519.pub'), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFakeFake me@here\n');
   // Never the real nodejs.org: a host that needs Node.js gets the fixture archive.
   const nodeDist = makeNodeDist(join(root, 'node-dist'));
   // Never the real npm registry: a host that needs Pi gets the fixture package.

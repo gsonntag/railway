@@ -13,6 +13,7 @@ const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settled
 const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-runner.cjs');
 const { agentDir, piModelsCheck } = require('../runner/pi-setup.cjs');
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
+const { validateFix, SETUP_FIXES } = require('./host-assist.cjs');
 
 const HOSTS_VERSION = 1;
 const HOST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -98,6 +99,10 @@ class RemoteHost extends EventEmitter {
     this.retryDelay = 0;
     this.facts = null;
     this.steps = null; // the last setup run's checklist (electron/host-setup.cjs)
+    // H5: values the assisted fixes need, kept from the last failure: Pi's provider when Pi is
+    // not signed in, and the user linger was refused for.
+    this.piProvider = null;
+    this.lingerUser = null;
   }
 
   get id() { return this.record.id; }
@@ -187,6 +192,7 @@ class RemoteHost extends EventEmitter {
       this.recordNode(ssh.node);
       this.recordPi(ssh.pi);
       const code = error?.code ?? 'closed';
+      this.piProvider = code === 'pi_signin' && typeof error.provider === 'string' ? error.provider : null;
       const message = error instanceof HostError ? error.message : `Railyard could not connect to ${this.record.label}. Retry to reconnect.`;
       this.setStatus(TRANSIENT.has(code) ? 'disconnected' : 'attention', message, code);
       throw new HostError(message, code);
@@ -447,10 +453,59 @@ class HostRegistry {
   async enableLinger(hostId) {
     const host = this.remote(hostId);
     const result = await this.makeSsh(host.sshOptions()).enableLinger();
-    if (!result.enabled) return { enabled: false, command: result.command };
+    if (!result.enabled) {
+      host.lingerUser = result.user ?? null;
+      return { enabled: false, command: result.command ?? null };
+    }
     await host.connect().catch(() => {});
     this.scheduleIdle(host);
     return { enabled: true, host: host.info() };
+  }
+
+  // ---- Assisted fixes (H5, electron/host-assist.cjs) ---------------------------------
+  // The window asks by host ID and fix ID only. Main builds the command from validated values
+  // it holds, and only for a fix the host needs now. Railyard runs it in a terminal the user
+  // types in, and learns only its exit code.
+
+  // Returns { fix, file, args, display }.
+  async assistedCommand(hostId, fix) {
+    const host = this.remote(hostId);
+    validateFix(fix);
+    const needs = (ok) => {
+      if (!ok) throw new HostError(`${host.record.label} doesn't need this fix now. Check the host again.`, 'fix_not_needed');
+    };
+    const ssh = this.makeSsh(host.sshOptions());
+    switch (fix) {
+      case 'copy_ssh_key': case 'add_ssh_key': case 'create_ssh_key':
+        needs(host.code === 'auth' && host.status !== 'connected');
+        return ssh.assistedCommand(fix);
+      case 'remove_host_key':
+        needs(host.code === 'host_key_changed' && host.status !== 'connected');
+        return ssh.assistedCommand(fix);
+      case 'sudo_linger':
+        needs(host.code === 'linger' && host.status !== 'connected' && Boolean(host.lingerUser));
+        return ssh.assistedCommand(fix, { user: host.lingerUser });
+      case 'pi_login':
+        needs(host.code === 'pi_signin' && host.status !== 'connected' && Boolean(host.piProvider));
+        return ssh.assistedCommand(fix, { provider: host.piProvider, piPath: host.record.pi?.path ?? null, nodePath: host.record.node?.path ?? null });
+      case 'install_git':
+        // The host check's OS facts, from the last connection.
+        needs(Boolean(host.facts?.os));
+        return ssh.assistedCommand(fix, { os: host.facts.os, osVersion: host.facts.osVersion });
+      default:
+        throw new Error('Invalid fix.');
+    }
+  }
+
+  // The fix's command exited (exitCode only; its output was never read). A setup fix runs the
+  // setup again, from the first step, so the failed step and the rest are checked. The window
+  // hears of it either way, e.g. to refresh the Diff tab after git was installed.
+  afterAssist(hostId, fix, exitCode) {
+    const host = this.hosts.get(hostId);
+    if (!host) return;
+    this.emit({ type: 'host-fix', hostId, fix, exitCode: Number.isInteger(exitCode) ? exitCode : null });
+    if (!SETUP_FIXES.has(fix) || this.closed) return;
+    host.connect().then(() => this.scheduleIdle(host), () => {});
   }
 
   // ---- Copying a Pi setup ------------------------------------------------------

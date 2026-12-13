@@ -337,6 +337,14 @@ select option { background: #24262b; color: var(--text); }
 .side-panel-content:has(> .terminal-view) { overflow: hidden; }
 .terminal-view { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; background: #17181b; }
 .terminal-host { flex: 1; min-height: 0; padding: 6px 0 4px 10px; }
+.terminal-fix { display: grid; gap: 5px; padding: 8px 10px; border-bottom: 1px solid #2c2e33; background: #1d1f23; color: var(--muted); font-size: 12px; }
+.terminal-fix p { margin: 0; line-height: 1.35; }
+.terminal-fix-command { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.terminal-fix-command code { flex: 1; min-width: 0; padding: 2px 6px; border-radius: 4px; background: #26282d; color: var(--body); font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.terminal-fix-command button { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid #484b52; border-radius: 5px; background: #292b31; color: var(--text); font-size: 11px; }
+.terminal-fix-command svg { width: 11px; height: 11px; }
+.side-panel-placeholder .terminal-fix-command { max-width: 100%; }
+.diff-state-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
 .terminal-surface { width: 100%; height: 100%; }
 .terminal-surface .xterm { height: 100%; }
 .terminal-surface .xterm-viewport { background-color: #17181b !important; }
@@ -456,6 +464,8 @@ select option { background: #24262b; color: var(--text); }
 @media (prefers-reduced-motion: reduce) { .setup-step-icon svg.is-spinning { animation: none; } }
 .setup-step-detail { display: grid; gap: 5px; margin: 3px 0 4px 19px; }
 .setup-step-detail .pi-setup-command { grid-column: auto; margin-top: 0; }
+.assisted-fix { display: grid; gap: 5px; min-width: 0; }
+.assisted-fix .host-actions button svg { width: 12px; height: 12px; }
 .setup-fix-description { margin: 0; color: var(--quiet); line-height: 1.35; overflow-wrap: anywhere; }
 .host-key-check { display: grid; gap: 5px; }
 .host-key-check p code { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }

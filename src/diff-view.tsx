@@ -77,9 +77,14 @@ type DiffTabProps = {
   /** Counts the session's settled Pi turns; a change refreshes the tab. */
   settled: number;
   writeMessage?: CommitMessageWriter;
+  /** H5: opens a terminal tab that installs git on the session's host. */
+  onInstallGit?: () => void;
 };
 
-export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessage }: DiffTabProps) {
+// runner/git.cjs's message when git can't be found, on this computer or on a host.
+const GIT_MISSING = /git is not installed/iu;
+
+export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessage, onInstallGit }: DiffTabProps) {
   const git = window.railyard?.git;
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [statusError, setStatusError] = useState('');
@@ -287,7 +292,11 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
   if (!status) {
     return <div className="diff-tab" ref={root} aria-busy={loading}>
       {toolbar}
-      {statusError ? <div className="diff-state"><p role="alert">{statusError}</p><button type="button" onClick={() => void refresh()}>Try again</button></div>
+      {statusError ? <div className="diff-state"><p role="alert">{statusError}</p>
+        <div className="diff-state-actions">
+          {remote && onInstallGit && GIT_MISSING.test(statusError) && <button type="button" className="primary" onClick={onInstallGit}>Install git on the host…</button>}
+          <button type="button" onClick={() => void refresh()}>Try again</button>
+        </div></div>
         : <div className="diff-state"><p>Reading the repository…</p></div>}
     </div>;
   }

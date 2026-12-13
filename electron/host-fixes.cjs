@@ -13,7 +13,7 @@
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
-const { isAbsolute, join } = require('node:path');
+const { join } = require('node:path');
 
 const KEY_TYPES = new Set(['ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'ssh-rsa',
   'sk-ssh-ed25519@openssh.com', 'sk-ecdsa-sha2-nistp256@openssh.com']);
@@ -98,22 +98,18 @@ function serverKeyFingerprint(stderr) {
   return match ? { type: match[1], fingerprint: match[2] } : null;
 }
 
-// A word for a command shown to the user: as is when it needs no quoting, else in single quotes.
-function shellWord(value) {
-  if (/^[A-Za-z0-9_@%+=:,./-]+$/u.test(value)) return value;
-  return value.includes("'") ? null : `'${value}'`;
-}
-
-// The assisted command that removes a changed key from the known_hosts file ssh uses for this
-// host, as ssh itself suggests it. Railyard only shows it; the user runs it.
-function removeKeyCommand(config, home = os.homedir()) {
-  const name = shellWord(knownHostsName(config));
-  if (!name) return null;
+// What the assisted command that removes a changed key needs, from ssh -G: the name ssh looks
+// the host up by and the known_hosts file ssh uses (null for ~/.ssh/known_hosts, ssh-keygen's
+// default). Railyard only shows and opens the command; the user runs it.
+function removeKeyValues(config, home = os.homedir()) {
   let file = config.knownHostsFiles[0] ?? '~/.ssh/known_hosts';
   if (file.startsWith('~/')) file = join(home, file.slice(2));
-  if (file === join(home, '.ssh', 'known_hosts')) return `ssh-keygen -R ${name}`;
-  const quoted = isAbsolute(file) && !/[\0-\x1f]/u.test(file) ? shellWord(file) : null;
-  return quoted ? `ssh-keygen -f ${quoted} -R ${name}` : null;
+  return { knownHostsName: knownHostsName(config), knownHostsFile: file === join(home, '.ssh', 'known_hosts') ? null : file };
+}
+
+// The command line for it, as shown, or null when a value is not valid.
+function removeKeyCommand(config, home = os.homedir()) {
+  try { return require('./host-assist.cjs').assistedCommand('remove_host_key', removeKeyValues(config, home)).display; } catch { return null; }
 }
 
 // A private temporary known_hosts file listing `keys` under CHECK_ALIAS, for the check before
@@ -138,15 +134,21 @@ echo "linger=$(loginctl show-user "$(id -u)" --property=Linger --value 2>/dev/nu
 `;
 const USER_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]{0,31}$/u;
 
-// The assisted command for a host that refused: by user name when it is a plain one, else by
-// user ID. null when neither is valid.
-function sudoLingerCommand(values) {
-  if (USER_PATTERN.test(values.user ?? '')) return `sudo loginctl enable-linger ${values.user}`;
-  if (/^\d{1,10}$/u.test(values.uid ?? '')) return `sudo loginctl enable-linger ${values.uid}`;
+// The user the assisted sudo command names for a host that refused: the user name when it is a
+// plain one, else the user ID. null when neither is valid.
+function lingerUser(values) {
+  if (USER_PATTERN.test(values.user ?? '')) return values.user;
+  if (/^\d{1,10}$/u.test(values.uid ?? '')) return values.uid;
   return null;
 }
 
+// The command as H4 showed it on the host itself.
+function sudoLingerCommand(values) {
+  const user = lingerUser(values);
+  return user ? `sudo loginctl enable-linger ${user}` : null;
+}
+
 module.exports = {
-  fingerprint, parseKey, parseKeyscan, parseSshConfig, knownHostsName, hostKeyProblem, serverKeyFingerprint, removeKeyCommand, checkKnownHosts,
-  LINGER_SCRIPT, sudoLingerCommand, HOSTNAME_PATTERN, FINGERPRINT_PATTERN, CHECK_ALIAS, SCAN_TIMEOUT_S,
+  fingerprint, parseKey, parseKeyscan, parseSshConfig, knownHostsName, hostKeyProblem, serverKeyFingerprint, removeKeyValues, removeKeyCommand, checkKnownHosts,
+  LINGER_SCRIPT, sudoLingerCommand, lingerUser, USER_PATTERN, HOSTNAME_PATTERN, FINGERPRINT_PATTERN, CHECK_ALIAS, SCAN_TIMEOUT_S,
 };

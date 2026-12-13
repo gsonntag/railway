@@ -45,7 +45,8 @@ test('H4 helpers: ssh -G parsing, known_hosts names, failure kinds and assisted 
   assert.equal(removeKeyCommand(config, '/home/me'), "ssh-keygen -f /tmp/kh -R '[10.0.0.5]:2222'");
   assert.equal(removeKeyCommand({ ...config, port: 22, knownHostsFiles: ['~/.ssh/known_hosts'] }, '/home/me'), 'ssh-keygen -R 10.0.0.5');
   assert.equal(removeKeyCommand({ ...config, port: 22, knownHostsFiles: ['/tmp/my files/kh'] }, '/home/me'), "ssh-keygen -f '/tmp/my files/kh' -R 10.0.0.5");
-  assert.equal(removeKeyCommand({ ...config, port: 22, knownHostsFiles: ["/tmp/it's"] }, '/home/me'), null);
+  assert.equal(removeKeyCommand({ ...config, port: 22, knownHostsFiles: ["/tmp/it's"] }, '/home/me'), "ssh-keygen -f '/tmp/it'\\''s' -R 10.0.0.5");
+  assert.equal(removeKeyCommand({ ...config, port: 22, hostname: '-oProxyCommand=x' }, '/home/me'), null);
   assert.equal(parseSshConfig('hostname h\nport 22\nproxyjump jump\n').proxy, true);
   assert.equal(hostKeyProblem('@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.'), 'changed');
   assert.equal(hostKeyProblem('No ED25519 host key is known for x and you have requested strict checking.\nHost key verification failed.'), 'unknown');
@@ -174,7 +175,8 @@ test('H4.3: linger is enabled with one click, and a refusal offers the assisted 
     const host = await registry.add(`me@${name}`, name);
     const refused = await registry.enableLinger(host.id);
     const user = require('node:os').userInfo().username;
-    assert.deepEqual(refused, { enabled: false, command: `sudo loginctl enable-linger ${user}` }, name);
+    // H5: the sudo command runs on the host, from a terminal here: ssh -t <alias> sudo ...
+    assert.deepEqual(refused, { enabled: false, command: `ssh -t me@${name} sudo loginctl enable-linger ${user}` }, name);
     assert.equal(registry.list().find((item) => item.id === host.id).status, 'attention');
   }
   // Nothing the linger fix ran used sudo.

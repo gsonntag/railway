@@ -66,11 +66,18 @@ const STEPS = [
     },
   },
   {
+    // H5: a refused key is fixed in a terminal the user types in: ssh-copy-id (the password
+    // once), ssh-add (a key's passphrase), or ssh-keygen when there is no key. A host that takes
+    // no keys, or asks for a code after the key, can only be explained.
     id: 'sign_in', label: 'SSH sign-in', resolution: 'assisted',
-    action: { id: 'copy_ssh_key', kind: 'assisted', label: 'Set up key sign-in…', available: false },
+    action: (alias, error) => signInAction(alias, error),
     async check(ctx) {
       const error = await probeError(ctx);
-      if (error?.code === 'auth') throw error;
+      if (error?.code !== 'auth') return;
+      const help = ctx.ssh.signInHelp ? await ctx.ssh.signInHelp(error.methods).catch(() => null) : null;
+      const failure = new HostError(help?.explain === 'no_keys_accepted' ? noKeysMessage(ctx.alias) : error.message, error.code);
+      if (help) failure.signIn = help;
+      throw failure;
     },
   },
   {
@@ -148,11 +155,22 @@ const STEPS = [
     // Needs the relay connection: Pi is asked over it which models it has and whether it is
     // signed in. That is why it runs after the relay starts.
     id: 'pi_signin', label: 'Pi sign-in', resolution: 'one-click',
-    action: (alias) => ({ id: 'copy_pi_setup', kind: 'one-click', label: 'Copy Pi setup from this computer…', available: true,
-      description: `Shows which of this computer's Pi providers and models can be copied to ${alias}. Nothing is copied until you choose; then Railyard checks Pi there again.` }),
+    action: (alias, error) => ({ id: 'copy_pi_setup', kind: 'one-click', label: 'Copy Pi setup from this computer…', available: true,
+      description: `Shows which of this computer's Pi providers and models can be copied to ${alias}. Nothing is copied until you choose; then Railyard checks Pi there again.`,
+      ...(error?.loginCommand ? { secondary: { id: 'pi_login', kind: 'assisted', label: `Sign in to ${error.provider} on ${alias}…`, available: true, command: error.loginCommand,
+        description: `Or sign in with your ${error.provider} account on ${alias}: a terminal here runs Pi's own sign-in there. You type or open what it asks for; Railyard doesn't see it. When it finishes, Railyard checks Pi again.` } } : {}) }),
     async check(ctx) {
       if (!ctx.ssh.connected) return NEEDS_RELAY;
-      ctx.runtime = await ctx.ssh.verifyPi();
+      try {
+        ctx.runtime = await ctx.ssh.verifyPi();
+      } catch (error) {
+        // H5: an account sign-in is assisted: "pi auth login <provider>" on the host, in a terminal.
+        if (error?.code === 'pi_signin' && error.provider && ctx.ssh.assistedCommand) {
+          error.loginCommand = await ctx.ssh.assistedCommand('pi_login', { provider: error.provider, piPath: ctx.ssh.pi?.path ?? null, nodePath: ctx.ssh.node?.path ?? null })
+            .then((command) => command.display, () => null);
+        }
+        throw error;
+      }
       return undefined;
     },
   },
@@ -160,14 +178,38 @@ const STEPS = [
 
 const STEP_IDS = STEPS.map(({ id }) => id);
 
+const noKeysMessage = (alias) => `${alias} asks for a password or a code at every sign-in and does not accept an SSH key alone, so Railyard can't connect to it. Ask ${alias}'s administrator to allow SSH keys without a second factor (PubkeyAuthentication yes and no AuthenticationMethods that require a code in sshd_config), then run "ssh-copy-id ${alias}" in a terminal and retry.`;
+
+// The sign-in step's fix (H5), from SshHost.signInHelp: the assisted command to open in a
+// terminal, plus ssh-add when the agent holds no keys. null: explain only.
+function signInAction(alias, error) {
+  const help = error?.signIn;
+  if (!help) return { id: 'copy_ssh_key', kind: 'assisted', label: 'Set up key sign-in…', available: false };
+  if (!help.primary || !help.command) return null;
+  const secondary = help.secondary && help.secondaryCommand ? { id: help.secondary, kind: 'assisted', label: 'Add your key to the SSH agent…', available: true, command: help.secondaryCommand,
+    description: `Your SSH agent has no keys loaded. If your key has a passphrase, Railyard can use it only from the agent: ssh-add asks for the passphrase once${process.platform === 'darwin' ? ' and keeps it in your keychain' : ''}.` } : undefined;
+  if (help.primary === 'create_ssh_key') {
+    return { id: 'create_ssh_key', kind: 'assisted', label: 'Create an SSH key…', available: true, command: help.command,
+      description: `This computer has no SSH key yet. A terminal here runs ssh-keygen, which asks where to save the key and for a passphrase. Then Railyard checks again and offers to copy the key to ${alias}.` };
+  }
+  return { id: 'copy_ssh_key', kind: 'assisted', label: `Copy your SSH key to ${alias}…`, available: true, command: help.command,
+    description: `A terminal here runs ssh-copy-id, which asks for your password on ${alias} once and adds this computer's public key there. Railyard doesn't see what you type. When it finishes, Railyard checks ${alias} again.`,
+    ...(secondary ? { secondary } : {}) };
+}
+
 // The window's view of a step. Messages are the HostErrors' own, which never hold raw ssh output.
+// A step whose fix depends on the failure may have none for it: then it is explain-only (✕).
 function stepView(step, status, error, alias) {
   const view = { id: step.id, label: step.label, status };
   if (error) {
     view.code = error.code ?? 'failed';
     view.message = error.message;
   }
-  if (status === 'action' && step.action) view.action = { ...(typeof step.action === 'function' ? step.action(alias, error) : step.action) };
+  if (status === 'action' && step.action) {
+    const action = typeof step.action === 'function' ? step.action(alias, error) : step.action;
+    if (action) view.action = { ...action, ...(action.secondary ? { secondary: { ...action.secondary } } : {}) };
+    else view.status = 'failed';
+  }
   return view;
 }
 
@@ -179,7 +221,7 @@ async function runSetup(ssh, { checksOnly = false, onProgress = () => {}, stopIf
   let probed = null;
   let current = 0;
   const views = STEPS.map((step) => stepView(step, 'pending'));
-  const report = () => onProgress(views.map((view) => ({ ...view, ...(view.action ? { action: { ...view.action } } : {}) })));
+  const report = () => onProgress(views.map((view) => ({ ...view, ...(view.action ? { action: { ...view.action, ...(view.action.secondary ? { secondary: { ...view.action.secondary } } : {}) } } : {}) })));
   const ctx = {
     ssh, alias: ssh.alias, checksOnly, stopIfCancelled, uploaded: false, hello: null, runtime: null,
     probe: () => (probed ??= ssh.probe()),

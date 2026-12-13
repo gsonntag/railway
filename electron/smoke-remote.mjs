@@ -27,6 +27,13 @@ await chmod(join(bin, 'ssh'), 0o755);
 // H4: the same script answers as ssh-keyscan with the fake hosts' keys.
 await copyFile(join(repo, 'tests', 'fake-ssh.cjs'), join(bin, 'ssh-keyscan'));
 await chmod(join(bin, 'ssh-keyscan'), 0o755);
+// H5: and as ssh-copy-id and ssh-add; ssh -G names keys/id_ed25519 as this computer's key.
+for (const program of ['ssh-copy-id', 'ssh-add']) {
+  await copyFile(join(repo, 'tests', 'fake-ssh.cjs'), join(bin, program));
+  await chmod(join(bin, program), 0o755);
+}
+await mkdir(join(root, 'keys'));
+await writeFile(join(root, 'keys', 'id_ed25519.pub'), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFakeFake me@here\n');
 await copyFile(join(repo, 'tests', 'fake-pi.cjs'), localPi);
 await chmod(localPi, 0o755);
 const hostHome = join(root, 'hosts', 'remote-one', 'home');
@@ -652,9 +659,35 @@ try {
   await hostsRegion.getByRole('button', { name: 'Keep work running after you log out of dev@lingerfix-app' }).click();
   await expect(hostsRegion.getByText('Pi on dev@lingerfix-app is not signed in.', { exact: false })).toBeVisible({ timeout: 30_000 });
   await access(join(root, 'hosts', 'lingerfix-app', 'home', '.linger-enabled'));
-  await quit();
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4).`);
+  // H5: a refused key. The button opens ssh-copy-id in a local terminal tab (a real PTY); the
+  // user types the password there; when it exits, Railyard checks the host again and connects.
+  const passwordRow = hostsRegion.getByRole('button', { name: /Password box/u });
+  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByLabel('SSH host').fill('dev@password-only-app');
+  await page.getByLabel('Host label').fill('Password box');
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(passwordRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 30_000 });
+  await expect(hostsRegion.getByText('ssh-copy-id dev@password-only-app', { exact: true })).toBeVisible();
+  await hostsRegion.getByRole('button', { name: 'Copy your SSH key to dev@password-only-app…' }).click();
+  const fixPanel = page.locator('#side-panel');
+  await expect(fixPanel.getByRole('tab', { name: 'Key sign-in · Password box' })).toHaveAttribute('aria-selected', 'true');
+  await expect(fixPanel.getByRole('group', { name: 'Command' }).getByText('ssh-copy-id dev@password-only-app', { exact: true })).toBeVisible();
+  await expect(fixPanel.locator('.xterm-rows')).toContainText("dev@password-only-app's password:", { timeout: 15_000 });
+  const copyIdArgs = (await readFile(join(root, 'ssh-copy-id-args.log'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line).args);
+  assert.deepEqual(copyIdArgs, [['dev@password-only-app']], 'ssh-copy-id ran with exactly the argument shown');
+  await fixPanel.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.type('secret');
+  await page.keyboard.press('Enter');
+  await expect(fixPanel.getByRole('group', { name: 'Command' })).toContainText('The command finished. Railyard checks Password box again.', { timeout: 15_000 });
+  await expect(hostsRegion.getByText('Pi on dev@password-only-app is not signed in.', { exact: false })).toBeVisible({ timeout: 30_000 });
+  await access(join(root, 'hosts', 'password-only-app', 'home', '.ssh', 'authorized_keys'));
+  await quit();
+  // The password went only into the terminal: not into any log, the console or the profile.
+  for (const file of ['ssh-args.log', 'ssh-copy-id-args.log']) assert.ok(!(await readFile(join(root, file), 'utf8')).includes('secret'), file);
+  assert.ok(!consoleOutput.includes('secret'), 'console');
+
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5).`);
 } finally {
   const child = app?.process();
   try {
@@ -662,7 +695,7 @@ try {
   } catch {}
   try { child?.kill('SIGKILL'); } catch {}
   {
-    for (const pidFile of [join(relayDir, 'relay.pid'), ...['nosignin-pi', 'nodl-app', 'nopi-app', 'hostkey-new-app', 'lingerfix-app'].map((name) => join(root, 'hosts', name, 'home', '.railyard', 'relay', 'relay.pid'))]) {
+    for (const pidFile of [join(relayDir, 'relay.pid'), ...['nosignin-pi', 'nodl-app', 'nopi-app', 'hostkey-new-app', 'lingerfix-app', 'password-only-app'].map((name) => join(root, 'hosts', name, 'home', '.railyard', 'relay', 'relay.pid'))]) {
       try { process.kill(Number(await readFile(pidFile, 'utf8')), 'SIGKILL'); } catch {}
     }
     if (process.env.RAILYARD_SMOKE_KEEP) console.log(`Kept ${root}`);
