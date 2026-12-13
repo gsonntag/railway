@@ -166,6 +166,9 @@ test('a refused key: the button opens ssh-copy-id in a terminal tab, shown exact
   // The command exits; main checks the host again and it connects.
   await emitTerminal(page, { type: 'exit', terminalId: `fix${'1'.padStart(19, '0')}`, exitCode: 0, signal: null });
   await expect(command).toContainText('The command finished. Railyard checks Dev box again.');
+  // C1: unlike a shell's tab, an assisted fix's tab stays open with its result.
+  await page.waitForTimeout(300);
+  await expect(command).toContainText('The command finished. Railyard checks Dev box again.');
   await emitLocal(page, { type: 'host-fix', hostId: HOST_ID, fix: 'copy_ssh_key', exitCode: 0 });
   await page.evaluate(() => (window as unknown as { __setHost: (next: Record<string, unknown>) => void }).__setHost({ status: 'connected', code: undefined, message: undefined,
     steps: [] }));

@@ -350,6 +350,9 @@ select option { background: #24262b; color: var(--text); }
 .terminal-surface .xterm-viewport { background-color: #17181b !important; }
 .terminal-message { position: absolute; left: 12px; right: 12px; bottom: 10px; margin: 0; padding: 8px 10px; border: 1px solid #3a3d44; border-radius: 6px; background: #222429; color: var(--muted); font-size: 12px; }
 .terminal-message[role='alert'] { color: #f0b4b4; border-color: #5c3434; }
+.terminal-exited { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.terminal-exited button { flex: none; height: 26px; padding: 0 12px; border: 1px solid #484b52; border-radius: 5px; background: #292b31; color: var(--text); font-size: 12px; }
+.terminal-exited button:hover { background: #33363c; }
 .side-panel-tab-dot { flex: none; width: 6px; height: 6px; border-radius: 100%; background: var(--accent); }
 .side-panel-confirm { position: absolute; inset: 0; z-index: 20; display: grid; place-items: center; padding: 20px; background: #0009; }
 .side-panel-confirm-box { width: min(340px, 100%); padding: 16px; border: 1px solid #3a3d44; border-radius: 8px; background: #222429; box-shadow: 0 14px 40px #0008; }

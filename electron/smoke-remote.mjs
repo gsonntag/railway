@@ -469,6 +469,36 @@ try {
   await hostRow(page).click();
   await expect(hostTerminals).toContainText('No terminals are open on Remote one.', { timeout: 15_000 });
   await hostRow(page).click();
+
+  // C1 and C2: a terminal that survives a relaunch and is reattached, then exits: its tab
+  // closes, and no new shell is ever started for it (not by a reconnect either), so the relay
+  // has no terminal left.
+  const terminalLog = async () => (await readFile(join(relayDir, 'relay.log'), 'utf8')).split('\n').filter((line) => /terminal (opened|ended)/u.test(line));
+  await panelButtons().getByRole('button', { name: 'Terminal' }).click();
+  await page.locator('.side-panel-content:not([hidden]) .xterm').click();
+  await expect.poll(() => screen(page), { timeout: 20_000 }).toContain('$');
+  await quit();
+  page = await launch();
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
+  const reattached = page.getByRole('tab', { name: /^Terminal/u });
+  await expect(reattached).toHaveCount(1, { timeout: 20_000 });
+  await reattached.click();
+  await expect.poll(() => screen(page), { timeout: 20_000 }).toContain('$');
+  const openedBefore = (await terminalLog()).filter((line) => /opened/u.test(line)).length;
+  await page.keyboard.type('exit');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('tab', { name: /^Terminal/u })).toHaveCount(0);
+  await expect.poll(async () => (await terminalLog()).at(-1) ?? '', { timeout: 15_000 }).toMatch(/terminal ended .*\(0 open\)/u);
+  // The connection drops and comes back, and the session is switched away and back.
+  const [panelSsh] = sshChildren(app.process().pid);
+  if (panelSsh) process.kill(Number(panelSsh.trim().split(/\s+/u)[0]), 'SIGKILL');
+  await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
+  await rows(page).filter({ hasText: 'New session' }).click();
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
+  await page.waitForTimeout(6_000);
+  assert.equal((await terminalLog()).filter((line) => /opened/u.test(line)).length, openedBefore, 'no shell was started after the exit');
+  await expect(page.getByRole('tab', { name: /^Terminal/u })).toHaveCount(0);
+  assert.match((await terminalLog()).at(-1), /terminal ended .*\(0 open\)/u, 'the relay has no terminal open');
   await quit();
 
   // A1 criterion 7: archiving a remote session closes its terminals on the host (asking first,
@@ -853,7 +883,7 @@ try {
     assert.ok(!(await readFile(join(envHome, '.railyard', 'relay', 'relay.log'), 'utf8')).includes(value), `relay.log: ${value}`);
   }
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6), and archiving remote sessions (A1: an archived session last seen working doesn't reconnect its host at launch and unarchiving does; archiving closes its terminals on the host and the relay then shuts down when idle; the relay's log and the cached transcript unchanged).`);
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, a reattached terminal that exits closing its tab with no shell started again (C1, C2), the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6), and archiving remote sessions (A1: an archived session last seen working doesn't reconnect its host at launch and unarchiving does; archiving closes its terminals on the host and the relay then shuts down when idle; the relay's log and the cached transcript unchanged).`);
 } finally {
   const child = app?.process();
   try {

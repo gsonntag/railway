@@ -176,6 +176,7 @@ Each session keeps its own tabs. Switching sessions switches the panel, and the 
 
 **Terminals** start your login shell (`$SHELL -l`, or `/bin/sh`) in the session's project folder. A session needs a project folder before it can have a terminal. The terminal is your own shell as your user, the same as one you open yourself.
 
+- **When the shell exits** (`exit`, <kbd>Ctrl</kbd>+<kbd>D</kbd>, or the shell dies), its tab closes, and if it was the last tab the panel hides. A shell that exits with a non-zero code keeps its tab, showing the code, with a **Close** button. Bash's `exit` returns the last command's status, so `exit` right after a failed command keeps the tab too. A host setup command's tab stays open with its result.
 - **On this computer**, a terminal ends when you close its tab or quit Railyard. Railyard ends the shell and everything started from it. Closing a tab that is still running a program asks first.
 - **On a remote host**, the terminal runs in the relay on that host. It keeps running when you quit Railyard or lose the connection. When you open the session again, its terminal tabs come back with their recent output (the last 256 KiB) and continue live. Renamed tabs come back as "Terminal N".
 - **An open remote terminal keeps the relay running.** The relay does not shut down when idle while any terminal is open. The host panel lists each host's open terminals, so you can close forgotten ones there.

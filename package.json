@@ -11,7 +11,7 @@
     "desktop": "npm run build && electron .",
     "postinstall": "node scripts/fix-spawn-helper.cjs",
     "typecheck": "tsc --noEmit",
-    "test": "npm run test:server && tsx --test tests/state.test.ts tests/terminal-early.test.ts",
+    "test": "npm run test:server && tsx --test tests/state.test.ts tests/terminal-early.test.ts tests/terminal-exit.test.ts",
     "test:server": "node --test scripts/fix-spawn-helper.test.cjs scripts/build-relay.test.cjs runner/pi-runner.test.cjs runner/pi-setup.test.cjs relay/relay.test.cjs relay/background.test.cjs electron/ssh-host.test.cjs electron/host-setup.test.cjs electron/host-node.test.cjs electron/host-pi.test.cjs electron/host-fixes.test.cjs electron/host-assist.test.cjs electron/host-maintenance.test.cjs relay/shell-env.test.cjs electron/hosts.test.cjs electron/pi-setup-copy.test.cjs electron/local-server.test.cjs electron/session-store.test.cjs electron/forge-allowlist.test.cjs electron/terminal-handlers.test.cjs electron/git-handlers.test.cjs runner/terminal.test.cjs runner/git.test.cjs runner/commit-message.test.cjs relay/side-panel.test.cjs electron/remote-terminals.test.cjs",
     "test:browser": "playwright test",
     "build": "npm run build:relay && vite build",

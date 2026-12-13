@@ -277,7 +277,7 @@ export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settl
       <TabErrorBoundary title={tab.kind === 'diff' ? 'The Diff tab' : 'This terminal tab'}>
         {tab.kind === 'diff'
           ? <DiffTab sessionId={sessionId} visible={tab.id === active.id} ready={ready} remote={remote} settled={settled} writeMessage={bridgeMessageWriter()} onInstallGit={onInstallGit} />
-          : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote && !tab.fix} ready={ready} attachTo={tab.terminalId} fix={tab.fix} />}
+          : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote && !tab.fix} ready={ready} attachTo={tab.terminalId} fix={tab.fix} onClose={() => void requestClose(tab)} />}
       </TabErrorBoundary>
     </div>)}
     {confirming && <div className="side-panel-confirm" role="alertdialog" aria-modal="true" aria-labelledby="side-panel-confirm-title" aria-describedby="side-panel-confirm-text"

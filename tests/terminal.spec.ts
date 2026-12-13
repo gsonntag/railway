@@ -190,19 +190,71 @@ test('closing a busy terminal asks first; an idle one closes at once', async ({ 
   expect((await fake(page)).closed).toEqual([second.terminalId, first.terminalId]);
 });
 
-test('a shell that exits says so; unstarted sessions show a note instead of a terminal', async ({ page }) => {
+test('C1: a shell that exits with 0 closes its tab; the last one hides the panel and focus goes back to the composer', async ({ page }) => {
+  await openApp(page);
+  await openSession(page, 'Local project');
+  await header(page).getByRole('button', { name: 'Terminal' }).click();
+  await page.keyboard.press('Control+j');
+  await expect.poll(async () => (await fake(page)).opened.length).toBe(2);
+  const [first, second] = (await fake(page)).opened;
+  await expect(page.locator('.side-panel-content:not([hidden]) .xterm-helper-textarea')).toBeFocused();
+  // exit (or Ctrl-D) in Terminal 2: its tab closes, Terminal 1 is shown.
+  await emit(page, { type: 'exit', terminalId: second.terminalId, exitCode: 0, signal: null });
+  await expect(page.getByRole('tab', { name: 'Terminal 2' })).toHaveCount(0);
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toBeFocused();
+  // The last terminal ends too: the panel hides and focus is back in the composer.
+  await page.locator('.side-panel-content:not([hidden]) .xterm').click();
+  await emit(page, { type: 'exit', terminalId: first.terminalId, exitCode: 0, signal: null });
+  await expect(page.getByRole('region', { name: /^Side panel for / })).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused();
+  // Its shell already ended: nothing is closed or opened for it.
+  await page.waitForTimeout(200);
+  expect((await fake(page)).closed).toEqual([]);
+  expect((await fake(page)).opened.length).toBe(2);
+  // A new terminal is a new tab and a new shell.
+  await header(page).getByRole('button', { name: 'Terminal' }).click();
+  await expect(page.getByRole('tab', { name: 'Terminal 3' })).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(async () => (await fake(page)).opened.length).toBe(3);
+});
+
+test('C1: a shell that ends in a hidden session closes its tab there too', async ({ page }) => {
   await openApp(page);
   await openSession(page, 'Local project');
   await header(page).getByRole('button', { name: 'Terminal' }).click();
   await expect.poll(async () => (await fake(page)).opened.length).toBe(1);
   const [first] = (await fake(page)).opened;
+  await openSession(page, 'New Session');
   await emit(page, { type: 'exit', terminalId: first.terminalId, exitCode: 0, signal: null });
-  await expect(visibleScreen(page)).toContainText('[Process exited]');
+  await openSession(page, 'Local project');
+  await expect(page.getByRole('region', { name: /^Side panel for / })).toHaveCount(0);
+  await page.keyboard.press('Control+\\');
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toHaveCount(0);
+});
 
+test('C1: a non-zero exit keeps the tab with its code and a Close button', async ({ page }) => {
+  await openApp(page);
+  await openSession(page, 'Local project');
+  await header(page).getByRole('button', { name: 'Terminal' }).click();
+  await expect.poll(async () => (await fake(page)).opened.length).toBe(1);
+  const [first] = (await fake(page)).opened;
+  await emit(page, { type: 'exit', terminalId: first.terminalId, exitCode: 2, signal: null });
+  const panelContent = page.getByRole('tabpanel', { name: 'Terminal 1' });
+  await expect(panelContent.getByRole('status')).toHaveText(/Exited with code 2\./u);
+  await expect(visibleScreen(page)).toContainText('[Process exited with code 2]');
+  await page.waitForTimeout(200);
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toBeVisible();
+  await panelContent.getByRole('button', { name: 'Close' }).click();
+  await expect(page.getByRole('region', { name: /^Side panel for / })).toHaveCount(0);
+  expect((await fake(page)).opened.length).toBe(1);
+});
+
+test('unstarted sessions show a note instead of a terminal', async ({ page }) => {
+  await openApp(page);
   await openSession(page, 'New Session');
   await header(page).getByRole('button', { name: 'Terminal' }).click();
   await expect(page.getByRole('tabpanel', { name: 'Terminal 1' })).toContainText('Send a first message in this session');
-  expect((await fake(page)).opened.length).toBe(1);
+  expect((await fake(page)).opened.length).toBe(0);
 });
 
 test('T6: a remote session gets its running terminals back with recent output, opens new ones on the host, and the host panel lists them', async ({ page }) => {
@@ -270,7 +322,8 @@ test('C2: a terminal that exited never starts or attaches again, even when a sta
   const after = await fake(page);
   expect(after.opened.length).toBe(1);
   expect(after.attached).toEqual([[REMOTE_ID, REMOTE_TERMINAL]]);
-  await expect(page.getByRole('tab', { name: /^Terminal 3/u })).toHaveCount(0);
+  // C1: both tabs closed when their shells ended, and none came back.
+  await expect(page.getByRole('tab', { name: /^Terminal/u })).toHaveCount(0);
 });
 
 test('arrow keys, Home and End select a terminal tab without moving focus into the shell; a click, Enter or Space on the tab, or a new terminal, does', async ({ page }) => {

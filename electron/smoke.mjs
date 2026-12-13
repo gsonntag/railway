@@ -166,6 +166,18 @@ async function checkTerminals(page, folder) {
   await expect(page.getByRole('tab', { name: 'Terminal 2' })).toHaveCount(0);
   assert.ok(await ended(secondShell), 'closing the tab ended its shell');
   await expect(page.getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true');
+  // C1: `exit` in a shell closes its tab (no "[Process exited]" left behind).
+  await page.keyboard.press('Control+j');
+  await expect(page.getByRole('tab', { name: 'Terminal 3' })).toHaveAttribute('aria-selected', 'true');
+  const third = page.locator('.side-panel-content:not([hidden]) .xterm');
+  await third.click();
+  await expect.poll(() => screen(page)).toContain('$');
+  const thirdShell = Number(await run(page, 'echo $$'));
+  await page.keyboard.type('exit');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('tab', { name: 'Terminal 3' })).toHaveCount(0);
+  assert.ok(await ended(thirdShell), 'exit ended the shell');
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true');
   return [shell, child];
 }
 
@@ -583,7 +595,7 @@ try {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((entry) => entry.title);
   assert.deepEqual(titles.filter((title) => title !== 'New session' && title !== 'Write in the other project'), expectedOrder, 'the unarchived session is back at its place by last activity');
   await quit();
-  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, no shell left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged).`);
+  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, exit closes the tab, no shell left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged).`);
 } finally {
   try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
 }

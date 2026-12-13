@@ -9,6 +9,7 @@ import '@xterm/xterm/css/xterm.css';
 import { Check, SquareTerminal } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { EarlyOutput } from './terminal-early';
+import { exitOutcome } from './terminal-exit';
 
 type Entry = {
   tabId: string;
@@ -49,6 +50,8 @@ function remember(set: Set<string>, id: string) {
   while (set.size > MAX_FINISHED) set.delete(set.values().next().value as string);
 }
 const listeners = new Set<() => void>();
+// C1: told when a tab's shell ended and the tab should close (local.tsx closes it in its panel).
+const endListeners = new Set<(tabId: string) => void>();
 let version = 0;
 let unsubscribe: (() => void) | null = null;
 
@@ -85,10 +88,27 @@ function subscribe() {
       remember(finishedTabs, entry.tabId);
       byTerminal.delete(event.terminalId);
       early.closed(event.terminalId);
+      if (exitOutcome(event, Boolean(entry.fix)) === 'close') {
+        notify();
+        ended(entry.tabId);
+        return;
+      }
       entry.term.write(`\r\n\x1b[2m[Process exited${event.exitCode ? ` with code ${event.exitCode}` : ''}]\x1b[0m\r\n`);
       notify();
     }
   });
+}
+
+/** The tab's shell ended: its tab closes, or with nobody to close it, its terminal does. */
+function ended(tabId: string) {
+  if (endListeners.size) for (const listener of endListeners) listener(tabId);
+  else closeTerminal(tabId);
+}
+
+/** C1: calls back with the tab ID of each terminal tab whose shell ended and that should close. */
+export function onTerminalEnded(listener: (tabId: string) => void) {
+  endListeners.add(listener);
+  return () => { endListeners.delete(listener); };
 }
 
 function receive(entry: Entry, data: string) {
@@ -153,10 +173,11 @@ async function start(entry: Entry, sessionId: string) {
   if (!terminals || entry.state !== 'idle' || entry.closed || finishedTabs.has(entry.tabId)) return;
   subscribe();
   if (entry.attachTo && endedTerminals.has(entry.attachTo)) {
-    // The terminal ended before this tab got to it: nothing to attach to.
+    // The terminal ended before this tab got to it: nothing to attach to, and the tab closes.
     entry.state = 'exited';
     remember(finishedTabs, entry.tabId);
     notify();
+    ended(entry.tabId);
     return;
   }
   entry.state = 'opening';
@@ -214,7 +235,8 @@ export function closeTerminal(tabId: string) {
     remember(endedTerminals, entry.terminalId);
     byTerminal.delete(entry.terminalId);
     early.closed(entry.terminalId);
-    api()?.close(entry.terminalId).catch(() => {});
+    // A shell that already ended has nothing left to close.
+    if (entry.state !== 'exited') api()?.close(entry.terminalId).catch(() => {});
   }
   entry.term.dispose();
   entry.element.remove();
@@ -255,9 +277,11 @@ type TerminalViewProps = {
   attachTo?: string;
   /** H5: an assisted host fix: runs its command on this computer, whatever the session. */
   fix?: FixTarget;
+  /** Closes the tab (the Close button of a shell that exited with an error code). */
+  onClose?: () => void;
 };
 
-export function TerminalView({ tabId, sessionId, title, visible, remote, ready, attachTo, fix }: TerminalViewProps) {
+export function TerminalView({ tabId, sessionId, title, visible, remote, ready, attachTo, fix, onClose }: TerminalViewProps) {
   useRegistry();
   const host = useRef<HTMLDivElement>(null);
   const available = Boolean(api());
@@ -319,6 +343,10 @@ export function TerminalView({ tabId, sessionId, title, visible, remote, ready, 
       {command && <FixCommand command={command} />}
     </div>}
     <div ref={host} className="terminal-host" aria-label={`${title} terminal`} />
+    {state === 'exited' && !fix && <div className="terminal-message terminal-exited" role="status">
+      <span>Exited{exitCode ? ` with code ${exitCode}` : ''}.</span>
+      {onClose && <button type="button" onClick={onClose}>Close</button>}
+    </div>}
     {state === 'failed' && <p className="terminal-message" role="alert">{existing?.message}</p>}
     {state === 'opening' && <p className="terminal-message" role="status">{fix ? 'Starting the command…' : attachTo ? 'Reattaching to the shell on the host…' : remote ? 'Starting the shell on the host…' : 'Starting the shell…'}</p>}
   </div>;

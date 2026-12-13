@@ -441,3 +441,27 @@ test('no output reaches the viewer once closing starts, not even output already 
   await new Promise((resolve) => setTimeout(resolve, 40));
   assert.deepEqual(sent.filter((event) => event.type === 'data'), [{ type: 'data', terminalId, data: 'before' }]);
 });
+
+// C1: a tab closes when its shell ends with 0 and keeps showing a non-zero code, so the exit
+// code must come through as the shell's own, from node-pty here and from `script` on a host.
+for (const [name, makeBackend] of [['node-pty', () => undefined], ['relay backend', (t) => relayBackend(t)]]) {
+  test(`C1 (${name}): exit and Ctrl-D report code 0, a failed exit its own code`, async (t) => {
+    const { root, service, exits, waitFor, run } = fixture(t, makeBackend(t));
+    const owner = {};
+    const opened = async () => {
+      const { terminalId } = await service.open({ owner, cwd: root });
+      await run(owner, terminalId, 'true');
+      return terminalId;
+    };
+    const first = await opened();
+    service.write(owner, first, 'exit\r');
+    assert.equal((await waitFor(() => exits.get(first), 'exit')).exitCode, 0);
+    const second = await opened();
+    service.write(owner, second, '\x04');
+    assert.equal((await waitFor(() => exits.get(second), 'Ctrl-D')).exitCode, 0);
+    const third = await opened();
+    service.write(owner, third, 'exit 7\r');
+    assert.equal((await waitFor(() => exits.get(third), 'exit 7')).exitCode, 7);
+    assert.equal(service.size, 0);
+  });
+}

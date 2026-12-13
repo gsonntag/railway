@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { SidePanel, emptyPanel, panel, usePanelLayout } from './side-panel';
 import type { PanelState } from './side-panel';
-import { closeTerminal, terminalBusy, terminalShown } from './terminal-view';
+import { closeTerminal, onTerminalEnded, terminalBusy, terminalShown } from './terminal-view';
 
 type TurnStatus = 'active' | 'done' | 'error' | 'stopped';
 type LocalTurn = {
@@ -557,6 +557,23 @@ export function LocalApp() {
     if (!host) return;
     changePanel((state) => panel.addFixTerminal(state, { hostId, hostLabel: host.label, fix, ...(command ? { command } : {}) }, `${fixTitles[fix]} · ${host.label}`));
   }
+
+  // C1: a terminal tab whose shell ended (exit, Ctrl-D, the shell died) closes, in whichever
+  // session's panel it is. The last tab closing hides the panel; focus that was in the panel
+  // goes to the next tab, or back to the composer.
+  useEffect(() => onTerminalEnded((tabId) => {
+    const sessionId = Object.keys(panelsRef.current).find((id) => panelsRef.current[id].tabs.some((tab) => tab.id === tabId));
+    const hadFocus = Boolean(document.activeElement?.closest('.side-panel'));
+    closeTerminal(tabId);
+    if (!sessionId) return;
+    updatePanel(sessionId, (state) => panel.close(state, tabId));
+    if (!hadFocus || sessionId !== selectedRef.current?.id) return;
+    const next = panelsRef.current[sessionId];
+    requestAnimationFrame(() => {
+      const tab = next.open && next.activeId ? document.querySelector<HTMLElement>(`.side-panel [data-tab-id="${next.activeId}"]`) : null;
+      (tab ?? composer.current)?.focus();
+    });
+  }), []);
 
   /** Hides the panel. Focus inside it goes back to the composer. */
   function hidePanel() {
