@@ -411,9 +411,11 @@ class HostRegistry {
       const entry = this.store?.get(sessionId);
       if (entry && result.state && entry.state !== result.state) try { this.store.updateSession(sessionId, { state: result.state }); } catch {}
       this.emit({ type: 'synced', sessionId, hostId: host.id, state: result.state, activeTurnId: result.activeTurnId ?? null, replayed: result.replayed ?? 0 });
-      this.scheduleIdle(host);
       return result;
-    }).finally(() => this.syncing.delete(sessionId));
+    }).finally(() => {
+      this.syncing.delete(sessionId);
+      this.scheduleIdle(host); // only now does wanted() stop counting this catch-up
+    });
     this.syncing.set(sessionId, pending);
     return pending;
   }

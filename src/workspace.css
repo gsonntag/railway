@@ -249,3 +249,5 @@ select option { background: #24262b; color: var(--text); }
 .folder-list svg { flex: none; width: 13px; height: 13px; color: var(--quiet); }
 .folder-empty { padding: 6px 8px; color: var(--quiet); font-size: 12px; }
 .folder-chooser-actions { justify-content: flex-end; }
+.host-setting { display: flex; align-items: flex-start; gap: 6px; color: var(--muted); line-height: 1.35; cursor: pointer; }
+.host-setting input { margin: 1px 0 0; accent-color: var(--accent); }

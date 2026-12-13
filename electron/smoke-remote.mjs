@@ -2,7 +2,7 @@
 // on the "remote" host (a temporary home folder). Covers R6 criteria 1 to 5.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { access, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { access, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { _electron as electron, expect } from '@playwright/test';
@@ -172,7 +172,64 @@ try {
   await page.screenshot({ path: join(repo, 'review', `remote-hosts-850x560-${platform}.png`), caret: 'hide' });
   await quit();
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout.`);
+  // R7: per-host auto-reconnect. Turn it on for Remote one, leave a turn working there, and quit.
+  page = await launch();
+  await hostRow(page).click();
+  const setting = page.getByRole('checkbox', { name: 'Reconnect automatically when sessions were working' });
+  await expect(setting).not.toBeChecked();
+  await setting.check();
+  await expect(setting).toBeChecked();
+  const hostsFile = join(profile, 'hosts.json');
+  const savedHosts = JSON.parse(await readFile(hostsFile, 'utf8'));
+  assert.equal(savedHosts.hosts[0].autoReconnect, true);
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
+  await expect(hostRow(page).getByRole('img', { name: 'Connected' })).toBeVisible({ timeout: 20_000 });
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Catch up without opening');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.turn', { hasText: 'Catch up without opening' }).locator('.response p')).toHaveText(/^Fake Pi/u, { timeout: 15_000 });
+  const settledNow = (await relayEvents(sessionId)).filter((record) => record.event.type === 'settled').length;
+  await quit();
+  await expect.poll(async () => (await relayEvents(sessionId)).filter((record) => record.event.type === 'settled').length, { timeout: 15_000 }).toBe(settledNow + 1);
+
+  // Two more hosts: Remote two has the setting on but nothing working (criterion 3); Remote
+  // three has a session last seen working but the setting off (criterion 1).
+  const twoId = '22222222-2222-4222-8222-222222222222';
+  const threeId = '33333333-3333-4333-8333-333333333333';
+  savedHosts.hosts.push({ id: twoId, kind: 'ssh', label: 'Remote two', alias: 'remote-two', autoReconnect: true });
+  savedHosts.hosts.push({ id: threeId, kind: 'ssh', label: 'Remote three', alias: 'remote-three', autoReconnect: false });
+  await writeFile(hostsFile, JSON.stringify(savedHosts));
+  const cacheIndex = JSON.parse(await readFile(join(profile, 'sessions', 'index.json'), 'utf8'));
+  cacheIndex.sessions.push({ id: 'working-on-three', host: { kind: 'ssh', id: threeId }, title: 'Working on three', cwd: '/srv/three', modelId: 'test/test-model', effort: 'low', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', state: 'working' });
+  cacheIndex.sessions.push({ id: 'idle-on-two', host: { kind: 'ssh', id: twoId }, title: 'Idle on two', cwd: '/srv/two', modelId: 'test/test-model', effort: 'low', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', state: 'idle' });
+  await writeFile(join(profile, 'sessions', 'index.json'), JSON.stringify(cacheIndex));
+  const aliases = async () => (await readFile(sshLog, 'utf8')).trim().split('\n').map((line) => JSON.parse(line).args).map((args) => args[args.indexOf('--') + 1]);
+  const callsAtQuit = (await aliases()).length;
+
+  // Criterion 2: launch connects Remote one only and catches up without opening the session.
+  page = await launch();
+  const caughtUp = rows(page).filter({ hasText: 'Hello from Railyard' });
+  await expect(caughtUp.getByRole('img', { name: 'Last seen working' })).toHaveCount(0, { timeout: 20_000 });
+  await expect.poll(async () => JSON.parse(await readFile(join(profile, 'sessions', 'index.json'), 'utf8')).sessions.find((entry) => entry.id === sessionId).state, { timeout: 20_000 }).toBe('idle');
+  await expect(page.locator('.session-row[aria-current=page]')).toHaveText('New session');
+  const launchAliases = (await aliases()).slice(callsAtQuit);
+  assert.ok(launchAliases.length > 0, 'Remote one was contacted');
+  assert.deepEqual([...new Set(launchAliases)], ['dev@remote-one'], 'only the host with the setting on and a working session');
+  // It disconnects once none of its sessions are open or working.
+  await expect(hostRow(page).getByRole('img', { name: 'Disconnected' })).toBeVisible({ timeout: 15_000 });
+  const transcript = JSON.parse(await readFile(join(profile, 'sessions', `${sessionId}.json`), 'utf8')).turns;
+  assert.equal(transcript.at(-1).status, 'done');
+  assert.match(transcript.at(-1).text, /^Fake Pi completed: Catch up without opening/u);
+  await quit();
+
+  // Criterion 3 and 1 again: no working session on an auto-reconnect host means no connection.
+  const callsBefore3 = (await aliases()).length;
+  page = await launch();
+  await page.waitForTimeout(2_000);
+  assert.equal((await aliases()).length, callsBefore3, 'no host is contacted');
+  assert.deepEqual(sshChildren(app.process().pid), []);
+  await quit();
+
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect.`);
 } finally {
   const child = app?.process();
   try {

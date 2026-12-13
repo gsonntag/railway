@@ -26,7 +26,7 @@ async function waitFor(check, timeout = 10_000, message = 'Timed out.') {
   }
 }
 
-async function setup(t, { env = {}, hosts = [], sessions = [] } = {}) {
+async function setup(t, { env = {}, hosts = [], sessions = [], idleMs = 60_000 } = {}) {
   const fixture = await makeSshFixture(env);
   const userData = join(fixture.root, 'userData');
   fs.mkdirSync(join(userData, 'sessions'), { recursive: true });
@@ -39,7 +39,7 @@ async function setup(t, { env = {}, hosts = [], sessions = [] } = {}) {
     const localServer = new LocalServer({ env: fixture.env, executablePath: join(fixture.root, 'no-local-pi'), store, emit: (event) => events.push(event) });
     const registry = new HostRegistry({
       dir: userData, localServer, store, relay: fixture.relay, env: fixture.env, emit: (event) => events.push(event),
-      retryBaseMs: 50, retryMaxMs: 400, idleMs: 60_000,
+      retryBaseMs: 50, retryMaxMs: 400, idleMs,
     });
     registry.load();
     return { store, registry };
@@ -155,4 +155,44 @@ test('hosts.json, remove confirmation, and input validation', async (t) => {
   assert.deepEqual(await handlers['hosts:remove'](HOST_A, true), { removed: true });
   assert.deepEqual(JSON.parse(fs.readFileSync(join(ctx.userData, 'hosts.json'), 'utf8')).hosts, []);
   assert.deepEqual(ctx.fixture.sshCalls(), [], 'removing a host does not contact it');
+});
+
+test('R7: launch reconnects only hosts with the setting on and a session last seen working, then lets go', async (t) => {
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '1200', RAILYARD_FAKE_CHUNKS: '6' }, idleMs: 300 });
+  const host = await ctx.registry.add('dev@delta', 'Delta');
+  assert.equal(ctx.registry.setAutoReconnect(host.id, true).autoReconnect, true);
+  const sessionId = 'remote-auto';
+  fs.mkdirSync(join(ctx.fixture.home('delta'), 'work'));
+  ctx.registry.openSession(sessionId, host.id);
+  await ctx.registry.startSession({ sessionId, hostId: host.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  await ctx.registry.prompt({ sessionId, turnId: 'turn-1', message: 'Finish after quit', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => ctx.events.some((event) => event.type === 'text' && event.sessionId === sessionId));
+  await ctx.registry.close(); // quit mid-turn
+  assert.equal(ctx.store.get(sessionId).state, 'working');
+  const relayLog = () => fs.readFileSync(join(ctx.fixture.relayDir('delta'), 'sessions', sessionId, 'events.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  await waitFor(() => relayLog().some((record) => record.event.type === 'settled'), 15_000);
+
+  // Two more hosts: Echo has the setting on but nothing working; Foxtrot has a session last seen
+  // working but the setting off.
+  const file = join(ctx.userData, 'hosts.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  saved.hosts.push({ id: HOST_A, kind: 'ssh', label: 'Echo', alias: 'echo', autoReconnect: true });
+  saved.hosts.push({ id: HOST_B, kind: 'ssh', label: 'Foxtrot', alias: 'foxtrot', autoReconnect: false });
+  fs.writeFileSync(file, JSON.stringify(saved));
+  ctx.store.createSession({ ...remoteEntry('on-echo', HOST_A, 'idle') });
+  ctx.store.createSession({ ...remoteEntry('on-foxtrot', HOST_B, 'working') });
+  ctx.store.flush?.();
+  const before = ctx.fixture.sshCalls().length;
+  ctx.reopen();
+  assert.deepEqual(ctx.registry.start(), [host.id]);
+  // Catch-up without opening the session: the cache ends idle with the full reply.
+  await waitFor(() => ctx.store.get(sessionId).state === 'idle', 15_000);
+  const turns = ctx.store.readTranscript(sessionId).turns;
+  assert.equal(turns.at(-1).status, 'done');
+  assert.match(turns.at(-1).text, /^Fake Pi completed: Finish after quit/u);
+  // Nothing is open, so the host lets go after the grace period.
+  await waitFor(() => ctx.registry.hosts.get(host.id).status === 'disconnected', 5_000, 'the host disconnects once nothing needs it');
+  const aliases = new Set(ctx.fixture.sshCalls().slice(before).map((args) => args[args.indexOf('--') + 1]));
+  assert.deepEqual([...aliases], ['dev@delta']);
+  assert.deepEqual(sshChildren(), []);
 });

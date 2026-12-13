@@ -117,6 +117,16 @@ export function LocalApp() {
     }
   }
 
+  // Show the new setting at once; put the old one back if saving it fails.
+  function setAutoReconnect(host: RailyardHost, enabled: boolean) {
+    const show = (autoReconnect: boolean) => {
+      hostsRef.current = hostsRef.current.map((entry) => entry.id === host.id ? { ...entry, autoReconnect } : entry);
+      setHosts(hostsRef.current);
+    };
+    show(enabled);
+    return window.railyard?.hosts.setAutoReconnect(host.id, enabled).catch(() => show(!enabled));
+  }
+
   // Catch-up finished for a remote session: reload its transcript from the cache if events
   // were replayed, and adopt the relay's view of whether Pi is still working.
   function onSynced(event: Extract<PiEvent, { type: 'synced' }>) {
@@ -584,6 +594,9 @@ export function LocalApp() {
             {hostPanel === host.id && <div className="host-panel">
               <p className="host-alias">{host.alias}</p>
               {host.message && <p className={host.status === 'attention' ? 'host-error' : 'host-message'}>{host.message}</p>}
+              <label className="host-setting"><input type="checkbox" checked={host.autoReconnect}
+                onChange={(event) => void setAutoReconnect(host, event.target.checked)} />
+                <span>Reconnect automatically when sessions were working</span></label>
               <div className="host-actions">
                 {host.status === 'connected' || host.status === 'connecting'
                   ? <button type="button" onClick={() => window.railyard?.hosts.disconnect(host.id).then(updateHost).catch(() => {})}>Disconnect</button>
