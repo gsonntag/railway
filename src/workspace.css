@@ -200,3 +200,52 @@ select option { background: #24262b; color: var(--text); }
 .message-meta .simulated-tag svg { width: 11px; height: 11px; vertical-align: -2px; }
 .session-state-mark { flex: none; width: 6px; height: 6px; margin-left: auto; border-radius: 50%; background: #d5c896; }
 .session-state-mark.is-failed { background: #d59a90; }
+
+/* Remote hosts */
+.hosts-section { flex: none; max-height: 34%; overflow: auto; padding: 0 8px; scrollbar-width: thin; }
+.hosts-label { display: flex; align-items: center; justify-content: space-between; padding-inline: 7px 0; padding-top: 18px; }
+.add-host { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 10px; font-weight: 600; letter-spacing: 0; text-transform: none; }
+.add-host:hover { background: #2a2c31; color: var(--text); }
+.add-host svg { width: 11px; height: 11px; }
+.host-list { list-style: none; margin: 0; padding: 0; }
+.host-row { min-height: 27px; font-size: 12px; color: #c4c7cf; }
+.host-row svg { flex: none; width: 13px; height: 13px; color: var(--quiet); }
+.host-status { flex: none; width: 7px; height: 7px; margin-left: auto; border-radius: 50%; background: #5d616b; }
+.host-status.is-connected { background: #7fbf8e; }
+.host-status.is-connecting { background: #d5c896; }
+.host-status.is-attention { background: #d59a90; }
+.host-panel, .host-form { display: grid; gap: 6px; margin: 2px 0 8px; padding: 8px; border: 1px solid #33363d; border-radius: 6px; background: #202226; font-size: 11px; }
+.host-form input, .folder-path input { min-width: 0; padding: 5px 7px; border: 1px solid #3b3e46; border-radius: 4px; background: #1a1b1e; color: var(--text); font: inherit; }
+.host-alias { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.host-message, .host-error { margin: 0; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
+.host-error { color: #e3aaa1; }
+.host-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.host-actions button, .folder-path button, .banner-action { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border: 1px solid #484b52; border-radius: 5px; background: #292b31; font-size: 11px; }
+.host-actions button:hover, .folder-path button:hover, .banner-action:hover { background: #33363d; }
+.host-actions button.primary { border-color: var(--accent-border); background: var(--accent-surface); }
+.host-actions button:disabled { opacity: .55; cursor: default; }
+.banner-action { margin-left: auto; flex: none; }
+.banner-action svg { width: 12px; height: 12px; }
+.local-banner > span { min-width: 0; }
+.session-host { flex: none; max-width: 70px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--quiet); font-size: 10px; font-weight: 500; }
+.session-host + .session-state-mark { margin-left: 4px; }
+.session-row .session-host { margin-left: auto; }
+.session-state-mark.is-working { background: #8fb5d9; }
+.machine > svg { width: 13px; height: 13px; }
+.machine select { color: var(--muted); font-size: 12px; max-width: 160px; text-overflow: ellipsis; }
+.folder-chooser-backdrop { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; background: rgb(0 0 0 / 45%); }
+.folder-chooser { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr) auto; gap: 10px; width: min(480px, calc(100vw - 48px)); max-height: min(520px, calc(100vh - 48px)); padding: 14px; border: 1px solid #3b3e46; border-radius: 9px; background: #222429; box-shadow: 0 18px 50px rgb(0 0 0 / 40%); }
+.folder-chooser-header { display: flex; align-items: center; gap: 8px; }
+.folder-chooser-header h2 { margin: 0; font-size: 14px; font-weight: 640; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-chooser-header svg { width: 15px; height: 15px; color: var(--accent); flex: none; }
+.icon-button { margin-left: auto; display: grid; place-items: center; padding: 3px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); }
+.icon-button:hover { background: #2f3238; color: var(--text); }
+.folder-path { display: flex; gap: 6px; }
+.folder-path input { flex: 1; }
+.folder-list { list-style: none; margin: 0; padding: 4px; min-height: 80px; overflow: auto; border: 1px solid #33363d; border-radius: 6px; background: #1c1d21; }
+.folder-list button { display: flex; align-items: center; gap: 7px; width: 100%; padding: 5px 7px; border: 0; border-radius: 4px; background: transparent; text-align: left; font-size: 12px; }
+.folder-list button:hover { background: #2a2c31; }
+.folder-list button span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-list svg { flex: none; width: 13px; height: 13px; color: var(--quiet); }
+.folder-empty { padding: 6px 8px; color: var(--quiet); font-size: 12px; }
+.folder-chooser-actions { justify-content: flex-end; }

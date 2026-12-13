@@ -16,7 +16,7 @@
     "build": "npm run build:relay && vite build",
     "build:relay": "node scripts/build-relay.cjs",
     "package": "npm run build && electron-forge package",
-    "test:app": "node electron/smoke.mjs"
+    "test:app": "node electron/smoke.mjs && node electron/smoke-remote.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.577.0",

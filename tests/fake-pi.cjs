@@ -23,6 +23,7 @@ if (args[0] === 'auth' && args[1] === 'check') {
 let messages = 0;
 let active = false;
 let aborting = false;
+let promptToken = 0; // An aborted turn's loop must not resume when the next prompt starts.
 let models = [{ id: 'test-model', name: 'Test Model', provider: 'test' }];
 try { if (process.env.RAILYARD_FAKE_MODELS) models = JSON.parse(process.env.RAILYARD_FAKE_MODELS); } catch {}
 const scopedModels = process.env.RAILYARD_FAKE_SCOPED?.split(',').map((id) => models.find((model) => model.id === id)).filter(Boolean) ?? [];
@@ -79,6 +80,8 @@ async function handle(request) {
       messages++;
       active = true;
       aborting = false;
+      const token = ++promptToken;
+      const cancelled = () => aborting || token !== promptToken;
       setImmediate(async () => {
         if (aborting) return;
         if (request.message === 'simulate failure') {
@@ -97,12 +100,12 @@ async function handle(request) {
         const delay = Number(process.env.RAILYARD_FAKE_DELAY_MS || 100);
         const size = Math.ceil(text.length / chunks);
         for (let index = 0; index < chunks; index++) {
-          if (aborting) return;
+          if (cancelled()) return;
           const delta = text.slice(index * size, (index + 1) * size);
           if (delta) send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } });
           await new Promise((resolve) => setTimeout(resolve, delay / chunks));
         }
-        if (aborting) return;
+        if (cancelled()) return;
         saveMessage('assistant', text);
         send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } });
         send({ type: 'agent_settled', aborted: false });
