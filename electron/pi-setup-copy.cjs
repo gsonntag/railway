@@ -162,6 +162,16 @@ function selectionPlan(source, destination) {
   return { status: 'different', models, missingModels, defaultDecision: missingModels ? 'add' : 'keep' };
 }
 
+// A base URL as the dialog shows it: a user name, password, query or fragment could carry a
+// secret, so they are replaced with `…`. The full URL is compared, never shown.
+function displayUrl(url) {
+  let parsed;
+  try { parsed = new URL(url); } catch { return url; }
+  const hidden = parsed.username || parsed.password;
+  const tail = parsed.search || parsed.hash ? '?…' : '';
+  return `${parsed.protocol}//${hidden ? '…@' : ''}${parsed.host}${parsed.pathname}${tail}`;
+}
+
 // One row per source provider. `checkable` rows are copied when checked; the others are shown only.
 function providerRows(source, destination, { direction, alias, baseUrlChanges }) {
   const destById = new Map(destination.providers.map((provider) => [provider.id, provider]));
@@ -183,7 +193,7 @@ function providerRows(source, destination, { direction, alias, baseUrlChanges })
     if (status === 'account') row.signIn = direction === 'to_host' ? `ssh -t ${alias} pi auth login ${provider.id}` : `pi auth login ${provider.id}`;
     const change = changes.get(provider.id);
     if (row.checkable && change) {
-      row.baseUrlChange = { from: change.from.filter((url) => text(url, 2048)), to: change.to.filter((url) => text(url, 2048)), env: change.env.filter((name) => ENV_NAME.test(name)) };
+      row.baseUrlChange = { from: change.from.filter((url) => text(url, 2048)).map(displayUrl), to: change.to.filter((url) => text(url, 2048)).map(displayUrl), env: change.env.filter((name) => ENV_NAME.test(name)) };
       row.needsConfirmation = true;
     }
     return row;

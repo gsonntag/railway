@@ -415,3 +415,18 @@ test('the copied model selection keeps providers the destination already has', a
   await copies.apply(plan.token, { providers: ['openai'], selection: 'add' });
   assert.deepEqual(readJson(hostDir, 'settings.json').enabledModels, ['anthropic/claude-x', 'openai/gpt-y'], 'the host keeps its anthropic models, and Azure stays out');
 });
+
+test('a base URL change shown in the plan hides user names, passwords and queries', async (t) => {
+  const root = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-url-display-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const localDir = join(root, 'local');
+  const hostDir = join(root, 'host');
+  writeJson(localDir, 'models.json', { providers: { proxy: { baseUrl: `https://me:${MARKER}@mine.example/v1?key=${MARKER}`, api: 'openai-completions', apiKey: `${MARKER}-k`, models: [{ id: 'm' }] } } });
+  writeJson(hostDir, 'models.json', { providers: { proxy: { baseUrl: `https://elsewhere.example/v1#${MARKER}`, api: 'openai-completions', models: [{ id: 'm' }] } } });
+  const copies = new PiSetupCopies();
+  const plan = await copies.plan({ direction: 'from_host', host: { id: 'host-2', label: 'Host', alias: 'dev@host' }, ends: { local: localEnd(localDir), host: localEnd(hostDir) } });
+  const row = plan.providers.find((item) => item.id === 'proxy');
+  assert.deepEqual(row.baseUrlChange.from, ['https://…@mine.example/v1?…']);
+  assert.deepEqual(row.baseUrlChange.to, ['https://elsewhere.example/v1?…']);
+  assert.equal(JSON.stringify(plan).includes(MARKER), false);
+});
