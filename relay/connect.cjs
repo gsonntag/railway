@@ -16,8 +16,11 @@ function tryConnect(path) {
   });
 }
 
+// The daemon, and Pi under it, outlive this SSH session, so they get only these variables: never
+// SSH_AUTH_SOCK, SSH_CONNECTION, DISPLAY or anything else the session happened to carry.
 function passEnv() {
-  const names = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'RAILYARD_PI_PATH'];
+  const names = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR',
+    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'PI_CODING_AGENT_DIR', 'RAILYARD_PI_PATH'];
   return Object.entries(process.env).filter(([name]) => names.includes(name) || name.startsWith('RAILYARD_RELAY_') || name.startsWith('RAILYARD_FAKE_'));
 }
 
@@ -37,7 +40,7 @@ function startDaemon(paths, script, log) {
     } catch { log('systemd-run failed; starting the daemon directly'); }
   }
   const out = fs.openSync(paths.log, 'a', 0o600);
-  const child = spawn(process.execPath, [script, 'daemon'], { detached: true, stdio: ['ignore', out, out], cwd: paths.home, env: process.env });
+  const child = spawn(process.execPath, [script, 'daemon'], { detached: true, stdio: ['ignore', out, out], cwd: paths.home, env: Object.fromEntries(passEnv()) });
   child.unref();
   fs.closeSync(out);
 }

@@ -8,7 +8,7 @@ const args = process.argv.slice(2);
 function log(record) {
   if (process.env.RAILYARD_FAKE_ARGS_LOG) appendFileSync(process.env.RAILYARD_FAKE_ARGS_LOG, `${JSON.stringify({ pid: process.pid, ...record })}\n`);
 }
-log({ args, cwd: process.cwd() });
+log({ args, cwd: process.cwd(), ...(process.env.RAILYARD_FAKE_LOG_ENV === '1' ? { envNames: Object.keys(process.env).sort() } : {}) });
 if (args[0] === '--version') {
   process.stdout.write(`${process.env.RAILYARD_FAKE_VERSION || '1.9.1'}\n`);
   process.exit(0);

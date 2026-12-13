@@ -9,7 +9,9 @@ const { VERSION_PATTERN } = require('../relay/protocol.cjs');
 const { isSupportedVersion } = require('../runner/pi-runner.cjs');
 
 const ALIAS_PATTERN = /^[A-Za-z0-9._@:-]{1,253}$/u;
-const SSH_OPTIONS = ['-T', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=20'];
+// No agent, X11 or port forwarding, whatever ~/.ssh/config says: the host gets nothing of this computer's.
+const SSH_OPTIONS = ['-T', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=20',
+  '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes'];
 const MIN_NODE = [22, 13, 0];
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const CHECK_TIMEOUT_MS = 45_000;

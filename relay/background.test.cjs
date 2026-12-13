@@ -69,3 +69,21 @@ test('hello reports when logind would stop the relay at logout', { skip: process
   t.after(connection.close);
   assert.deepEqual(connection.hello.login, { killUserProcesses: true, linger: false });
 });
+
+test('the daemon, and Pi under it, get only an allowlisted environment', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const piLog = join(fixture.root, 'pi-env.log');
+  const connection = await connectLocal(fixture, { env: {
+    SSH_AUTH_SOCK: '/tmp/forwarded-agent.sock', SSH_CONNECTION: '10.0.0.1 5000 10.0.0.2 22', DISPLAY: 'localhost:10.0',
+    SOME_SECRET_TOKEN: 'sk-should-not-pass', RAILYARD_FAKE_ARGS_LOG: piLog, RAILYARD_FAKE_LOG_ENV: '1',
+  } });
+  t.after(connection.close);
+  await connection.client.request('inspect');
+  const records = fs.readFileSync(piLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.ok(records.length > 0, 'Pi ran under the daemon');
+  for (const { envNames } of records) {
+    for (const name of ['SSH_AUTH_SOCK', 'SSH_CONNECTION', 'DISPLAY', 'SOME_SECRET_TOKEN']) assert.ok(!envNames.includes(name), `${name} does not reach Pi`);
+    for (const name of ['PATH', 'HOME']) assert.ok(envNames.includes(name), `${name} reaches Pi`);
+  }
+});

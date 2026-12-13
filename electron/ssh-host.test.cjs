@@ -35,7 +35,8 @@ test('R4.1: adding a fresh host installs the relay and reaches ready, with exact
 
   const calls = fixture.sshCalls();
   for (const args of calls) {
-    assert.deepEqual(args.slice(0, SSH_OPTIONS.length), ['-T', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=20']);
+    assert.deepEqual(args.slice(0, SSH_OPTIONS.length), ['-T', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=20',
+      '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes']);
     assert.deepEqual(args.slice(SSH_OPTIONS.length, SSH_OPTIONS.length + 2), ['--', 'dev@fresh-box'], 'the alias follows --, as one argument');
     assert.equal(args.length, SSH_OPTIONS.length + 3, 'one fixed remote command');
   }
