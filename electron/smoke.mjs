@@ -62,7 +62,7 @@ try {
   await expect(page.getByText('test · API key')).toBeVisible();
 
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
-  assert.deepEqual(bridgeKeys, ['checkAuth', 'chooseProject', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'prompt', 'startSession', 'stopSession', 'thinkingLevels']);
+  assert.deepEqual(bridgeKeys, ['checkAuth', 'chooseProject', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'startSession', 'stopSession', 'thinkingLevels']);
   const resources = await page.evaluate(() => ({
     scripts: [...document.querySelectorAll('script[src]')].map((script) => script.src),
     styles: [...document.styleSheets].map((sheet) => sheet.href),

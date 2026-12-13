@@ -1,0 +1,542 @@
+// Railyard's hosts behind one backend interface: LocalHost wraps the local Pi runner,
+// RemoteHost reaches a relay over SSH. HostRegistry keeps the saved host list
+// (<userData>/hosts.json), routes each session to its host, and applies relay events to
+// the session cache. It never connects at launch, except for R7's auto-reconnect.
+const { randomUUID } = require('node:crypto');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const { join } = require('node:path');
+const { SshHost, HostError, validateAlias } = require('./ssh-host.cjs');
+const { turnFromStarted, settledStatus, settledState } = require('../relay/protocol.cjs');
+const { sessionTitle, validateId } = require('../runner/pi-runner.cjs');
+
+const HOSTS_VERSION = 1;
+const HOST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const LOCAL = 'local';
+const envMs = (name, fallback) => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+};
+// Errors that a later attempt may fix by itself, so an open session keeps retrying.
+const TRANSIENT = new Set(['unreachable', 'timeout', 'closed', 'disconnected', 'relay_unavailable']);
+
+function validateHostId(id) {
+  if (typeof id !== 'string' || !HOST_ID_PATTERN.test(id)) throw new Error('Invalid host identifier.');
+  return id;
+}
+
+function validateLabel(label, alias) {
+  if (label === undefined || label === null || label === '') return alias;
+  if (typeof label !== 'string' || label.length > 60 || /[\u0000-\u001f\u007f]/u.test(label)) throw new Error('Use a label of up to 60 characters.');
+  return label.trim() || alias;
+}
+
+function validateRemotePath(path) {
+  if (path === undefined || path === null) return undefined;
+  if (typeof path !== 'string' || path.length > 4096 || path.includes('\0')) throw new Error('Enter a folder path of up to 4,096 characters.');
+  return path;
+}
+
+// The local computer, through the existing local runner. Its folders come from the
+// desktop folder dialog only.
+class LocalHost {
+  constructor(server) {
+    this.server = server;
+    this.id = LOCAL;
+  }
+
+  inspect() { return this.server.inspect(); }
+  checkAuth(modelId) { return this.server.checkAuth(modelId); }
+  thinkingLevels(modelId) { return this.server.thinkingLevels(modelId); }
+  chooseFolder(folder) { return this.server.selectProject(folder); }
+  startSession(options) { return this.server.startSession(options); }
+  prompt(options) { return this.server.prompt(options); }
+  stop(sessionId) { return this.server.stopSession(sessionId); }
+  subscribe() { return Promise.resolve(); }
+  close() { return this.server.close(); }
+}
+
+// One saved SSH host and its relay connection.
+class RemoteHost extends EventEmitter {
+  constructor(record, { relay, env, makeSsh }) {
+    super();
+    this.record = record;
+    this.relay = relay;
+    this.env = env;
+    this.makeSsh = makeSsh;
+    this.ssh = null;
+    this.status = 'disconnected';
+    this.message = '';
+    this.code = '';
+    this.runtime = null;
+    this.connecting = null;
+    this.retryTimer = null;
+    this.retryDelay = 0;
+    this.facts = null;
+  }
+
+  get id() { return this.record.id; }
+  get connected() { return this.status === 'connected' && Boolean(this.ssh?.connected); }
+
+  info() {
+    const { id, label, alias, autoReconnect } = this.record;
+    return { id, kind: 'ssh', label, alias, autoReconnect, status: this.status, ...(this.message ? { message: this.message } : {}) };
+  }
+
+  setStatus(status, message = '', code = '') {
+    this.status = status;
+    this.message = message;
+    this.code = code;
+    this.emit('status', this.info());
+  }
+
+  connect() {
+    if (this.connected) return Promise.resolve();
+    if (this.connecting) return this.connecting;
+    if (!this.relay) {
+      this.setStatus('attention', 'This copy of Railyard has no relay to install. Rebuild it with npm run build.', 'bundle');
+      return Promise.reject(new HostError(this.message, 'bundle'));
+    }
+    clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.setStatus('connecting');
+    const ssh = this.makeSsh({ id: this.id, alias: this.record.alias, relay: this.relay, env: this.env });
+    this.connecting = ssh.connect().then((result) => {
+      this.ssh = ssh;
+      this.runtime = result.runtime;
+      this.facts = result.facts;
+      this.retryDelay = 0;
+      ssh.on('event', (event) => this.emit('relay-event', event));
+      ssh.once('close', () => {
+        if (this.ssh !== ssh) return;
+        this.ssh = null;
+        this.setStatus('disconnected', `The connection to ${this.record.label} was lost.`, 'closed');
+        this.emit('dropped');
+      });
+      this.setStatus('connected');
+      this.emit('connected');
+    }, (error) => {
+      ssh.close();
+      const code = error?.code ?? 'closed';
+      const message = error instanceof HostError ? error.message : `Railyard could not connect to ${this.record.label}. Retry to reconnect.`;
+      this.setStatus(TRANSIENT.has(code) ? 'disconnected' : 'attention', message, code);
+      throw new HostError(message, code);
+    }).finally(() => { this.connecting = null; });
+    return this.connecting;
+  }
+
+  disconnect() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    const ssh = this.ssh;
+    this.ssh = null;
+    ssh?.close();
+    if (this.status !== 'disconnected' || this.message) this.setStatus('disconnected');
+  }
+
+  request(type, params, timeout) {
+    if (!this.connected) return Promise.reject(new HostError(`Railyard is not connected to ${this.record.label}. Reconnect, then retry.`, 'disconnected'));
+    return this.ssh.request(type, params, timeout);
+  }
+
+  scheduleRetry(base, max, shouldRetry) {
+    if (this.retryTimer || this.connecting || this.connected || !TRANSIENT.has(this.code || 'closed')) return;
+    this.retryDelay = this.retryDelay ? Math.min(this.retryDelay * 2, max) : base;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (!shouldRetry()) return;
+      this.connect().catch(() => this.scheduleRetry(base, max, shouldRetry));
+    }, this.retryDelay);
+    this.retryTimer.unref?.();
+  }
+}
+
+class HostRegistry {
+  constructor({ dir, localServer, store, relay = null, env = process.env, emit = () => {}, makeSsh = (options) => new SshHost(options), retryBaseMs, retryMaxMs, idleMs } = {}) {
+    this.path = join(dir, 'hosts.json');
+    this.dir = dir;
+    this.local = new LocalHost(localServer);
+    this.store = store;
+    this.relay = relay;
+    this.env = env;
+    this.emit = emit;
+    this.makeSsh = makeSsh;
+    this.hosts = new Map();
+    this.sessionHosts = new Map(); // sessionId → hostId, for remote sessions not yet in the cache
+    this.remoteCwd = new Map(); // sessionId → folder on the host, from start_session or subscribe
+    this.cursors = new Map(); // sessionId → last relay seq applied
+    this.live = new Set(); // remote sessions whose catch-up finished on the current connection
+    this.syncing = new Map(); // sessionId → subscribe promise
+    this.openSessionId = null;
+    this.openHostId = null;
+    this.held = new Set(); // hosts the user connected by hand
+    this.idleTimers = new Map();
+    this.retryBase = retryBaseMs ?? envMs('RAILYARD_RECONNECT_BASE_MS', 2_000);
+    this.retryMax = retryMaxMs ?? envMs('RAILYARD_RECONNECT_MAX_MS', 60_000);
+    this.idleMs = idleMs ?? envMs('RAILYARD_HOST_IDLE_MS', 10_000);
+    this.closed = false;
+  }
+
+  load() {
+    let data;
+    try { data = JSON.parse(fs.readFileSync(this.path, 'utf8')); } catch { data = null; }
+    const hosts = data?.version === HOSTS_VERSION && Array.isArray(data.hosts) ? data.hosts : [];
+    for (const record of hosts) {
+      try {
+        validateHostId(record.id);
+        validateAlias(record.alias);
+        this.addRemote({ id: record.id, kind: 'ssh', label: validateLabel(record.label, record.alias), alias: record.alias, autoReconnect: record.autoReconnect === true });
+      } catch {}
+    }
+    return this.list();
+  }
+
+  save() {
+    const hosts = [...this.hosts.values()].map(({ record: { id, kind, label, alias, autoReconnect } }) => ({ id, kind, label, alias, autoReconnect }));
+    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const temp = `${this.path}.tmp-${process.pid}`;
+    fs.writeFileSync(temp, `${JSON.stringify({ version: HOSTS_VERSION, hosts }, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(temp, this.path);
+  }
+
+  addRemote(record) {
+    const host = new RemoteHost(record, { relay: this.relay, env: this.env, makeSsh: this.makeSsh });
+    host.on('status', (info) => this.emit({ type: 'host', host: info }));
+    host.on('relay-event', (event) => this.onRelayEvent(host, event));
+    host.on('connected', () => this.onConnected(host));
+    host.on('dropped', () => this.onDropped(host));
+    this.hosts.set(record.id, host);
+    return host;
+  }
+
+  list() {
+    return [...this.hosts.values()].map((host) => host.info());
+  }
+
+  remote(hostId) {
+    validateHostId(hostId);
+    const host = this.hosts.get(hostId);
+    if (!host) throw new Error('That host is not in Railyard’s host list.');
+    return host;
+  }
+
+  host(hostId) {
+    return hostId === undefined || hostId === null || hostId === LOCAL ? this.local : this.remote(hostId);
+  }
+
+  // Where a session runs: its cache entry, then sessions started on a host in this run.
+  sessionHost(sessionId) {
+    validateId(sessionId, 'session');
+    const entry = this.store?.get(sessionId);
+    if (entry?.host?.kind === 'ssh') return this.remote(entry.host.id);
+    if (entry) return this.local;
+    const hostId = this.sessionHosts.get(sessionId);
+    return hostId ? this.remote(hostId) : this.local;
+  }
+
+  // ---- Host management -------------------------------------------------------------
+
+  async add(alias, label) {
+    validateAlias(alias);
+    const record = { id: randomUUID(), kind: 'ssh', label: validateLabel(label, alias), alias, autoReconnect: false };
+    const host = this.addRemote(record);
+    this.save();
+    // Connect once to check the host and install the relay.
+    await host.connect().catch(() => {});
+    this.scheduleIdle(host);
+    return host.info();
+  }
+
+  remove(hostId, { confirm = false } = {}) {
+    const host = this.remote(hostId);
+    const working = (this.store?.list() ?? []).filter((entry) => entry.host?.kind === 'ssh' && entry.host.id === hostId && entry.state === 'working');
+    if (working.length && confirm !== true) {
+      const error = new Error(`${host.record.label} has ${working.length === 1 ? 'a session' : `${working.length} sessions`} that Pi was working on when Railyard last saw it. Remove it anyway?`);
+      error.code = 'confirm';
+      throw error;
+    }
+    // Removing a host never touches the remote machine: no uninstall, nothing deleted there.
+    host.disconnect();
+    host.removeAllListeners();
+    this.hosts.delete(hostId);
+    this.held.delete(hostId);
+    this.save();
+    return { removed: true };
+  }
+
+  async connect(hostId) {
+    const host = this.remote(hostId);
+    this.held.add(hostId);
+    await host.connect();
+    return host.info();
+  }
+
+  disconnect(hostId) {
+    const host = this.remote(hostId);
+    this.held.delete(hostId);
+    host.disconnect();
+    return host.info();
+  }
+
+  setAutoReconnect(hostId, enabled) {
+    if (typeof enabled !== 'boolean') throw new Error('Invalid setting.');
+    const host = this.remote(hostId);
+    host.record.autoReconnect = enabled;
+    this.save();
+    return host.info();
+  }
+
+  async listDirectories(hostId, path) {
+    const host = this.remote(hostId);
+    const params = path === undefined || path === null || path === '' ? {} : { path: validateRemotePath(path) };
+    await host.connect();
+    return host.request('list_directories', params);
+  }
+
+  // ---- Pi on a host --------------------------------------------------------------
+
+  async inspect(hostId) {
+    const host = this.host(hostId);
+    if (host === this.local) return host.inspect();
+    if (!host.connected) throw new HostError(`Railyard is not connected to ${host.record.label}.`, 'disconnected');
+    host.runtime = await host.request('inspect');
+    return host.runtime;
+  }
+
+  checkAuth(hostId, modelId) {
+    const host = this.host(hostId);
+    return host === this.local ? host.checkAuth(modelId) : host.request('check_auth', { modelId });
+  }
+
+  async thinkingLevels(hostId, modelId) {
+    const host = this.host(hostId);
+    return host === this.local ? host.thinkingLevels(modelId) : (await host.request('thinking_levels', { modelId })).levels;
+  }
+
+  // ---- Sessions ------------------------------------------------------------------
+
+  async startSession(options) {
+    if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('Invalid session options.');
+    const { sessionId, hostId, cwd, ...rest } = options;
+    validateId(sessionId, 'session');
+    const saved = this.store?.get(sessionId);
+    const host = saved ? this.sessionHost(sessionId) : this.host(hostId);
+    if (host === this.local) {
+      // Local folders come only from the folder dialog's project ID; a renderer path is ignored.
+      if (hostId !== undefined && hostId !== LOCAL) throw new Error('A session cannot change its host.');
+      return this.local.startSession({ sessionId, ...rest });
+    }
+    if (hostId !== undefined && hostId !== host.id) throw new Error('A session cannot change its host.');
+    validateId(sessionId, 'session');
+    const { modelId, thinkingLevel } = rest;
+    const params = { sessionId, modelId, thinkingLevel };
+    if (!saved) {
+      const path = validateRemotePath(cwd);
+      if (!path) throw new Error('Choose a folder on this host before starting a session.');
+      params.cwd = path;
+    }
+    if (!host.connected) throw new HostError(`Railyard is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
+    this.sessionHosts.set(sessionId, host.id);
+    const result = await host.request('start_session', params, 90_000);
+    this.remoteCwd.set(sessionId, result.cwd);
+    await this.subscribe(host, sessionId);
+    return { sessionId, cwd: result.cwd };
+  }
+
+  async prompt(options) {
+    if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('Invalid prompt options.');
+    const host = this.sessionHost(options.sessionId);
+    if (host === this.local) return this.local.prompt(options);
+    validateId(options.turnId, 'turn');
+    const { sessionId, turnId, message, modelId, thinkingLevel, delivery } = options;
+    if (!host.connected) throw new HostError(`Railyard is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
+    if (!this.live.has(sessionId)) await this.subscribe(host, sessionId);
+    return host.request('prompt', { sessionId, turnId, message, modelId, thinkingLevel, ...(delivery ? { delivery } : {}) }, 120_000);
+  }
+
+  async stopSession(sessionId) {
+    const host = this.sessionHost(sessionId);
+    if (host === this.local) return this.local.stop(sessionId);
+    if (!host.connected) throw new HostError(`Stop is unavailable while Railyard is disconnected from ${host.record.label}.`, 'disconnected');
+    return host.request('stop', { sessionId }, 70_000);
+  }
+
+  // The session shown in the window. Opening a remote session connects only its host.
+  openSession(sessionId, hostId) {
+    if (sessionId === null) {
+      this.openSessionId = null;
+      this.openHostId = null;
+    } else {
+      validateId(sessionId, 'session');
+      let host;
+      try { host = this.store?.get(sessionId) ? this.sessionHost(sessionId) : this.host(hostId); } catch { host = this.local; }
+      this.openSessionId = sessionId;
+      this.openHostId = host === this.local ? null : host.id;
+    }
+    for (const host of this.hosts.values()) this.scheduleIdle(host);
+    if (!this.openHostId) return { hostId: LOCAL };
+    const host = this.hosts.get(this.openHostId);
+    if (host.connected) {
+      if (this.store?.get(sessionId) && !this.live.has(sessionId)) this.subscribe(host, sessionId).catch(() => {});
+    } else {
+      host.connect().catch(() => this.retry(host));
+    }
+    return { hostId: host.id, status: host.status };
+  }
+
+  // ---- Relay events and catch-up -----------------------------------------------
+
+  knownSessions(hostId) {
+    const ids = new Set();
+    for (const entry of this.store?.list() ?? []) if (entry.host?.kind === 'ssh' && entry.host.id === hostId) ids.add(entry.id);
+    for (const [sessionId, id] of this.sessionHosts) if (id === hostId) ids.add(sessionId);
+    return [...ids];
+  }
+
+  cursor(sessionId) {
+    if (this.cursors.has(sessionId)) return this.cursors.get(sessionId);
+    const value = this.store?.get(sessionId) ? this.store.remoteCursor(sessionId) : 0;
+    this.cursors.set(sessionId, value);
+    return value;
+  }
+
+  // Subscribes from the cached cursor. Replayed events go into the cache; the renderer is
+  // told once with a "synced" event and then receives live events.
+  subscribe(host, sessionId) {
+    if (this.syncing.has(sessionId)) return this.syncing.get(sessionId);
+    this.live.delete(sessionId);
+    const pending = host.request('subscribe', { sessionId, afterSeq: this.cursor(sessionId) }).then((result) => {
+      if (typeof result?.cwd === 'string') this.remoteCwd.set(sessionId, result.cwd);
+      this.live.add(sessionId);
+      const entry = this.store?.get(sessionId);
+      if (entry && result.state && entry.state !== result.state) try { this.store.updateSession(sessionId, { state: result.state }); } catch {}
+      this.emit({ type: 'synced', sessionId, hostId: host.id, state: result.state, activeTurnId: result.activeTurnId ?? null, replayed: result.replayed ?? 0 });
+      this.scheduleIdle(host);
+      return result;
+    }).finally(() => this.syncing.delete(sessionId));
+    this.syncing.set(sessionId, pending);
+    return pending;
+  }
+
+  onConnected(host) {
+    for (const sessionId of this.knownSessions(host.id)) this.subscribe(host, sessionId).catch(() => {});
+    this.scheduleIdle(host);
+  }
+
+  onDropped(host) {
+    for (const sessionId of this.knownSessions(host.id)) this.live.delete(sessionId);
+    this.retry(host);
+  }
+
+  // Retries with backoff only while a session of this host is open in the window.
+  retry(host) {
+    if (this.closed) return;
+    host.scheduleRetry(this.retryBase, this.retryMax, () => !this.closed && this.hosts.get(host.id) === host && this.openHostId === host.id);
+  }
+
+  onRelayEvent(host, { sessionId, seq, event }) {
+    if (this.store?.get(sessionId) ? this.sessionHost(sessionId) !== host : this.sessionHosts.get(sessionId) !== host.id) return;
+    const cursor = this.cursor(sessionId);
+    if (seq <= cursor) return; // Already applied.
+    if (seq !== cursor + 1) {
+      // A gap should not happen; resubscribe from what the cache has.
+      this.syncing.delete(sessionId);
+      this.subscribe(host, sessionId).catch(() => {});
+      return;
+    }
+    this.cursors.set(sessionId, seq);
+    this.applyToCache(host, sessionId, seq, event);
+    this.forward(sessionId, event);
+    if (event.type === 'settled' || event.type === 'state') this.scheduleIdle(host);
+  }
+
+  forward(sessionId, event) {
+    if (!this.live.has(sessionId)) return;
+    if (event.type === 'text') this.emit({ type: 'text', sessionId, turnId: event.turnId, text: event.text });
+    else if (event.type === 'activity') this.emit({ type: 'activity', sessionId, turnId: event.turnId, label: event.label });
+    else if (event.type === 'settled') this.emit({ type: 'settled', sessionId, turnId: event.turnId, aborted: event.aborted === true, failed: event.failed === true });
+  }
+
+  // Applies one relay event to the cache with the same rules as turnsFromEvents.
+  applyToCache(host, sessionId, seq, event) {
+    const store = this.store;
+    if (!store) return;
+    try {
+      if (event.type === 'turn_started') {
+        if (!store.get(sessionId)) {
+          const cwd = this.remoteCwd.get(sessionId);
+          if (typeof cwd !== 'string') return;
+          store.createSession({ id: sessionId, host: { kind: 'ssh', id: host.id }, title: sessionTitle(event.prompt), cwd, modelId: event.modelId, effort: event.effort, state: 'working', lastSeq: seq });
+        }
+        store.setCursor(sessionId, seq);
+        store.addTurn(sessionId, turnFromStarted(event));
+        store.updateSession(sessionId, { modelId: event.modelId, effort: event.effort, state: 'working' });
+        return;
+      }
+      if (!store.get(sessionId)) return;
+      if (event.type === 'text') {
+        store.setCursor(sessionId, seq);
+        store.appendText(sessionId, event.turnId, event.text);
+      } else if (event.type === 'activity') {
+        store.setCursor(sessionId, seq);
+        store.updateTurn(sessionId, event.turnId, { activity: event.label }, { flush: false });
+      } else if (event.type === 'settled') {
+        store.setCursor(sessionId, seq);
+        store.updateTurn(sessionId, event.turnId, { status: settledStatus(event), settledAt: event.at });
+        store.updateSession(sessionId, { state: settledState(event) });
+      } else if (event.type === 'state') {
+        store.setCursor(sessionId, seq, { flush: true });
+        store.updateSession(sessionId, { state: event.state });
+      } else {
+        store.setCursor(sessionId, seq, { flush: true });
+      }
+    } catch {}
+  }
+
+  // ---- Connection lifetime -----------------------------------------------------
+
+  // A host stays connected while one of its sessions is open or working, or while the
+  // user holds it. Otherwise it disconnects after a short grace period.
+  wanted(host) {
+    if (this.held.has(host.id) || this.openHostId === host.id) return true;
+    for (const sessionId of this.knownSessions(host.id)) {
+      if (this.syncing.has(sessionId)) return true;
+      if (this.store?.get(sessionId)?.state === 'working') return true;
+    }
+    return false;
+  }
+
+  scheduleIdle(host) {
+    clearTimeout(this.idleTimers.get(host.id));
+    this.idleTimers.delete(host.id);
+    if (this.closed || !host.connected || this.wanted(host)) return;
+    const timer = setTimeout(() => {
+      this.idleTimers.delete(host.id);
+      if (host.connected && !this.wanted(host)) host.disconnect();
+    }, this.idleMs);
+    timer.unref?.();
+    this.idleTimers.set(host.id, timer);
+  }
+
+  // R7: at launch, connect only hosts with auto-reconnect on and a session last seen working.
+  start() {
+    const started = [];
+    for (const host of this.hosts.values()) {
+      if (!host.record.autoReconnect) continue;
+      if (!this.knownSessions(host.id).some((sessionId) => this.store?.get(sessionId)?.state === 'working')) continue;
+      started.push(host.id);
+      host.connect().catch(() => {});
+    }
+    return started;
+  }
+
+  // Quitting never stops remote work: connections close and the relay keeps going.
+  async close() {
+    this.closed = true;
+    for (const timer of this.idleTimers.values()) clearTimeout(timer);
+    for (const host of this.hosts.values()) host.disconnect();
+    await this.local.close();
+  }
+}
+
+module.exports = { HostRegistry, LocalHost, RemoteHost, validateHostId, validateLabel, validateRemotePath, LOCAL };

@@ -3,6 +3,6 @@ module.exports = {
     asar: true,
     appBundleId: 'com.railyardworkspace.preview',
     // Vite has already bundled the renderer and the main process uses only built-ins.
-    ignore: (path) => !/^(?:$|\/package\.json$|\/dist(?:\/|$)|\/electron(?:$|\/(?:main|preload|local-server|bridge-guard|session-store|ipc-handlers|ssh-host)\.cjs$)|\/runner(?:$|\/pi-runner\.cjs$)|\/relay(?:$|\/(?:client|protocol)\.cjs$)|\/dist-relay(?:$|\/railyard-relay\.(?:cjs|json)$))/.test(path),
+    ignore: (path) => !/^(?:$|\/package\.json$|\/dist(?:\/|$)|\/electron(?:$|\/(?:main|preload|local-server|bridge-guard|session-store|ipc-handlers|ssh-host|hosts)\.cjs$)|\/runner(?:$|\/pi-runner\.cjs$)|\/relay(?:$|\/(?:client|protocol)\.cjs$)|\/dist-relay(?:$|\/railyard-relay\.(?:cjs|json)$))/.test(path),
   },
 };

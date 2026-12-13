@@ -237,7 +237,12 @@ class SshHost extends EventEmitter {
     this.child = child;
     this.client = client;
     let exitCode = null;
-    const exited = new Promise((resolve) => child.on('close', (code) => { exitCode = code; resolve(code); }));
+    const exited = new Promise((resolve) => child.on('exit', (code) => {
+      exitCode = code;
+      // Give buffered output a moment, then close even if another process still holds the pipe.
+      const timer = setTimeout(resolve, 200, code);
+      child.once('close', () => { clearTimeout(timer); resolve(code); });
+    }));
     child.on('error', () => client.close(new HostError('Railyard could not run ssh. Install OpenSSH on this computer, then retry.', 'no_ssh')));
     exited.then(() => client.close());
     client.on('event', (event) => this.emit('event', event));

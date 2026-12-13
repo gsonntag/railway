@@ -1,0 +1,158 @@
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const { HostRegistry } = require('./hosts.cjs');
+const { LocalServer } = require('./local-server.cjs');
+const { SessionStore } = require('./session-store.cjs');
+const { createLocalHandlers } = require('./ipc-handlers.cjs');
+const { turnsFromEvents } = require('../relay/protocol.cjs');
+const { makeSshFixture } = require('../tests/ssh-helpers.cjs');
+
+const MODEL = 'test/test-model';
+const HOST_A = '11111111-1111-4111-8111-111111111111';
+const HOST_B = '22222222-2222-4222-8222-222222222222';
+const hash = (turns) => createHash('sha256').update(JSON.stringify(turns)).digest('hex');
+
+async function waitFor(check, timeout = 10_000, message = 'Timed out.') {
+  const start = Date.now();
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() - start > timeout) throw new Error(message);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+async function setup(t, { env = {}, hosts = [], sessions = [] } = {}) {
+  const fixture = await makeSshFixture(env);
+  const userData = join(fixture.root, 'userData');
+  fs.mkdirSync(join(userData, 'sessions'), { recursive: true });
+  if (hosts.length) fs.writeFileSync(join(userData, 'hosts.json'), JSON.stringify({ version: 1, hosts }));
+  if (sessions.length) fs.writeFileSync(join(userData, 'sessions', 'index.json'), JSON.stringify({ version: 1, sessions }));
+  const events = [];
+  const open = () => {
+    const store = new SessionStore({ dir: join(userData, 'sessions') });
+    store.load();
+    const localServer = new LocalServer({ env: fixture.env, executablePath: join(fixture.root, 'no-local-pi'), store, emit: (event) => events.push(event) });
+    const registry = new HostRegistry({
+      dir: userData, localServer, store, relay: fixture.relay, env: fixture.env, emit: (event) => events.push(event),
+      retryBaseMs: 50, retryMaxMs: 400, idleMs: 60_000,
+    });
+    registry.load();
+    return { store, registry };
+  };
+  const state = { fixture, userData, events, ...open() };
+  state.reopen = () => Object.assign(state, open());
+  t.after(async () => { await state.registry.close(); await fixture.cleanup(); });
+  return state;
+}
+
+const sshChildren = () => {
+  try { return execFileSync('pgrep', ['-a', '-P', String(process.pid)], { encoding: 'utf8' }).split('\n').filter((line) => /\bssh\b/u.test(line)); } catch { return []; }
+};
+const remoteEntry = (id, hostId, state) => ({
+  id, host: { kind: 'ssh', id: hostId }, title: `Remote ${id}`, cwd: '/remote/project', modelId: MODEL, effort: 'low',
+  createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', state,
+});
+
+test('R5.1: launching with saved remote hosts opens no SSH connection', async (t) => {
+  const hosts = [
+    { id: HOST_A, kind: 'ssh', label: 'Build box', alias: 'dev@alpha', autoReconnect: false },
+    { id: HOST_B, kind: 'ssh', label: 'Beta', alias: 'beta', autoReconnect: false },
+  ];
+  const ctx = await setup(t, { hosts, sessions: [remoteEntry('remote-working', HOST_A, 'working'), remoteEntry('remote-idle', HOST_B, 'idle')] });
+  assert.deepEqual(ctx.registry.list().map(({ id, label, status }) => [id, label, status]), [[HOST_A, 'Build box', 'disconnected'], [HOST_B, 'Beta', 'disconnected']]);
+  assert.deepEqual(ctx.registry.start(), [], 'auto-reconnect is off for every host');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(ctx.fixture.sshCalls(), [], 'ssh was never run');
+  assert.deepEqual(sshChildren(), [], 'no ssh child process');
+  // A remote session last seen working stays "working" in the cache: never converted to interrupted.
+  assert.equal(ctx.store.get('remote-working').state, 'working');
+  const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
+  const listed = await handlers['local:list-sessions']();
+  const { host: _host, ...expected } = remoteEntry('remote-working', HOST_A, 'working');
+  assert.deepEqual(listed.find((entry) => entry.id === 'remote-working'), { ...expected, hostId: HOST_A });
+});
+
+test('R5.2: opening a remote session connects only that session’s host', async (t) => {
+  const hosts = [
+    { id: HOST_A, kind: 'ssh', label: 'Alpha', alias: 'alpha', autoReconnect: false },
+    { id: HOST_B, kind: 'ssh', label: 'Beta', alias: 'beta', autoReconnect: false },
+  ];
+  const ctx = await setup(t, { hosts, sessions: [remoteEntry('on-alpha', HOST_A, 'idle'), remoteEntry('on-beta', HOST_B, 'idle')] });
+  ctx.registry.openSession('on-alpha');
+  await waitFor(() => ctx.registry.hosts.get(HOST_A).connected);
+  const aliases = new Set(ctx.fixture.sshCalls().map((args) => args[args.indexOf('--') + 1]));
+  assert.deepEqual([...aliases], ['alpha']);
+  assert.equal(ctx.registry.hosts.get(HOST_B).status, 'disconnected');
+  assert.ok(ctx.events.some((event) => event.type === 'host' && event.host.id === HOST_A && event.host.status === 'connected'));
+});
+
+test('R5.3: after a drop mid-turn and a reconnect, the cached transcript matches the relay log exactly', async (t) => {
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '1500', RAILYARD_FAKE_CHUNKS: '10' } });
+  const host = await ctx.registry.add('dev@gamma', 'Gamma');
+  assert.equal(host.status, 'connected');
+  const sessionId = 'remote-drop';
+  fs.mkdirSync(join(ctx.fixture.home('gamma'), 'work'));
+  ctx.registry.openSession(sessionId, host.id);
+  const started = await ctx.registry.startSession({ sessionId, hostId: host.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  assert.equal(started.cwd, fs.realpathSync(join(ctx.fixture.home('gamma'), 'work')));
+  assert.deepEqual(await ctx.registry.prompt({ sessionId, turnId: 'turn-1', message: 'First remote turn', modelId: MODEL, thinkingLevel: 'low' }), { accepted: true });
+  await waitFor(() => ctx.events.filter((event) => event.type === 'text' && event.sessionId === sessionId).length >= 2);
+  assert.equal(ctx.store.get(sessionId).host.id, host.id);
+  assert.equal(ctx.store.get(sessionId).state, 'working');
+
+  // Force a drop mid-turn: the ssh process goes away.
+  const ssh = ctx.registry.hosts.get(host.id).ssh;
+  process.kill(ssh.child.pid, 'SIGTERM');
+  await waitFor(() => ctx.events.some((event) => event.type === 'host' && event.host.status === 'disconnected'));
+  // The open session's host reconnects with backoff and catches up.
+  await waitFor(() => ctx.events.some((event) => event.type === 'synced' && event.sessionId === sessionId && event.replayed > 0), 15_000);
+  const readRelayLog = () => fs.readFileSync(join(ctx.fixture.relayDir('gamma'), 'sessions', sessionId, 'events.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  await waitFor(() => readRelayLog().at(-1).event.type === 'state' && ctx.store.remoteCursor(sessionId) === readRelayLog().at(-1).seq, 10_000);
+  assert.equal(ctx.store.get(sessionId).state, 'idle');
+  const log = readRelayLog();
+  ctx.store.flush(sessionId);
+  const cached = ctx.store.readTranscript(sessionId).turns;
+  assert.equal(hash(cached), hash(turnsFromEvents(log.map((record) => record.event))));
+  assert.equal(cached[0].text, 'Fake Pi completed: First remote turn (turn 1)');
+  assert.equal(ctx.store.remoteCursor(sessionId), log.at(-1).seq);
+
+  // The cursor is saved: a new registry resumes from it and nothing is replayed twice.
+  await ctx.registry.close();
+  ctx.reopen();
+  assert.equal(ctx.store.remoteCursor(sessionId), log.at(-1).seq);
+  assert.equal(ctx.store.get(sessionId).state, 'idle');
+  ctx.events.length = 0;
+  ctx.registry.openSession(sessionId);
+  const synced = await waitFor(() => ctx.events.find((event) => event.type === 'synced' && event.sessionId === sessionId));
+  assert.equal(synced.replayed, 0);
+  assert.equal(hash(ctx.store.readTranscript(sessionId).turns), hash(cached));
+});
+
+test('hosts.json, remove confirmation, and input validation', async (t) => {
+  const ctx = await setup(t, { hosts: [{ id: HOST_A, kind: 'ssh', label: 'Alpha', alias: 'alpha', autoReconnect: false }], sessions: [remoteEntry('busy-remote', HOST_A, 'working')] });
+  const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
+  assert.deepEqual(Object.keys(handlers).filter((name) => name.startsWith('hosts:')).sort(), [
+    'hosts:add', 'hosts:connect', 'hosts:disconnect', 'hosts:list', 'hosts:list-directories', 'hosts:remove', 'hosts:set-auto-reconnect',
+  ]);
+  await assert.rejects(handlers['hosts:add']('a;rm -rf ~'), (error) => error.code === 'invalid_alias');
+  await assert.rejects(handlers['hosts:add']('ok-host', 'x'.repeat(61)), /label/u);
+  await assert.rejects(handlers['hosts:connect']('../../etc'), /Invalid host identifier/u);
+  await assert.rejects(handlers['hosts:list-directories'](HOST_A, 'a\0b'), /folder path/u);
+  await assert.rejects(handlers['hosts:set-auto-reconnect'](HOST_A, 'yes'), /Invalid setting/u);
+  await assert.rejects(handlers['hosts:remove'](HOST_A, 'yes'), /Invalid confirmation/u);
+  await assert.rejects(handlers['local:inspect'](42), /Invalid host identifier/u);
+  await assert.rejects(handlers['local:start-session']({ sessionId: 'new-remote', hostId: HOST_A, cwd: 'x'.repeat(5000), modelId: MODEL, thinkingLevel: 'low' }), /folder path/u);
+  assert.deepEqual(ctx.fixture.sshCalls(), [], 'nothing invalid reached ssh');
+
+  await handlers['hosts:set-auto-reconnect'](HOST_A, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(join(ctx.userData, 'hosts.json'), 'utf8')), { version: 1, hosts: [{ id: HOST_A, kind: 'ssh', label: 'Alpha', alias: 'alpha', autoReconnect: true }] });
+  await assert.rejects(handlers['hosts:remove'](HOST_A), (error) => error.code === 'confirm' && /Pi was working/u.test(error.message));
+  assert.deepEqual(await handlers['hosts:remove'](HOST_A, true), { removed: true });
+  assert.deepEqual(JSON.parse(fs.readFileSync(join(ctx.userData, 'hosts.json'), 'utf8')).hosts, []);
+  assert.deepEqual(ctx.fixture.sshCalls(), [], 'removing a host does not contact it');
+});

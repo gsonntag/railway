@@ -154,6 +154,27 @@ class SessionStore {
     else this.scheduleFlush(id);
   }
 
+  // A remote session's relay cursor: the last relay event applied to this transcript. It is
+  // saved in the transcript file itself, so the turns and the cursor never disagree on disk.
+  remoteCursor(id) {
+    validateSessionId(id);
+    if (!this.entries.has(id)) return 0;
+    try { return Number.isSafeInteger(this.transcript(id).lastSeq) ? this.transcript(id).lastSeq : 0; } catch { return 0; }
+  }
+
+  setCursor(id, seq, { flush = false } = {}) {
+    validateSessionId(id);
+    const entry = this.entries.get(id);
+    if (this.closed || !entry) return;
+    const transcript = this.transcriptForWrite(id);
+    transcript.lastSeq = seq;
+    entry.lastSeq = seq;
+    if (flush) {
+      transcript.dirty = true;
+      this.flush(id);
+    } else this.scheduleFlush(id);
+  }
+
   // Marks one session's current work as stopped by Railyard, for example when its window closes.
   interruptSession(id) {
     validateSessionId(id);

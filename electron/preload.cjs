@@ -1,15 +1,25 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const api = Object.freeze({
-  inspect: () => ipcRenderer.invoke('local:inspect'),
-  checkAuth: (modelId) => ipcRenderer.invoke('local:check-auth', modelId),
-  thinkingLevels: (modelId) => ipcRenderer.invoke('local:thinking-levels', modelId),
+  inspect: (hostId) => ipcRenderer.invoke('local:inspect', hostId),
+  checkAuth: (modelId, hostId) => ipcRenderer.invoke('local:check-auth', modelId, hostId),
+  thinkingLevels: (modelId, hostId) => ipcRenderer.invoke('local:thinking-levels', modelId, hostId),
   chooseProject: () => ipcRenderer.invoke('local:choose-project'),
   startSession: (options) => ipcRenderer.invoke('local:start-session', options),
   prompt: (options) => ipcRenderer.invoke('local:prompt', options),
   stopSession: (sessionId) => ipcRenderer.invoke('local:stop-session', sessionId),
   listSessions: () => ipcRenderer.invoke('local:list-sessions'),
   loadSession: (sessionId) => ipcRenderer.invoke('local:load-session', sessionId),
+  openSession: (sessionId, hostId) => ipcRenderer.invoke('local:open-session', sessionId, hostId),
+  hosts: Object.freeze({
+    list: () => ipcRenderer.invoke('hosts:list'),
+    add: (alias, label) => ipcRenderer.invoke('hosts:add', alias, label),
+    remove: (hostId, confirm) => ipcRenderer.invoke('hosts:remove', hostId, confirm),
+    connect: (hostId) => ipcRenderer.invoke('hosts:connect', hostId),
+    disconnect: (hostId) => ipcRenderer.invoke('hosts:disconnect', hostId),
+    listDirectories: (hostId, path) => ipcRenderer.invoke('hosts:list-directories', hostId, path),
+    setAutoReconnect: (hostId, enabled) => ipcRenderer.invoke('hosts:set-auto-reconnect', hostId, enabled),
+  }),
   onEvent: (callback) => {
     if (typeof callback !== 'function') throw new TypeError('An event callback is required.');
     const listener = (_event, payload) => callback(payload);

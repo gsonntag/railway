@@ -1,11 +1,12 @@
 const { app, BrowserWindow, dialog, ipcMain, net, protocol, session } = require('electron');
-const { readdirSync } = require('node:fs');
+const { readdirSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 
 const { createLocalHandlers, registerLocalHandlers } = require('./ipc-handlers.cjs');
 const { LocalServer } = require('./local-server.cjs');
 const { SessionStore } = require('./session-store.cjs');
+const { HostRegistry } = require('./hosts.cjs');
 
 const origin = 'railyard://workspace';
 const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -14,6 +15,7 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'railyard', privileges: { standa
 let mainWindow;
 let localServer;
 let sessionStore;
+let hostRegistry;
 let closingServer = false;
 
 function serveBundle(browserSession) {
@@ -74,21 +76,24 @@ app.whenReady().then(async () => {
     onError: (error) => console.error('Could not update the Railyard session cache:', error.message),
   });
   sessionStore.load();
-  localServer = new LocalServer({
-    store: sessionStore,
-    emit: (event) => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('local:event', event);
-    },
-  });
+  const send = (event) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('local:event', event);
+  };
+  localServer = new LocalServer({ store: sessionStore, emit: send });
+  hostRegistry = new HostRegistry({ dir: app.getPath('userData'), localServer, store: sessionStore, relay: bundledRelay(), emit: send });
+  hostRegistry.load();
   registerLocalHandlers(ipcMain, createLocalHandlers({
     server: localServer,
     store: sessionStore,
+    hosts: hostRegistry,
     chooseFolder: async () => {
       const result = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory', 'createDirectory'] });
       return result.canceled ? null : result.filePaths[0];
     },
   }), () => mainWindow);
   await createWindow();
+  // No host is contacted at launch, except hosts with auto-reconnect on and a session last seen working.
+  hostRegistry.start();
   app.on('activate', () => {
     if (!BrowserWindow.getAllWindows().length) createWindow().catch(fail);
   });
@@ -98,8 +103,20 @@ app.on('before-quit', (event) => {
   if (!localServer || closingServer) return;
   event.preventDefault();
   closingServer = true;
-  localServer.close().finally(() => app.quit());
+  // Remote work keeps running on its host: closing only ends the SSH connections.
+  (hostRegistry ? hostRegistry.close() : localServer.close()).finally(() => app.quit());
 });
+
+// The relay Railyard installs on remote hosts, built into dist-relay/ by npm run build.
+function bundledRelay() {
+  try {
+    const dir = join(app.getAppPath(), 'dist-relay');
+    const meta = JSON.parse(readFileSync(join(dir, 'railyard-relay.json'), 'utf8'));
+    return { version: meta.version, sha256: meta.sha256, source: readFileSync(join(dir, 'railyard-relay.cjs')) };
+  } catch {
+    return null;
+  }
+}
 
 function fail(error) {
   console.error('Could not launch Railyard:', error);
