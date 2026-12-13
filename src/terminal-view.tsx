@@ -37,6 +37,17 @@ const entries = new Map<string, Entry>();
 const byTerminal = new Map<string, Entry>();
 // Output for a terminal whose open() reply has not arrived yet (bounded; dropped once its tab closes).
 const early = new EarlyOutput();
+// C2: a tab whose terminal exited or that was closed is final. Its tab ID and its terminal ID
+// are remembered (bounded), so nothing (a re-render, a session switch, a reconnect, a list of
+// the host's terminals that raced the exit) ever opens or attaches a terminal for it again.
+const MAX_FINISHED = 1024;
+const finishedTabs = new Set<string>();
+const endedTerminals = new Set<string>();
+function remember(set: Set<string>, id: string) {
+  set.delete(id);
+  set.add(id);
+  while (set.size > MAX_FINISHED) set.delete(set.values().next().value as string);
+}
 const listeners = new Set<() => void>();
 let version = 0;
 let unsubscribe: (() => void) | null = null;
@@ -70,6 +81,8 @@ function subscribe() {
     } else {
       entry.state = 'exited';
       entry.exitCode = event.exitCode;
+      remember(endedTerminals, event.terminalId);
+      remember(finishedTabs, entry.tabId);
       byTerminal.delete(event.terminalId);
       early.closed(event.terminalId);
       entry.term.write(`\r\n\x1b[2m[Process exited${event.exitCode ? ` with code ${event.exitCode}` : ''}]\x1b[0m\r\n`);
@@ -130,15 +143,22 @@ export function focusTerminal(tabId: string) {
   return true;
 }
 
-/** True when a tab in this window already shows the terminal. */
+/** True when a tab in this window already shows the terminal, or showed it until it ended. */
 export function terminalShown(terminalId: string) {
-  return byTerminal.has(terminalId) || [...entries.values()].some((entry) => entry.attachTo === terminalId);
+  return endedTerminals.has(terminalId) || byTerminal.has(terminalId) || [...entries.values()].some((entry) => entry.attachTo === terminalId);
 }
 
 async function start(entry: Entry, sessionId: string) {
   const terminals = api();
-  if (!terminals || entry.state !== 'idle') return;
+  if (!terminals || entry.state !== 'idle' || entry.closed || finishedTabs.has(entry.tabId)) return;
   subscribe();
+  if (entry.attachTo && endedTerminals.has(entry.attachTo)) {
+    // The terminal ended before this tab got to it: nothing to attach to.
+    entry.state = 'exited';
+    remember(finishedTabs, entry.tabId);
+    notify();
+    return;
+  }
   entry.state = 'opening';
   notify();
   try {
@@ -150,19 +170,19 @@ async function start(entry: Entry, sessionId: string) {
       const opened = await hosts.openFixTerminal(entry.fix.hostId, entry.fix.fix, Math.max(2, entry.term.cols), Math.max(1, entry.term.rows));
       terminalId = opened.terminalId;
       entry.command = opened.command;
-      if (entry.closed) { early.closed(terminalId); terminals.close(terminalId).catch(() => {}); return; }
+      if (entry.closed) { early.closed(terminalId); remember(endedTerminals, terminalId); terminals.close(terminalId).catch(() => {}); return; }
     } else if (entry.attachTo) {
       // A remote shell that kept running: its recent output first, then live output.
       const attached = await terminals.attach(sessionId, entry.attachTo);
       terminalId = attached.terminalId;
-      if (entry.closed) { early.closed(terminalId); terminals.close(terminalId).catch(() => {}); return; }
+      if (entry.closed) { early.closed(terminalId); remember(endedTerminals, terminalId); terminals.close(terminalId).catch(() => {}); return; }
       entry.term.write(attached.data);
       const cols = Math.max(2, entry.term.cols);
       const rows = Math.max(1, entry.term.rows);
       terminals.resize(terminalId, cols, rows).catch(() => {});
     } else {
       terminalId = (await terminals.open(sessionId, Math.max(2, entry.term.cols), Math.max(1, entry.term.rows))).terminalId;
-      if (entry.closed) { early.closed(terminalId); terminals.close(terminalId).catch(() => {}); return; }
+      if (entry.closed) { early.closed(terminalId); remember(endedTerminals, terminalId); terminals.close(terminalId).catch(() => {}); return; }
     }
     entry.terminalId = terminalId;
     entry.state = 'open';
@@ -188,7 +208,10 @@ export function closeTerminal(tabId: string) {
   if (!entry) return;
   entry.closed = true;
   entries.delete(tabId);
+  remember(finishedTabs, tabId);
+  if (entry.attachTo) remember(endedTerminals, entry.attachTo);
   if (entry.terminalId) {
+    remember(endedTerminals, entry.terminalId);
     byTerminal.delete(entry.terminalId);
     early.closed(entry.terminalId);
     api()?.close(entry.terminalId).catch(() => {});
@@ -239,7 +262,9 @@ export function TerminalView({ tabId, sessionId, title, visible, remote, ready, 
   const host = useRef<HTMLDivElement>(null);
   const available = Boolean(api());
   const existing = entries.get(tabId);
-  const show = available && (ready || Boolean(fix) || existing !== undefined && existing.state !== 'idle');
+  // A closed tab never gets a terminal again, even if it draws once more before it goes.
+  const finished = finishedTabs.has(tabId) && !existing;
+  const show = available && !finished && (ready || Boolean(fix) || existing !== undefined && existing.state !== 'idle');
 
   useLayoutEffect(() => {
     if (!show || !host.current) return;
@@ -279,6 +304,7 @@ export function TerminalView({ tabId, sessionId, title, visible, remote, ready, 
     if (fix?.command) return <div className="side-panel-placeholder"><SquareTerminal /><p>Run this command in a terminal, then check {fix.hostLabel} again.</p><FixCommand command={fix.command} /></div>;
     return <div className="side-panel-placeholder"><SquareTerminal /><p>Terminals need the Railyard desktop app.</p></div>;
   }
+  if (finished) return null;
   if (!show) {
     return <div className="side-panel-placeholder"><SquareTerminal /><p>Send a first message in this session, then {title} opens a shell in its folder.</p></div>;
   }

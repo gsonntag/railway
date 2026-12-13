@@ -287,3 +287,87 @@ test('A1: archiving a remote session closes its terminals on the host, so nothin
   await local['local:unarchive-session']('remote-term');
   assert.equal(store.get('remote-term').archivedAt, undefined);
 });
+
+test('C2: a reattached remote terminal that exited is never attached or opened again, not after a reconnect either', async (t) => {
+  const { handlers, window, registry, remote } = await setup(t);
+  const host = registry.remote(HOST);
+  // Every request main sends the relay, by type.
+  const sent = [];
+  const request = host.request.bind(host);
+  host.request = (type, ...rest) => { sent.push(type); return request(type, ...rest); };
+  const relayCount = async () => (await registry.hostRequest(host, 'terminal_list', {})).terminals.length;
+  const first = window();
+  const { terminalId } = await handlers['terminals:open'](first.owner, 'remote-term', 80, 24);
+  await waitFor(() => first.text(terminalId).includes('$ '));
+  // Railyard quits and comes back: the tab reattaches to the shell that kept running.
+  remote.closeOwner(first.owner);
+  const second = window();
+  assert.deepEqual((await handlers['terminals:list'](second.owner, 'remote-term')).terminals.map((entry) => entry.terminalId), [terminalId]);
+  await handlers['terminals:attach'](second.owner, 'remote-term', terminalId);
+  await handlers['terminals:input'](second.owner, terminalId, 'exit\r');
+  await waitFor(() => second.seen(terminalId).some((event) => event.type === 'exit' && event.exitCode === 0));
+  assert.equal(await relayCount(), 0);
+  const mark = sent.length;
+  // A late attach for it (a stale tab, a list that raced the exit) is refused here, without
+  // asking the host; and the host refuses it too.
+  await assert.rejects(handlers['terminals:attach'](second.owner, 'remote-term', terminalId), /closed/u);
+  assert.deepEqual(sent.slice(mark).filter((type) => /^terminal_(attach|open)$/u.test(type)), []);
+  await assert.rejects(registry.hostRequest(host, 'terminal_attach', { sessionId: 'remote-term', terminalId }), (error) => error.code === 'unknown_terminal');
+  // The connection drops and comes back: nothing is attached or opened again.
+  const afterRefusal = sent.length;
+  registry.disconnect(HOST);
+  await registry.connect(HOST);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(sent.slice(afterRefusal).filter((type) => /^terminal_(attach|open)$/u.test(type)), []);
+  assert.deepEqual(await handlers['terminals:list'](second.owner, 'remote-term'), { terminals: [] });
+  assert.equal(await relayCount(), 0);
+  // Nothing of it keeps the host connected (so the relay can shut down when idle).
+  assert.equal(remote.has(terminalId), false);
+  registry.held.delete(HOST);
+  registry.openSession(null);
+  assert.equal(registry.wanted(host), false);
+});
+
+test('C2: an exit that arrives while a window attaches leaves nothing tracked, and a stale list never names it', async () => {
+  const { EventEmitter } = require('node:events');
+  const terminalId = 'B'.repeat(22);
+  const host = { id: HOST, connected: true };
+  const sent = [];
+  let finishAttach;
+  let listed = [terminalId];
+  const hosts = {
+    panel: new EventEmitter(),
+    panelHost: () => host,
+    panelRequest: async (_sessionId, type) => {
+      sent.push(type);
+      if (type === 'terminal_list') return { terminals: listed.map((id) => ({ terminalId: id, sessionId: 'remote-term', createdAt: null, number: 1, attached: 1 })) };
+      if (type === 'terminal_attach') return new Promise((resolve) => { finishAttach = resolve; });
+      return {};
+    },
+    hostRequest: async (_host, type) => { sent.push(type); return {}; },
+    scheduleIdle: () => {},
+  };
+  const events = [];
+  const remote = new RemoteTerminals({ hosts, emit: (owner, event) => events.push([owner, event]) });
+  const one = {};
+  const two = {};
+  // One window already shows it; a second attaches, and the shell exits meanwhile.
+  const firstAttach = remote.attach(one, 'remote-term', terminalId);
+  finishAttach({ data: '' });
+  await firstAttach;
+  const secondAttach = remote.attach(two, 'remote-term', terminalId);
+  hosts.panel.emit('terminal', host, { type: 'terminal', event: 'exit', sessionId: 'remote-term', terminalId, exitCode: 0, signal: null });
+  finishAttach({ data: '' });
+  await secondAttach.catch(() => {});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(remote.has(terminalId), false, 'no record is kept for an ended terminal');
+  assert.equal(hosts.panelWants(HOST), false, 'it does not keep the host connected');
+  assert.ok(events.some(([owner, event]) => owner === two && event.type === 'exit' && event.terminalId === terminalId), 'the attaching window learns it ended');
+  // A list reply that was on its way when it ended no longer names it.
+  assert.deepEqual(await remote.list('remote-term'), { terminals: [] });
+  listed = [];
+  // And it is never attached again.
+  const before = sent.length;
+  await assert.rejects(remote.attach(one, 'remote-term', terminalId), /closed/u);
+  assert.equal(sent.length, before);
+});

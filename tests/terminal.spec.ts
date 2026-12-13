@@ -18,6 +18,8 @@ type FakeTerminals = {
   hostClosed: string[];
   acked: number;
   busy: boolean;
+  /** The remote session's terminals the fake host still lists. */
+  running: string[];
   emit: (event: TerminalEvent) => void;
 };
 
@@ -25,8 +27,8 @@ async function openApp(page: Page) {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.addInitScript(({ localId, remoteId, hostId, remoteTerminal }) => {
     let listener: ((event: TerminalEvent) => void) | null = null;
-    const fake: FakeTerminals = { opened: [], inputs: [], resizes: [], closed: [], attached: [], hostClosed: [], acked: 0, busy: false, emit: (event) => listener?.(event) };
     const running = [remoteTerminal];
+    const fake: FakeTerminals = { opened: [], inputs: [], resizes: [], closed: [], attached: [], hostClosed: [], acked: 0, busy: false, running, emit: (event) => listener?.(event) };
     (window as unknown as { __terminals: FakeTerminals }).__terminals = fake;
     const saved = (id: string, title: string, extra = {}) => ({
       id, title, cwd: '/home/me/project', modelId: 'test/test-model', effort: 'medium', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z', state: 'idle', ...extra,
@@ -239,6 +241,36 @@ test('T6: a remote session gets its running terminals back with recent output, o
   await list.getByRole('button', { name: 'Close Terminal 1 in Remote project' }).click();
   await expect.poll(async () => (await fake(page)).hostClosed).toEqual([REMOTE_TERMINAL]);
   await expect(list).toContainText('No terminals are open on Dev box.');
+});
+
+test('C2: a terminal that exited never starts or attaches again, even when a stale list still names it', async ({ page }) => {
+  await openApp(page);
+  await openSession(page, 'Remote project');
+  // A terminal that survived a relaunch is reattached; then a new one opens beside it.
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true');
+  await expect(visibleScreen(page)).toContainText('count 41');
+  await page.getByRole('button', { name: 'New terminal' }).click();
+  await expect.poll(async () => (await fake(page)).opened.length).toBe(1);
+  const [second] = (await fake(page)).opened;
+  // The host's list still names it, as a list reply that raced its exit would.
+  await page.evaluate((id) => { (window as unknown as { __terminals: FakeTerminals }).__terminals.running.push(id); }, second.terminalId);
+  // Both shells exit (exit or Ctrl-D in each).
+  await emit(page, { type: 'exit', terminalId: REMOTE_TERMINAL, exitCode: 0, signal: null });
+  await emit(page, { type: 'exit', terminalId: second.terminalId, exitCode: 0, signal: null });
+  // Re-renders, hiding and showing the panel, and switching sessions (which lists the host's
+  // terminals again) never open, attach or restore anything for them.
+  await page.keyboard.press('Control+\\');
+  await page.keyboard.press('Control+\\');
+  await openSession(page, 'Local project');
+  await openSession(page, 'Remote project');
+  await page.waitForTimeout(300);
+  await openSession(page, 'Local project');
+  await openSession(page, 'Remote project');
+  await page.waitForTimeout(300);
+  const after = await fake(page);
+  expect(after.opened.length).toBe(1);
+  expect(after.attached).toEqual([[REMOTE_ID, REMOTE_TERMINAL]]);
+  await expect(page.getByRole('tab', { name: /^Terminal 3/u })).toHaveCount(0);
 });
 
 test('arrow keys, Home and End select a terminal tab without moving focus into the shell; a click, Enter or Space on the tab, or a new terminal, does', async ({ page }) => {

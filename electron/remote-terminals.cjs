@@ -21,6 +21,9 @@ class RemoteTerminals {
     // Output that arrived just before the reply to open or attach was handled: kept briefly so
     // the shell's first prompt is not lost. terminalId → { hostId, events, size, timer }
     this.early = new Map();
+    // Terminals that ended (exited, or closed), with how: never attached again, and dropped from
+    // a list reply that was on its way when they ended. terminalId → { exitCode, signal }
+    this.ended = new Map();
     // A host stays connected while a window shows one of its terminals, so output keeps coming.
     hosts.panelWants = (hostId) => [...this.terminals.values()].some((record) => record.hostId === hostId && record.owners.size > 0);
     hosts.panel.on('terminal', (host, message) => this.onTerminal(host, message));
@@ -57,8 +60,16 @@ class RemoteTerminals {
   async attach(owner, sessionId, terminalId) {
     const host = this.hosts.panelHost(sessionId);
     const existing = this.terminals.get(terminalId);
-    if (existing && existing.sessionId !== sessionId) throw new Error('This terminal has closed.');
+    if (this.ended.has(terminalId) || existing && existing.sessionId !== sessionId) throw new Error('This terminal has closed.');
     const result = await this.hosts.panelRequest(sessionId, 'terminal_attach', { sessionId, terminalId });
+    const ended = this.ended.get(terminalId);
+    if (ended) {
+      // It exited while the attach was on its way: nothing is tracked for it, and the window
+      // learns it ended once it has the reply.
+      this.dropEarly(terminalId);
+      setImmediate(() => this.emit(owner, { type: 'exit', terminalId, ...ended }));
+      return { terminalId, data: typeof result?.data === 'string' ? result.data : '' };
+    }
     const record = this.track(host, sessionId, terminalId);
     record.owners.set(owner, 0);
     // Delivered after the reply, so the window writes the replay first.
@@ -69,7 +80,7 @@ class RemoteTerminals {
   /** The session's terminals running on its host, for tabs to come back after a relaunch. */
   async list(sessionId) {
     const result = await this.hosts.panelRequest(sessionId, 'terminal_list', { sessionId });
-    return { terminals: checkTerminalList(result).filter((entry) => entry.sessionId === sessionId).map(({ terminalId, createdAt, number }) => ({ terminalId, createdAt, number })) };
+    return { terminals: checkTerminalList(result).filter((entry) => entry.sessionId === sessionId && !this.ended.has(entry.terminalId)).map(({ terminalId, createdAt, number }) => ({ terminalId, createdAt, number })) };
   }
 
   async write(owner, terminalId, data) {
@@ -98,6 +109,7 @@ class RemoteTerminals {
     const record = this.terminals.get(terminalId);
     if (!record || !record.owners.has(owner)) return { closed: false };
     this.terminals.delete(terminalId);
+    this.markEnded(terminalId, { exitCode: null, signal: 'SIGHUP' });
     await this.request(record, 'terminal_close', { sessionId: record.sessionId, terminalId }).catch(() => {});
     this.hosts.scheduleIdle(record.host);
     return { closed: true };
@@ -143,8 +155,24 @@ class RemoteTerminals {
     if (record.host.connected) this.hosts.hostRequest(record.host, 'terminal_ack', { terminalId: record.id, count: done }).catch(() => {});
   }
 
+  /** The terminal ended: it is never attached again from here. Bounded, oldest forgotten first. */
+  markEnded(terminalId, { exitCode = null, signal = null } = {}) {
+    this.ended.delete(terminalId);
+    this.ended.set(terminalId, { exitCode, signal });
+    while (this.ended.size > 1024) this.ended.delete(this.ended.keys().next().value);
+  }
+
+  dropEarly(terminalId) {
+    const entry = this.early.get(terminalId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.early.delete(terminalId);
+  }
+
   onTerminal(host, message) {
     const record = this.terminals.get(message.terminalId);
+    // A host's exit counts only for its own terminals.
+    if (message.event === 'exit' && (!record || record.hostId === host.id && record.sessionId === message.sessionId)) this.markEnded(message.terminalId, message);
     if (!record || record.hostId !== host.id || record.sessionId !== message.sessionId) {
       // Output for a terminal no window shows here: acknowledge it so the relay never waits,
       // and keep it a moment in case its open or attach reply is about to be handled.
@@ -211,6 +239,7 @@ class RemoteTerminals {
       }, (error) => {
         if (error?.code !== 'unknown_terminal' || this.terminals.get(terminalId) !== record) return;
         this.terminals.delete(terminalId);
+        this.markEnded(terminalId);
         for (const owner of record.owners.keys()) this.emit(owner, { type: 'exit', terminalId, exitCode: null, signal: null });
       });
     }
