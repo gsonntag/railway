@@ -29,6 +29,11 @@ type LocalSession = {
   activeTurnId: string | null;
   phase: 'idle' | 'starting' | 'running' | 'stopping' | 'paused' | 'failed';
   notice: string;
+  /** Restored from Railyard's session cache; Pi resumes it by ID in its saved folder. */
+  saved: boolean;
+  transcript: 'loaded' | 'unloaded' | 'loading' | 'unreadable';
+  lastState: SavedSessionState | null;
+  updatedAt: string;
 };
 
 const busyPhases = new Set<LocalSession['phase']>(['starting', 'running', 'stopping']);
@@ -36,7 +41,21 @@ const newId = () => crypto.randomUUID();
 const newSession = (modelId = ''): LocalSession => ({
   id: newId(), title: 'New session', projectId: null, cwd: null, runnerStarted: false, draft: '', modelId, effort: 'medium', levels: [],
   turns: [], queue: [], queuePaused: false, activeTurnId: null, phase: 'idle', notice: '',
+  saved: false, transcript: 'loaded', lastState: null, updatedAt: '',
 });
+const interruptedNotice = 'Pi was working on this when Railyard closed. That work was stopped.';
+const unreadableNotice = 'This session’s saved transcript could not be read.';
+const restoredSession = (entry: SavedSession): LocalSession => ({
+  ...newSession(entry.modelId ?? ''), id: entry.id, title: entry.title, cwd: entry.cwd, effort: entry.effort ?? 'medium',
+  saved: true, transcript: 'unloaded', lastState: entry.state, updatedAt: entry.updatedAt,
+  notice: entry.state === 'interrupted' ? interruptedNotice : '',
+});
+const restoredTurn = (turn: SavedTurn): LocalTurn => ({
+  id: turn.id, prompt: turn.prompt, modelId: turn.modelId, modelName: turn.modelName, effort: turn.effort,
+  text: turn.text, activity: turn.activity, status: turn.status === 'active' ? 'stopped' : turn.status,
+  ...(turn.delivery ? { delivery: turn.delivery } : {}),
+});
+const stateMarks: Partial<Record<SavedSessionState, string>> = { interrupted: 'Interrupted', failed: 'Failed' };
 const displayPath = (path: string) => path.replace(/\/$/u, '').split('/').at(-1) || path;
 
 export function LocalApp() {
@@ -48,6 +67,7 @@ export function LocalApp() {
   });
   const [selectedId, setSelectedId] = useState(() => sessionsRef.current[0]?.id ?? '');
   const [runtime, setRuntime] = useState<PiRuntimeInfo>({ status: 'checking', message: 'Looking for Pi…' });
+  const runtimeRef = useRef(runtime);
   const [auth, setAuth] = useState<{ modelId: string; status: 'checking' | PiAuthInfo['status']; provider?: string; source?: PiAuthInfo['source'] }>({ modelId: '', status: 'checking' });
   const sending = useRef(new Set<string>());
   const selected = sessions.find(({ id }) => id === selectedId) ?? sessions[0];
@@ -72,7 +92,7 @@ export function LocalApp() {
       return;
     }
     if (event.type === 'exit') {
-      updateSession(event.sessionId, (session) => ({ ...session, phase: 'failed', queuePaused: true, notice: 'Pi exited unexpectedly. Start a new session to continue.' }));
+      updateSession(event.sessionId, (session) => ({ ...session, phase: 'failed', queuePaused: true, lastState: 'failed', notice: 'Pi exited unexpectedly. Start a new session to continue.' }));
       return;
     }
     if (event.type !== 'settled') return;
@@ -90,6 +110,7 @@ export function LocalApp() {
         queue,
         queuePaused,
         activeTurnId: null,
+        lastState: event.aborted ? 'stopped' : event.failed ? 'failed' : 'idle',
         phase: nextTurn ? 'starting' : phase,
         notice: event.aborted ? 'Pi stopped. Queued messages are paused.' : event.failed ? 'Pi could not finish this response. Queued messages are paused.' : '',
       };
@@ -101,11 +122,21 @@ export function LocalApp() {
     const api = window.railyard;
     if (!api) return;
     const unsubscribe = api.onEvent((event) => eventHandler.current(event));
+    api.listSessions().then((saved) => {
+      const known = new Set(sessionsRef.current.map(({ id }) => id));
+      const restored = saved.filter(({ id }) => !known.has(id))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(restoredSession);
+      if (!restored.length) return;
+      const models = runtimeRef.current.models;
+      const next = [...sessionsRef.current, ...restored.map((session) => withKnownModel(session, models))];
+      sessionsRef.current = next;
+      setSessions(next);
+    }).catch(() => {});
     api.inspect().then((result) => {
       setRuntime(result);
+      runtimeRef.current = result;
       if (result.status === 'ready' && result.models?.length) {
-        const firstModel = result.models[0].id;
-        const next = sessionsRef.current.map((session) => session.modelId ? session : { ...session, modelId: firstModel });
+        const next = sessionsRef.current.map((session) => withKnownModel(session, result.models));
         sessionsRef.current = next;
         setSessions(next);
       }
@@ -126,6 +157,15 @@ export function LocalApp() {
     }).catch(() => {
       if (current) setAuth({ modelId, status: 'invalid' });
     });
+    return () => { current = false; };
+  }, [selected?.modelId, runtime.status]);
+
+  // Levels are per session, so a restored or new session with the same model still needs them.
+  useEffect(() => {
+    const api = window.railyard;
+    const modelId = selected?.modelId;
+    if (!api || runtime.status !== 'ready' || !modelId) return;
+    let current = true;
     api.thinkingLevels(modelId).then((levels) => {
       if (!current) return;
       const activeId = selectedRef.current?.id;
@@ -138,7 +178,19 @@ export function LocalApp() {
       if (current) updateSession(selectedRef.current?.id ?? '', (session) => ({ ...session, levels: [] }));
     });
     return () => { current = false; };
-  }, [selected?.modelId, runtime.status]);
+  }, [selected?.id, selected?.modelId, runtime.status]);
+
+  useEffect(() => {
+    const api = window.railyard;
+    if (!api || !selected || selected.transcript !== 'unloaded') return;
+    const sessionId = selected.id;
+    updateSession(sessionId, (session) => ({ ...session, transcript: 'loading' }));
+    api.loadSession(sessionId).then(({ turns }) => {
+      updateSession(sessionId, (session) => ({ ...session, transcript: 'loaded', turns: [...turns.map(restoredTurn), ...session.turns] }));
+    }).catch(() => {
+      updateSession(sessionId, (session) => ({ ...session, transcript: 'unreadable', notice: session.notice || unreadableNotice }));
+    });
+  }, [selected?.id, selected?.transcript]);
 
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
@@ -163,7 +215,7 @@ export function LocalApp() {
     try {
       const project = await window.railyard.chooseProject();
       if (!project) return;
-      updateSession(sessionId, (session) => session.turns.length ? session : { ...session, projectId: project.id, cwd: project.path, notice: '' });
+      updateSession(sessionId, (session) => session.turns.length || session.saved ? session : { ...session, projectId: project.id, cwd: project.path, notice: '' });
     } catch (error) {
       updateSession(sessionId, (session) => ({ ...session, notice: errorMessage(error) }));
     }
@@ -172,12 +224,13 @@ export function LocalApp() {
   async function runTurn(sessionId: string, turn: LocalTurn, fromQueue = false, submittedDraft?: string) {
     const api = window.railyard;
     const session = sessionsRef.current.find(({ id }) => id === sessionId);
-    if (!api || !session || !session.cwd || !session.projectId || !turn.modelId) {
+    const hasFolder = Boolean(session?.cwd && (session.projectId || session.saved));
+    if (!api || !session || !hasFolder || !turn.modelId) {
       updateSession(sessionId, (current) => ({
         ...current,
         phase: fromQueue ? 'paused' : 'idle',
         queue: fromQueue ? [turn, ...current.queue] : current.queue,
-        notice: !session?.cwd || !session.projectId ? 'Choose a project folder before starting a session.' : 'Select a Pi model first.',
+        notice: !hasFolder ? 'Choose a project folder before starting a session.' : 'Select a Pi model first.',
       }));
       return;
     }
@@ -186,18 +239,20 @@ export function LocalApp() {
     updateSession(sessionId, (current) => ({ ...current, phase: 'starting', notice: '' }));
     try {
       if (!session.runnerStarted) {
-        await api.startSession({ sessionId, projectId: session.projectId, modelId: turn.modelId, thinkingLevel: turn.effort });
+        // A saved session has no projectId: main reads its folder from the session cache.
+        await api.startSession({ sessionId, ...(session.projectId ? { projectId: session.projectId } : {}), modelId: turn.modelId, thinkingLevel: turn.effort });
       }
       updateSession(sessionId, (current) => ({
         ...current,
         runnerStarted: true,
-        title: current.turns.length ? current.title : turn.prompt.split('\n')[0].slice(0, 44) || 'New session',
+        title: current.turns.length || current.saved ? current.title : turn.prompt.split('\n')[0].slice(0, 44) || 'New session',
         turns: [...current.turns, { ...turn, status: 'active' }],
         activeTurnId: turn.id,
+        lastState: 'working',
         phase: 'running',
         notice: '',
       }));
-      const result = await api.prompt({ sessionId, turnId: turn.id, message: turn.prompt, modelId: turn.modelId, thinkingLevel: turn.effort });
+      const result = await api.prompt({ sessionId, turnId: turn.id, message: turn.prompt, modelId: turn.modelId, thinkingLevel: turn.effort, ...(turn.delivery ? { delivery: turn.delivery } : {}) });
       if (!result.accepted) {
         updateSession(sessionId, (current) => ({
           ...current,
@@ -339,7 +394,9 @@ export function LocalApp() {
       <div className="nav-label">Local sessions</div>
       <nav className="session-nav" aria-label="Local sessions"><ul className="session-list local-session-list">
         {sessions.map((entry) => <li key={entry.id}><button className="session-row tree-row" aria-current={entry.id === selected.id ? 'page' : undefined}
-          onClick={() => setSelectedId(entry.id)} title={entry.title}><MessageSquare /><span>{entry.title}</span></button></li>)}
+          onClick={() => setSelectedId(entry.id)} title={entry.title}><MessageSquare /><span>{entry.title}</span>
+          {entry.lastState && stateMarks[entry.lastState] && <span className={`session-state-mark is-${entry.lastState}`} role="img" aria-label={stateMarks[entry.lastState]} title={stateMarks[entry.lastState]} />}
+        </button></li>)}
       </ul></nav>
       <div className="sidebar-status"><Radio /><span>{runtime.status === 'ready' ? `Pi ${runtime.version}` : 'Pi not ready'}</span><span className={`status-dot${runtime.status === 'ready' ? '' : ' is-offline'}`} /></div>
     </aside>
@@ -349,14 +406,16 @@ export function LocalApp() {
         <div className="context">
           <div className="machine" title="Runs on this computer"><Laptop /><span>This computer</span></div>
           <span className="context-divider" />
-          <button className="folder-trigger local-folder" title={selected.cwd ?? 'Choose a project folder'} disabled={Boolean(selected.turns.length)}
+          <button className="folder-trigger local-folder" title={selected.cwd ?? 'Choose a project folder'} disabled={Boolean(selected.turns.length) || selected.saved}
             onClick={() => void chooseProject(selected.id)}><Folder /><span>{selected.cwd ? displayPath(selected.cwd) : 'Choose project'}</span><ChevronDown /></button>
         </div>
       </header>
       {selected.notice && <div className={`local-banner${selected.phase === 'failed' ? ' is-error' : ''}`} role="status">{selected.notice}</div>}
       {runtime.status !== 'ready' && <div className="runtime-banner" role="status"><strong>{runtime.status === 'missing' ? 'Install Pi to start a local session.' : runtime.status === 'no-models' ? 'No Pi models are scoped.' : runtime.status === 'unsupported' ? 'Pi needs attention.' : 'Looking for Pi…'}</strong><span>{runtime.message}</span></div>}
       <div className={`transcript${selected.turns.length === 0 ? ' is-empty' : ''}`} role="region" aria-label="Conversation" tabIndex={selected.turns.length ? 0 : undefined}>
-        {!selected.turns.length ? <div className="empty-state">
+        {!selected.turns.length && selected.saved ? <div className="empty-state">
+          {selected.transcript === 'loading' || selected.transcript === 'unloaded' ? <p>Loading the saved conversation…</p> : <p>No saved messages to show.</p>}
+        </div> : !selected.turns.length ? <div className="empty-state">
           <div className="empty-mark"><Laptop /></div><h2>{selected.cwd ? 'Start a conversation' : 'Choose a project'}</h2>
           <p>{selected.cwd ? <>Pi is ready to work in <strong title={selected.cwd}>{displayPath(selected.cwd)}</strong>.</> : 'Choose a local project folder to give Pi a working directory.'}</p>
           {selected.cwd ? <span className="empty-meta"><ArrowDownRight /> Your first message starts a Pi session.</span>
@@ -439,5 +498,12 @@ export function LocalApp() {
 }
 
 function errorMessage(error: unknown) {
-  return error instanceof Error && error.message ? error.message : 'Railyard could not complete that request. Please retry.';
+  // Electron prefixes errors from the main process with the IPC channel name.
+  const message = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, '') : '';
+  return message || 'Railyard could not complete that request. Please retry.';
+}
+
+function withKnownModel(session: LocalSession, models: PiModel[] | undefined) {
+  if (!models?.length || models.some(({ id }) => id === session.modelId)) return session;
+  return { ...session, modelId: models[0].id };
 }

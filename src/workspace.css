@@ -198,3 +198,5 @@ select option { background: #24262b; color: var(--text); }
 .resume-queue svg { width: 11px; height: 11px; }
 .status-mark { display: grid; place-items: center; width: 13px; height: 13px; color: #d59a90; font-size: 12px; font-weight: 700; }
 .message-meta .simulated-tag svg { width: 11px; height: 11px; vertical-align: -2px; }
+.session-state-mark { flex: none; width: 6px; height: 6px; margin-left: auto; border-radius: 50%; background: #d5c896; }
+.session-state-mark.is-failed { background: #d59a90; }
