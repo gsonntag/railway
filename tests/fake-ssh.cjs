@@ -323,6 +323,11 @@ if (name.startsWith('oldnode')) {
     try { fs.linkSync(fs.realpathSync(process.execPath), join(cellarBin, 'node')); } catch { fs.copyFileSync(fs.realpathSync(process.execPath), join(cellarBin, 'node')); }
     fs.chmodSync(join(cellarBin, 'node'), 0o755);
   }
+  // Homebrew's own Node.js (as on a Mac) loads libnode from ../lib beside the binary.
+  const realLib = join(fs.realpathSync(process.execPath), '..', '..', 'lib');
+  for (const file of fs.existsSync(realLib) ? fs.readdirSync(realLib) : []) {
+    if (/^libnode\..*dylib$/u.test(file)) symlink(join(realLib, file), join(cellarBin, '..', 'lib', file));
+  }
   symlink(realNpm, join(brew, 'lib', 'node_modules', 'npm'));
   symlink(join(brew, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), join(cellarBin, 'npm'));
   symlink(join('..', 'Cellar', 'node', process.versions.node, 'bin', 'node'), join(brew, 'bin', 'node'));

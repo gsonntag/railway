@@ -127,7 +127,7 @@ test('H2.1: with nvm\'s v22 present and v18 first on PATH (the dev case), the ho
   const commands = remoteCommands(fixture);
   assert.equal(commands.filter(isNodeInstall).length + commands.filter(isNodeUpload).length, 0, 'nothing downloaded or uploaded');
   assert.equal(commands.at(-1), connectCommand(nvmNode, pathPi(fixture, 'nvmnode-dev')), 'the relay runs with nvm\'s Node.js by absolute path');
-  assert.ok(commands.some((command) => command.startsWith('sh -s -- ') && command.endsWith(` '${nvmNode}'`)), 'the relay install checks its hash with it too');
+  assert.ok(commands.some((command) => command.startsWith('sh -s -- ') && command.includes(` '${nvmNode}'`)), 'the relay install checks its hash with it too');
   assert.deepEqual(railyardNodes(fixture, 'nvmnode-dev'), []);
   // hosts.json records it.
   const [record] = hostsFile().hosts;

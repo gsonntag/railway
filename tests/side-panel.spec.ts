@@ -250,6 +250,7 @@ test('keyboard only: tabs, + and close buttons work and have accessible names', 
 
   // F2 renames; Escape cancels the rename without closing anything.
   await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toBeFocused();
   await page.keyboard.press('F2');
   const rename = sidePanel(page).getByRole('textbox', { name: 'Rename Terminal 1' });
   await expect(rename).toBeFocused();

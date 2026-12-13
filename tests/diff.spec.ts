@@ -489,6 +489,8 @@ test('keyboard only: open the tab, expand a file, write a message and commit', a
 });
 
 test('layout at 850 × 560 (sheet) and 1280 × 800, and a long title truncates beside the header controls', async ({ page }) => {
+  // Two layouts, screenshots and a long title: slow when the whole suite runs in parallel.
+  test.slow();
   await openApp(page, 'changes', { width: 850, height: 560 }, 'A very long session title that would run under the host and folder controls in the header');
   await openDiff(page);
   await section(page, /^Uncommitted/u).getByRole('button', { name: /^src\/app\.ts/u }).click();

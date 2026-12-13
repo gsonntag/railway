@@ -83,10 +83,12 @@ test('T6.1: a remote session terminal opens on its host, in its folder, through 
     await new Promise((resolve) => setTimeout(resolve, 150));
     return one.text(terminalId).includes('cols:50');
   });
-  // A large paste arrives whole, in order.
-  const paste = 'x'.repeat(150_000);
+  // A large paste arrives whole, in order. macOS's bash 3.2 redraws a long line slowly (150,000
+  // characters at 50 columns take about a minute, all of them arriving), so it gets a shorter one.
+  const size = process.platform === 'darwin' ? 30_000 : 150_000;
+  const paste = 'x'.repeat(size);
   await handlers['terminals:input'](one.owner, terminalId, `printf '%s' '${paste}' | wc -c\r`);
-  await waitFor(() => /[\r\n]\s*150000\r\n/u.test(one.text(terminalId)), 15_000);
+  await waitFor(() => new RegExp(`[\\r\\n]\\s*${size}\\r\\n`, 'u').test(one.text(terminalId)), 30_000);
   // Another window cannot type into it without attaching.
   const other = window();
   await assert.rejects(handlers['terminals:input'](other.owner, terminalId, 'x'), /closed/u);

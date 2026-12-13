@@ -56,7 +56,9 @@ function fixture(t, backend) {
       const match = seen.match(new RegExp(`${mark}-start\\r\\n([\\s\\S]*?)${mark}-end\\r\\n`));
       return match ? [match[1]] : null;
     }, command);
-    return text[0].replace(/\r\n$/u, '');
+    // macOS's bash 3.2 can warn "child setpgid (…): Operation not permitted" when it starts a
+    // job under heavy load. The command still runs; the warning is not its output.
+    return text[0].replace(/^bash: child setpgid \([^)]*\): Operation not permitted\r\n/gmu, '').replace(/\r\n$/u, '');
   };
   return { root, home, service, output, exits, waitFor, run };
 }
