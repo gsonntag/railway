@@ -66,6 +66,7 @@ async function handle(request) {
     case 'get_available_thinking_levels': return respond(request, { levels: ['low', 'medium', 'high'] });
     case 'set_thinking_level': return respond(request);
     case 'prompt': {
+      if (process.env.RAILYARD_FAKE_ACCEPT_DELAY_MS) await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_ACCEPT_DELAY_MS)));
       respond(request, { disposition: 'started' });
       messages++;
       active = true;

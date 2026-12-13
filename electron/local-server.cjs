@@ -457,6 +457,8 @@ class LocalServer {
         status: record.final?.status ?? 'active', startedAt, ...(record.final ? { settledAt: record.final.settledAt } : {}),
       });
       record.recorded = true;
+      // Railyard closed this session while Pi was accepting the prompt.
+      if (session.closedByRailyard) this.store.interruptSession(sessionId);
     } catch {}
   }
 
@@ -526,6 +528,7 @@ class LocalServer {
     const workers = [...this.workers].filter((worker) => worker !== this.catalog);
     // Work stopped by closing is recorded as interrupted, not as a failure.
     for (const [sessionId, session] of this.sessions) {
+      session.closedByRailyard = true;
       if (session.activeTurn && session.record?.recorded) try { this.store.interruptSession(sessionId); } catch {}
     }
     this.sessions.clear();

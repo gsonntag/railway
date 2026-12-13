@@ -424,3 +424,25 @@ test('an idle Pi exit does not mark the session failed', async (t) => {
   await waitFor(fixture.events, (event) => event.type === 'exit' && event.sessionId === 'idle-exit');
   assert.equal(fixture.store.get('idle-exit').state, 'idle');
 });
+
+test('closing windows while Pi is accepting a prompt still records the session as interrupted', async (t) => {
+  const fixture = await recorded(t, { RAILYARD_FAKE_ACCEPT_DELAY_MS: '400', RAILYARD_FAKE_DELAY_MS: '5000' });
+  const { handlers, server } = fixture;
+  await handlers['local:start-session']({ sessionId: 'racing', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  const accepted = handlers['local:prompt']({ sessionId: 'racing', turnId: 'turn-1', message: 'Long task', modelId, thinkingLevel: 'low' });
+  // Wait until the prompt itself has been sent to Pi, then close before Pi accepts it.
+  const session = server.sessions.get('racing');
+  const start = Date.now();
+  while (session.configuring || session.activeTurn !== 'turn-1') {
+    if (Date.now() - start > 4_000) throw new Error('The prompt was never sent.');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await Promise.all([server.closeSessions(), accepted.catch(() => {})]);
+  const entry = fixture.store.get('racing');
+  if (entry) {
+    assert.equal(entry.state, 'interrupted');
+    assert.equal(fixture.store.readTranscript('racing').turns[0].status, 'stopped');
+  }
+  const reopened = new SessionStore({ dir: fixture.dir });
+  for (const saved of reopened.load()) assert.notEqual(saved.state, 'working');
+});
