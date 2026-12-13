@@ -41,6 +41,11 @@
 //   oldpi*        (any other) Pi 1.8.0 installed another way, a plain file on PATH
 //   farpi-<where>* a supported Pi 1.9.5 only in one search location, where is one of
 //                 nvm fnm volta asdf mise local npmglobal bun railyard
+//   brewnode*     no Pi, and Node.js only from Homebrew (in the host's own /opt/homebrew, see
+//                 hideShared below): bin/node -> ../Cellar/node/<v>/bin/node, a real Node.js
+//                 binary there (so process.execPath is in the Cellar), Cellar/node/<v>/bin/npm ->
+//                 /opt/homebrew/lib/node_modules/npm/bin/npm-cli.js, bin/npm ->
+//                 ../lib/node_modules/npm/bin/npm-cli.js, and no Cellar/node/<v>/lib/node_modules
 // The user's shell (H6, "Pi's environment"). Every host's SHELL is its bash, as sshd would set it.
 // These hosts have an Ubuntu-style ~/.profile that reads ~/.bashrc:
 //   shellenv*     the `dev` case: ~/.bashrc exports AZURE_OPENAI_BASE_URL and a key only below
@@ -250,9 +255,14 @@ const fakePiPackage = (dir, version) => {
 const symlink = (target, path) => { if (!fs.existsSync(path)) { fs.mkdirSync(join(path, '..'), { recursive: true }); try { fs.symlinkSync(target, path); } catch {} } };
 // A Pi at `path` that reports `version`, as a plain script.
 const plainPi = (path, version) => script(path, `#!/bin/sh\nRAILYARD_FAKE_VERSION=${version}; export RAILYARD_FAKE_VERSION\nexec '${process.execPath}' '${process.env.RAILYARD_FAKE_SSH_PI || join(__dirname, 'fake-pi.cjs')}' "$@"\n`);
-// npm itself, for an npm global prefix: this machine's.
-const realNpm = join(process.execPath, '..', '..', 'lib', 'node_modules', 'npm');
-const piElsewhere = /^(?:oldpi-npm|oldpi-managed|farpi-)/u.test(name);
+// npm itself, for an npm global prefix: this machine's, in its Node.js prefix or, as with
+// Homebrew's Node.js, where the npm next to its node points.
+const realNpm = (() => {
+  const inPrefix = join(process.execPath, '..', '..', 'lib', 'node_modules', 'npm');
+  if (fs.existsSync(inPrefix)) return inPrefix;
+  try { return join(fs.realpathSync(join(process.execPath, '..', 'npm')), '..', '..'); } catch { return inPrefix; }
+})();
+const piElsewhere = /^(?:oldpi-npm|oldpi-managed|farpi-|brewnode)/u.test(name);
 // Basic tools only, so a host without Node really has none (this machine has /usr/bin/node).
 // A linger host is Linux (logind is checked only there), even when the tests run on macOS.
 // nonode-riscv*: a Linux host with a RISC-V processor (no official Node.js build) and no Node.js.
@@ -290,6 +300,20 @@ if (name.startsWith('oldnode')) {
   fakePiPackage(join(prefix, 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent'), '1.0.4');
   symlink('../lib/node_modules/@earendil-works/pi-coding-agent/cli.js', join(prefix, 'bin', 'pi'));
   symlink(realNpm, join(prefix, 'lib', 'node_modules', 'npm'));
+} else if (name.startsWith('brewnode')) {
+  // Homebrew's layout, in the folder this host sees as /opt/homebrew.
+  const brew = join(hostDir, 'sys', 'opt', 'homebrew');
+  const cellarBin = join(brew, 'Cellar', 'node', process.versions.node, 'bin');
+  if (!fs.existsSync(join(cellarBin, 'node'))) {
+    fs.mkdirSync(cellarBin, { recursive: true });
+    // A real file, not a link to this machine's Node.js, whose own npm would be found next to it.
+    try { fs.linkSync(fs.realpathSync(process.execPath), join(cellarBin, 'node')); } catch { fs.copyFileSync(fs.realpathSync(process.execPath), join(cellarBin, 'node')); }
+    fs.chmodSync(join(cellarBin, 'node'), 0o755);
+  }
+  symlink(realNpm, join(brew, 'lib', 'node_modules', 'npm'));
+  symlink(join(brew, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), join(cellarBin, 'npm'));
+  symlink(join('..', 'Cellar', 'node', process.versions.node, 'bin', 'node'), join(brew, 'bin', 'node'));
+  symlink(join('..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), join(brew, 'bin', 'npm'));
 } else if (!name.startsWith('nonode') && !noNode) link(process.execPath, 'node');
 if (name.startsWith('oldpi-managed') && !fs.existsSync(join(home, '.pi', 'agent', 'install'))) {
   const root = join(home, '.pi', 'agent', 'install');
@@ -351,14 +375,15 @@ const corrupt = (process.env.RAILYARD_FAKE_SSH_CORRUPT === '1' || corruptOnce) &
 // $RAILYARD_FAKE_SSH_ROOT/ssh-stdin.log, so tests can check what crossed the connection.
 const captureStdin = process.env.RAILYARD_FAKE_SSH_STDIN_LOG === '1' && !command.includes('railyard-upload');
 // This machine's shared folders are not the host's: a Mac running the tests has Node.js (and
-// maybe Pi) in /opt/homebrew or /usr/local, where every host check looks. Absolute paths under
-// those two are rewritten to the host's own folder <host>/sys/opt/homebrew and
-// <host>/sys/usr/local (empty, unless a host below fills it), in the remote command and in
-// the script text an `sh -s` command reads from stdin (buffered until stdin ends). Other stdin
-// (uploads, the relay's protocol) passes untouched. The logs keep what Railyard sent.
+// maybe Pi) in /opt/homebrew or /usr/local, where every host check looks, and Debian and
+// Ubuntu have their packaged npm in /usr/share/nodejs. Absolute paths under those are
+// rewritten to the host's own folder <host>/sys/... (empty, unless a host above fills it), in
+// the remote command and in the script text read from stdin by `sh -s` and by Railyard's
+// Pi host script (`'<node>' - <op> ...`), buffered until stdin ends. Other stdin (uploads, the
+// relay's protocol, pi-setup requests) passes untouched. The logs keep what Railyard sent.
 const sharedRoot = join(hostDir, 'sys');
-const hideShared = (text) => text.replace(/(?<![\w.~/-])\/(opt\/homebrew|usr\/local)(?![\w.-])/gu, (_, folder) => `${sharedRoot}/${folder}`);
-const rewriteStdin = /^sh -s(?: |$)/u.test(command) && !corrupt;
+const hideShared = (text) => text.replace(/(?<![\w.~/-])\/(opt\/homebrew|usr\/local|usr\/share\/nodejs)(?![\w.-])/gu, (_, folder) => `${sharedRoot}/${folder}`);
+const rewriteStdin = (/^sh -s(?: |$)/u.test(command) || /^'\/[^']*\/node' - (?:busy|install|update-npm|update-managed) [A-Za-z0-9_-]+$/u.test(command)) && !corrupt;
 const piped = corrupt || captureStdin || rewriteStdin;
 const child = spawn('/bin/sh', ['-c', hideShared(command)], { cwd: home, env, stdio: [piped ? 'pipe' : 'inherit', 'inherit', 'inherit'], detached: true });
 if (piped) {

@@ -74,7 +74,7 @@ const PI_SEARCH = [
 //   piFound=<version>|<flags>|<path>|<real path>
 // flags: p  on the SSH PATH          m  Pi's managed install (~/.pi/agent/install marker)
 //        w  its package folder can be written by this user (so it can update in place)
-//        n  an npm sits next to it (<prefix>/lib/node_modules/npm)
+//        n  an npm sits next to it (<prefix>/lib/node_modules/npm, or <prefix>/bin/npm)
 // The version comes from Pi's package.json (npm layouts) or the managed install's
 // current-version file, and only otherwise from running it with --version. Also prints
 // railyardPis=, the ~/.railyard/pi/* folder names.
@@ -94,7 +94,7 @@ pi_found() {
       pkg=\${r%%/node_modules/${PACKAGE}/*}/node_modules/${PACKAGE}
       v=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\\([0-9][0-9A-Za-z.+-]*\\)".*/\\1/p' "$pkg/package.json" 2>/dev/null | head -n 1)
       [ -w "$pkg" ] && [ -w "\${pkg%/*}" ] && f="\${f}w"
-      case $pkg in */lib/node_modules/${PACKAGE}) [ -f "\${pkg%/${PACKAGE}}/npm/bin/npm-cli.js" ] && f="\${f}n" ;; esac
+      case $pkg in */lib/node_modules/${PACKAGE}) { [ -f "\${pkg%/${PACKAGE}}/npm/bin/npm-cli.js" ] || [ -f "\${pkg%/lib/node_modules/${PACKAGE}}/bin/npm" ]; } && f="\${f}n" ;; esac
       ;;
     "$HOME/.pi/agent/bin/pi")
       m="$HOME/.pi/agent/install"
@@ -262,9 +262,26 @@ function busy() {
 }
 
 // npm, run by this Node.js: the npm next to the given one if any, else the one next to this
-// Node.js. npm's output is never printed; only a short reason for a failure.
+// Node.js: in its prefix (<prefix>/lib/node_modules/npm), or an npm beside the node binary,
+// links followed, both beside the real binary and beside the node path the setup chose.
+// Homebrew's Node.js needs the latter: /opt/homebrew/bin/node -> ../Cellar/node/<v>/bin/node,
+// whose prefix has no lib/node_modules, and Cellar/node/<v>/bin/npm ->
+// /opt/homebrew/lib/node_modules/npm/bin/npm-cli.js. Then Debian's and Ubuntu's packaged npm.
+// npm's output is never printed; only a short reason for a failure.
+function npmBeside(dir) {
+  try {
+    const real = fs.realpathSync(path.join(dir, 'npm'));
+    const cli = path.basename(real) === 'npm-cli.js' ? real : path.join(path.dirname(real), 'npm-cli.js');
+    return fs.statSync(cli).isFile() ? cli : null;
+  } catch { return null; }
+}
 function npmCli(preferred) {
-  const candidates = [preferred, path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), '/usr/share/nodejs/npm/bin/npm-cli.js'];
+  const nodeDirs = [path.dirname(process.execPath)];
+  if (typeof args.node === 'string' && args.node.startsWith('/')) {
+    nodeDirs.push(path.dirname(args.node));
+    try { nodeDirs.push(path.dirname(fs.realpathSync(args.node))); } catch {}
+  }
+  const candidates = [preferred, path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), ...nodeDirs.map(npmBeside), '/usr/share/nodejs/npm/bin/npm-cli.js'];
   return candidates.find((file) => file && fs.existsSync(file)) || null;
 }
 const nodeFirst = () => [path.dirname(args.node), path.dirname(process.execPath), process.env.PATH || '/usr/bin:/bin'].join(':');

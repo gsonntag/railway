@@ -23,8 +23,6 @@ const piOps = (commands) => commands.map((command) => / - (busy|install|update-n
 const railyardPi = (fixture, name) => join(fixture.home(name), '.railyard', 'pi', FIXTURE_PI, 'node_modules', '.bin', 'pi');
 const readVersion = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).version;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// The same for Pi: the host check always looks in Homebrew's and /usr/local's bin.
-const machineHasSharedPi = ['/opt/homebrew/bin/pi', '/usr/local/bin/pi'].some((path) => fs.existsSync(path));
 
 function sshHost(fixture, alias, extra = {}) {
   return new SshHost({ id: 'host-1', alias, relay: fixture.relay, env: fixture.env, nodeCacheDir: join(fixture.root, 'node-cache'), ...extra });
@@ -157,7 +155,7 @@ test('H3: installing Pi is planned read-only, and refused with a reason when it 
   }
 });
 
-test('H3.1: a host with no Pi gets Railyard\'s Pi and reaches the Pi sign-in step; reconnecting installs nothing', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
+test('H3.1: a host with no Pi gets Railyard\'s Pi and reaches the Pi sign-in step; reconnecting installs nothing', async (t) => {
   const fixture = await makeSshFixture({ RAILYARD_FAKE_ARGS_LOG: '', RAILYARD_FAKE_LOG_PATH: '1' });
   fixture.env.RAILYARD_FAKE_ARGS_LOG = join(fixture.root, 'pi-args.log');
   t.after(() => fixture.cleanup());
@@ -198,7 +196,23 @@ test('H3.1: a host with no Pi gets Railyard\'s Pi and reaches the Pi sign-in ste
   assert.equal(commands.at(-1), connectCommand(join(fixture.home('nopi-fresh'), '..', 'bin', 'node'), installed));
 });
 
-test('H3.1: a corrupted Pi package is refused and nothing is installed', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
+test('H3.1: a host whose only Node.js is Homebrew\'s (npm next to node, not in the Cellar prefix) gets Railyard\'s Pi', async (t) => {
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const brew = join(fixture.root, 'hosts', 'brewnode', 'sys', 'opt', 'homebrew');
+  const ssh = sshHost(fixture, 'dev@brewnode');
+  const result = await ssh.connect();
+  ssh.close();
+  // The host check found Homebrew's node by its /opt/homebrew/bin path; it runs from the Cellar.
+  assert.equal(result.node.path, join(brew, 'bin', 'node'));
+  assert.equal(fs.existsSync(join(brew, 'Cellar', 'node', process.versions.node, 'lib', 'node_modules')), false);
+  assert.equal(result.pi.installed, true);
+  assert.equal(result.pi.path, railyardPi(fixture, 'brewnode'));
+  assert.equal(result.runtime.version, FIXTURE_PI);
+  assert.deepEqual(piOps(remoteCommands(fixture)), ['install']);
+});
+
+test('H3.1: a corrupted Pi package is refused and nothing is installed', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
   const corrupt = makePiDist(join(fixture.root, 'pi-dist-corrupt'), { corrupt: true });
@@ -215,7 +229,7 @@ test('H3.1: a corrupted Pi package is refused and nothing is installed', { skip:
   assert.deepEqual(fs.readdirSync(join(fixture.home('nopi-corrupt'), '.railyard', 'pi')), [], 'no staging folder or cache left');
 });
 
-test('H3.2: Pi 1.0.4 installed by npm is updated in place and the result says so; one installed another way gets Railyard\'s Pi', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
+test('H3.2: Pi 1.0.4 installed by npm is updated in place and the result says so; one installed another way gets Railyard\'s Pi', async (t) => {
   const fixture = await makeSshFixture({ RAILYARD_FAKE_LOG_PATH: '1' });
   fixture.env.RAILYARD_FAKE_ARGS_LOG = join(fixture.root, 'pi-args.log');
   t.after(() => fixture.cleanup());
@@ -267,7 +281,7 @@ test('H3.2: Pi 1.0.4 installed by npm is updated in place and the result says so
   assert.equal(registry.remote(otherInfo.id).ssh.pi.path, railyardPi(fixture, 'oldpi-other'));
 });
 
-test('Review fix: an npm Pi update checks every package against the pinned lockfile; a bad dependency changes nothing', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
+test('Review fix: an npm Pi update checks every package against the pinned lockfile; a bad dependency changes nothing', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
   const badDep = makePiDist(join(fixture.root, 'pi-dist-bad-dep'), { corruptDep: true });
@@ -287,7 +301,7 @@ test('Review fix: an npm Pi update checks every package against the pinned lockf
   assert.deepEqual(ops.slice(-3), ['busy', 'update-npm', 'install']);
 });
 
-test('H3.3: an update waits while a Pi turn is running on the host, then runs', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
+test('H3.3: an update waits while a Pi turn is running on the host, then runs', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
   const hold = join(fixture.root, 'release-turn');
@@ -340,10 +354,9 @@ test('H3.3: an update waits while a Pi turn is running on the host, then runs', 
   assert.ok(piOps(remoteCommands(fixture)).filter((op) => op === 'busy').length >= 2, 'it asked again until the turn was done');
 });
 
-test('H3.4: a supported Pi anywhere in the search list is used as is', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
+test('H3.4: a supported Pi anywhere in the search list is used as is', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
-  // Homebrew's and /usr/local's bin can't be faked: they are this machine's own folders.
   const places = {
     nvm: '.nvm/versions/node/v22.22.2/bin/pi', fnm: '.local/share/fnm/node-versions/v22.22.2/installation/bin/pi', volta: '.volta/bin/pi',
     asdf: '.asdf/installs/nodejs/22.22.2/bin/pi', mise: '.local/share/mise/installs/node/22.22.2/bin/pi', local: '.local/bin/pi',
@@ -376,7 +389,7 @@ test('H3.4: a supported Pi anywhere in the search list is used as is', { skip: m
   }
 });
 
-test('H3.5: ~/.pi is never deleted or rewritten by any of this', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
+test('H3.5: ~/.pi is never deleted or rewritten by any of this', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
   for (const name of ['nopi-keep', 'oldpi-npm-keep', 'oldpi-keep', 'farpi-nvm-keep', 'oldpi-managed-keep']) {
@@ -397,7 +410,7 @@ test('H3.5: ~/.pi is never deleted or rewritten by any of this', { skip: machine
   }
 });
 
-test('Review fix: Pi is never installed or staged through a ~/.railyard or ~/.railyard/pi that is a link, not a folder or another user\'s', { skip: machineHasSharedPi && 'this machine has Pi where every fake host finds it' }, async (t) => {
+test('Review fix: Pi is never installed or staged through a ~/.railyard or ~/.railyard/pi that is a link, not a folder or another user\'s', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());
   const elsewhere = join(fixture.root, 'elsewhere');
