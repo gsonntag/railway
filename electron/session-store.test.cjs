@@ -155,7 +155,8 @@ test('rejects invalid session identifiers before touching the disk', async (t) =
   const touched = [];
   const store = new SessionStore({ dir, write: (path) => touched.push(path) });
   store.load();
-  for (const id of ['../x', '..', 'a/b', '', 'x'.repeat(81), 'a.json', null]) {
+  // Pi's --session-id rule also requires a letter or digit at both ends.
+  for (const id of ['../x', '..', 'a/b', '', 'x'.repeat(81), 'a.json', null, '_x', 'x-', '-x', 'x_']) {
     assert.throws(() => store.createSession(entry(id)), /identifier/u);
     assert.throws(() => store.readTranscript(id), /identifier/u);
     assert.throws(() => store.addTurn(id, turn('t')), /identifier/u);
@@ -164,4 +165,21 @@ test('rejects invalid session identifiers before touching the disk', async (t) =
   }
   assert.deepEqual(touched, []);
   assert.equal(fs.existsSync(dir), false);
+});
+
+test('an index written by a newer Railyard is left untouched and nothing is saved', async (t) => {
+  const dir = await folder(t);
+  fs.mkdirSync(dir, { recursive: true });
+  const content = JSON.stringify({ version: 2, sessions: [{ id: 'future-1', shape: 'unknown' }] });
+  fs.writeFileSync(join(dir, 'index.json'), content);
+  const errors = [];
+  const touched = [];
+  const store = new SessionStore({ dir, write: (path) => touched.push(path), onError: (error) => errors.push(error.message) });
+  assert.deepEqual(store.load(), []);
+  store.createSession(entry('new-1'));
+  store.close();
+  assert.equal(fs.readFileSync(join(dir, 'index.json'), 'utf8'), content);
+  assert.deepEqual(fs.readdirSync(dir), ['index.json'], 'no corrupt copy or new file');
+  assert.deepEqual(touched, []);
+  assert.match(errors[0], /version 2/u);
 });

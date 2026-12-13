@@ -8,7 +8,8 @@ const VERSION = 1;
 const INDEX = 'index.json';
 const STATES = new Set(['idle', 'working', 'stopped', 'failed', 'interrupted']);
 const TURN_STATUSES = new Set(['active', 'done', 'error', 'stopped']);
-const ID_PATTERN = /^[\w-]{1,80}$/u;
+// Pi's --session-id rule: letters, digits, '_' and '-', starting and ending with a letter or digit.
+const ID_PATTERN = /^[A-Za-z0-9](?:[\w-]{0,78}[A-Za-z0-9])?$/u;
 const TEMP_PATTERN = /\.tmp-\d+-\d+$/u;
 const TEXT_FLUSH_MS = 1_000;
 
@@ -73,6 +74,12 @@ class SessionStore {
     }
     let parsed;
     try { parsed = JSON.parse(raw); } catch { parsed = null; }
+    if (isObject(parsed) && Number.isInteger(parsed.version) && parsed.version > VERSION) {
+      // Written by a newer Railyard: leave it untouched and run without saving.
+      this.onError(new Error(`The session cache uses version ${parsed.version}; this Railyard reads version ${VERSION}. Sessions will not be saved.`));
+      this.closed = true;
+      return this.list();
+    }
     if (!isObject(parsed) || parsed.version !== VERSION || !Array.isArray(parsed.sessions)) {
       this.setAside(INDEX);
       return this.list();

@@ -572,7 +572,7 @@ function sessionTitle(prompt) {
 }
 
 function validateId(id, name) {
-  if (typeof id !== 'string' || !/^[\w-]{1,80}$/u.test(id)) throw new Error(`Invalid ${name} identifier.`);
+  if (typeof id !== 'string' || !/^[A-Za-z0-9](?:[\w-]{0,78}[A-Za-z0-9])?$/u.test(id)) throw new Error(`Invalid ${name} identifier.`);
 }
 
 async function canonicalDirectory(value) {

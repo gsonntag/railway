@@ -187,7 +187,11 @@ export function LocalApp() {
     const sessionId = selected.id;
     updateSession(sessionId, (session) => ({ ...session, transcript: 'loading' }));
     api.loadSession(sessionId).then(({ turns }) => {
-      updateSession(sessionId, (session) => ({ ...session, transcript: 'loaded', turns: [...turns.map(restoredTurn), ...session.turns] }));
+      updateSession(sessionId, (session) => {
+        // A message sent while the transcript was loading is already in both lists.
+        const shown = new Set(session.turns.map(({ id }) => id));
+        return { ...session, transcript: 'loaded', turns: [...turns.filter(({ id }) => !shown.has(id)).map(restoredTurn), ...session.turns] };
+      });
     }).catch(() => {
       updateSession(sessionId, (session) => ({ ...session, transcript: 'unreadable', notice: session.notice || unreadableNotice }));
     });
