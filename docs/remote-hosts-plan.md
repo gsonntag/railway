@@ -18,7 +18,7 @@ Defaults chosen for this plan (change them before starting if needed):
 - **SSH through the system `ssh` program**, so the user's `~/.ssh/config`, keys, agent and `known_hosts` apply. Railyard runs it non-interactively (`BatchMode=yes`). Password, two-factor and unknown-host prompts are not answered in the app: Railyard says to run `ssh <host>` once in a terminal. Railyard stores only the host alias or `user@host`, never a secret.
 - **The relay is a Node.js program**, bundled into one JavaScript file with no runtime dependencies beyond Node's standard library. The remote machine needs Node.js 22.13 or newer on the PATH of a non-interactive SSH session; Railyard checks for it and explains how to fix it.
 - **No network port on the remote machine.** The relay listens on a Unix socket only reachable by its user. Railyard reaches it by running `railyard-relay connect` over SSH, which bridges that SSH session's stdin/stdout to the socket.
-- **Pi runs on the remote machine with that machine's own Pi sign-in.** Railyard never copies credentials or environment variables to a host.
+- **Pi runs on the remote machine with that machine's own Pi sign-in.** Railyard copies credentials to a host only when the user starts a copy and chooses what moves (see [`pi-setup-sync-plan.md`](pi-setup-sync-plan.md)). It never copies environment variables.
 - **One relay per user per host**, shared by every Railyard client connected to that host.
 - **Queued messages stay in Railyard** for now: a queued message is only sent while Railyard is connected. Moving the queue into the relay is a follow-up.
 - **Quitting Railyard doesn't stop remote work.** Only Stop does. Local sessions keep their current behavior: quitting stops them.
@@ -215,7 +215,8 @@ One commit per goal, R1 to R8, each passing `npm run typecheck`, `npm test` and 
 - **Reach:** the relay is reachable only by the same user on the same machine, through a Unix socket with 0600 permissions in a 0700 folder. SSH provides identity and encryption, and there is no TCP listener.
 - **Remote capabilities:** the relay and Pi run as the remote user with that user's full access, the same "not a sandbox" rule as locally. The relay exposes no generic shell, file read or file write request. `list_directories` returns folder names only.
 - **SSH command line:** Railyard builds it from validated parts and never through a local shell. The remote command is fixed, and only validated arguments are passed to it.
-- **Secrets and logs:** no SSH keys, passwords or provider credentials are stored or forwarded. Relay logs and Railyard logs leave out prompts, replies and tool output, as the local runner already does for Pi's stderr.
+- **Credentials:** Railyard copies credentials only when the user starts a copy and chooses what moves. Copies are never automatic, including on connect and reconnect, and account sign-ins are never copied. See [`pi-setup-sync-plan.md`](pi-setup-sync-plan.md).
+- **Secrets and logs:** no SSH keys or passwords are stored or forwarded, and provider credentials are forwarded only by a copy the user started. Relay logs and Railyard logs leave out prompts, replies and tool output, as the local runner already does for Pi's stderr.
 
 ## Risks
 

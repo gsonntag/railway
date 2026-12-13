@@ -1,6 +1,6 @@
 # Plan: copy a Pi setup between this computer and a host
 
-**Status:** Proposed, not started. Requires [`remote-hosts-plan.md`](remote-hosts-plan.md) R1 to R8 and the review fixes on `remote-hosts-integration` to be done first.
+**Status:** Done. S1 to S5 are implemented on branch `pi-setup-impl`. See the [execution record](#execution-record).
 
 ## Objective
 
@@ -185,3 +185,116 @@ One commit per goal, S1 to S5, each passing `npm run typecheck`, `npm test` and 
 - **Pi's file formats can change** between Pi versions. S1 checks them against Pi 1.9.1. Unknown entries are reported as not copied, never rewritten.
 - **Pi writing at the same time** (a token refresh): the re-read before the merge and the atomic rename make this window small, though not zero. If Pi 1.9.1 has a lock file for `auth.json`, use it, and record that.
 - **A host account shared with other people** exposes the copied keys to them. The dialog warns about this.
+
+## Execution record
+
+Implemented on branch `pi-setup-impl`, based on `remote-hosts-integration`, December 2026. One commit per goal, S1 to S4, then this documentation (S5).
+
+### Environment
+
+- Client: Ubuntu 24.04.4 LTS arm64, Node 22.22.2.
+- Local Pi: 1.10.0. Tests never read or wrote the real `~/.pi`; every test used temporary agent folders through `PI_CODING_AGENT_DIR`.
+- Pi 1.9.1 was installed in a scratch prefix (`/tmp/pi-191`) to check its formats in the package source, and was copied into the real-SSH container for the S2.6 and S3 real checks.
+- "Container" below means the Ubuntu 24.04.5 LTS aarch64 sshd container from `remote-hosts-plan.md` (`railyard-host3`, Node 22.22.2), this time with real Pi 1.9.1 instead of the fake Pi.
+
+### Pi 1.9.1 formats
+
+Paths are in the `@earendil-works/pi-coding-agent` 1.9.1 package, except `pi-ai/…`, which is `@earendil-works/pi-ai`.
+
+- **Agent folder:** `$PI_CODING_AGENT_DIR` if non-empty (with `~` and `file://` expanded), else `~/.pi/agent`. `--agent-dir` sets the variable. Files are `<dir>/auth.json`, `<dir>/models.json` and `<dir>/settings.json` (`dist/config.js` `getAgentDir`; `dist/utils/paths.js`; `docs/configuration.md` "Agent directory").
+- **`auth.json`:** an object keyed by provider ID, one credential each, plain JSON without comments (`dist/core/auth-storage.js` `parseStorageData`, `ReadOnlyAuthStorage.load`). There are exactly two `type` values, and Pi throws on any other (`pi-ai/dist/auth/types.d.ts`):
+  - `api_key`, with `key?: string` and `env?: Record<string, string>`. `key` resolves like a `models.json` `apiKey`, with `env` checked before the process environment (`auth-storage.js` `read`; `docs/providers.md`).
+  - `oauth`, with `access`, `refresh`, `expires` and any extra fields (`OAuthCredentials`).
+  - Pi writes it with mode 0600 in a 0700 folder (`AUTH_FILE_WRITE_OPTIONS`, `ensureParentDir`).
+- **Precedence:** `--api-key`, then `auth.json`, then `models.json` `apiKey`, then the environment (`docs/models.md`).
+- **`models.json` `apiKey`** (`dist/core/resolve-config-value.js`; `docs/models-configuration.md`): a value starting with `!` is a shell command whose trimmed output is the key. Anything else is a template: `$NAME` or `${NAME}` reads an environment variable, `$$` is a literal `$`, and `$!` a literal `!`. A template with no variable is a literal key. A template whose variable is unset or empty gives no key. `headers` values resolve the same way. Pi's own labels are `models_json_command`, `environment` and `models_json_key` (`dist/core/provider-composer.js`).
+- **`models.json` shape:** `{ "$schema"?, "providers": { <id>: { name, baseUrl, apiKey, api, oauth, headers, compat, authHeader, models[], modelOverrides } } }`. It allows `//` comments and trailing commas (`dist/core/model-config.js` `ModelConfig.load`, `ProviderConfigSchema`; `dist/utils/json.js` `stripJsonComments`).
+- **`settings.json`:** `enabledModels` (patterns, as for `--models`), `defaultProvider`, `defaultModel` and `defaultThinkingLevel` (`off` to `max`, default `medium`) (`docs/settings.md` "Model and thinking"; `dist/core/settings-schema.js`). `modelThinkingLevels` exists but is not copied.
+- **Reloading:** Pi's `AuthStorage` re-reads `auth.json` when it changes, so a running Pi picks up a new key. `models.json` is read only at start, so a new custom provider needs a new Pi process.
+- **Lock files:** `auth.json` is locked with `proper-lockfile` on its real path, as the folder `<realpath(auth.json)>.lock`, stale after 30 s (`auth-storage.js` `FileAuthStorageBackend.withLock`). `settings.json` is locked as `settings.json.lock` (`dist/core/settings-manager.js` `acquireLockSyncWithRetry`). `models.json` has no lock. Railyard uses the same two locks.
+
+### Results
+
+| Criterion | Result | How |
+| --- | --- | --- |
+| S1.1 right kind for each fixture entry | Passed | Unit tests over temporary agent folders (`runner/pi-setup.test.cjs`) |
+| S1.2 marker key never in a summary | Passed | Unit tests |
+| S1.3 fingerprints equal when identical, differ on change and per nonce | Passed | Unit tests |
+| S1.4 missing files, empty folder, malformed JSON, `$PI_CODING_AGENT_DIR` | Passed | Unit tests |
+| S2.1 add, skip, `keep`, `replace`; backups, newest three kept | Passed | Unit tests |
+| S2.2 refresh-token marker never leaves | Passed | Unit tests (export, stdin capture, destination files, logs) |
+| S2.3 0600 files, 0700 folder, other `auth.json` entries survive | Passed | Unit tests |
+| S2.4 failed rename leaves the original and no partial file | Passed | Unit tests (simulated rename failure) |
+| S2.5 malformed, oversized and `!command` imports refused; `baseUrl` change held | Passed | Unit tests |
+| S2.6 `pi auth check` reports `ready` after an apply | Passed | Fake Pi in unit tests; real Pi 1.9.1 on the container: `pi auth check --json --provider openai` reported `ready`, `api_key` after a copy (`not_ready` before) |
+| S3.1 summarize and apply at `pi_signin` without the daemon | Passed | Fake ssh tests |
+| S3.2 host reaches `connected` and a prompt runs | Passed in part | Fake ssh tests. On the container the host went from needs attention (`pi_signin`) to `connected` after the copy. **A real prompt was not run:** no real API key was available, so a marker key was copied |
+| S3.3 a running turn finishes during an apply | Passed | Fake ssh tests |
+| S3.4 imported models appear in the local picker without a restart | Passed | Fake ssh tests |
+| S3.5 marker key absent from ssh arguments, `relay.log`, console and IPC | Passed, except `ps` | Fake ssh argument log and IPC payloads in tests. On the container: `relay.log`, the plan and result payloads, and the console were clean. **A `ps` capture during a copy was not run**; the payload goes over stdin by design |
+| S4.1 `nosignin` host: copy reaches `Connected` and a prompt replies | Passed | Packaged smoke test (`electron/smoke-remote.mjs`, fake ssh, fake Pi) |
+| S4.2 missing rows checked, different rows unchecked, unchecked provider left out | Passed | Packaged smoke test and browser tests |
+| S4.3 import adds a host's models to the local picker | Passed | Packaged smoke test with a temporary local agent folder |
+| S4.4 marker key not in the DOM or accessibility tree | Passed | Packaged smoke test and browser tests |
+| S4.5 850×560 layout | Passed | Screenshot `review/pi-setup-850x560-linux.png` (not committed, per repo convention) |
+| S5 README, `remote-hosts-plan.md` Security, this record | Passed | README "Copy a Pi setup"; the changed rule in `remote-hosts-plan.md` Decisions and Security; this section |
+
+### Deviations and decisions
+
+**S1: read and compare**
+- A fifth kind, `none`, covers a provider with no key at all, such as a local model server.
+- An account sign-in's fingerprint covers only `{ "type": "oauth" }`, so token refreshes don't make two machines look different, and no token goes into a hash.
+- Environment variable names in a summary are limited to `[A-Z][A-Z0-9_]{0,63}`. Other names are not shown.
+- Provider IDs that don't match the allowed pattern are counted in `skippedProviders` and not otherwise reported.
+- Parse error messages are never passed on, since they can quote file contents.
+- A summary contains no `baseUrl`, headers or command text.
+
+**S2: export and apply**
+- Shapes: `choices` is `{ providers[], selection? }`; `items` is `{ version, providers: { <id>: { auth?, models? } }, selection }`; `decisions` is `{ providers: { <id>: keep | replace }, selection: keep | replace | add, confirmedBaseUrls[] }`.
+- Export is strict: a provider whose `apiKey` or headers read an environment variable counts as `env` and is left out, even when `auth.json` also has a key for it.
+- `apply` runs the import check again in both directions, not only for imports.
+- A `baseUrl` change is held, and listed in `held`, unless it is confirmed. A new provider that brings its own key is exempt. Differing credential environment variable names are also flagged.
+- `replace` never deletes. It overwrites only the parts that come in.
+- A provider counts as usable at the destination after the copy when it has an `api_key` or `oauth` entry in `auth.json`, or any `models.json` definition.
+- `enabledModels` entries without a `provider/` prefix are dropped, since they can't be tied to a provider.
+- Model selection: a destination without any selection keys gets the copied selection. `add` doesn't create `enabledModels` when the destination has none. Defaults are filled only where missing.
+- A file that didn't exist gets no backup.
+- Rewriting `models.json` drops its comments. The backup keeps them.
+- Files are written in the order `models.json`, `auth.json`, `settings.json`.
+- Locks: Railyard takes Pi's own locks, the folder `<realpath(auth.json)>.lock` (created with `mkdir`) and `settings.json.lock`. It waits up to 10 s, takes over a lock older than 30 s, and doesn't refresh its lock while holding it.
+- A malformed destination file is never overwritten.
+
+**S3: transport and refresh**
+- `baseUrl` confirmation applies only to imports. A copy to a host sends the user's own configuration, so it is confirmed automatically.
+- Imports are stricter than S2's `apply`: a provider with an unconfirmed `baseUrl` change is left out even when it is new, so a key from this computer's environment can't be sent to a new URL.
+- To find `baseUrl` changes, an import's plan exports from the host once. Secrets pass through main twice (plan and copy) and are never kept between the two.
+- A plan gets a token that lasts 10 minutes and is used once. One copy runs per host at a time.
+- Refresh after a copy to a host: a connected host runs `verifyPi` again over its existing connection; otherwise Railyard calls `connect()`.
+- Local idle sessions are not stopped after an import. They pick up the change the next time their Pi starts. On a host, the daemon stops idle Pi processes through a new `reload_pi` request. An older relay answers `reloaded: false`.
+- `pi-setup` needs a host that passes the full `check()` (Node, Pi 1.9.1 or newer, linger), the same as `connect`.
+- Pi 1.9.1 re-reads `auth.json` when it changes, so a running Pi picks up a new key. `models.json` is read only at start.
+
+**S4: the app**
+- `verifyPi`'s no-models result now has its own code, `pi_no_models` (it was `pi_not_ready`), so the copy button can be offered for it.
+- The Copy button counts the models in the checked providers' own definitions. A built-in provider that gets only a key adds 0 models. A copy of only the selection reads "Copy the model selection".
+- The selection row's "Add missing models" checkbox is unchecked when nothing is missing. "Replace the whole selection" is a second checkbox, shown only when the destination has a different selection.
+- An import row with an unconfirmed `baseUrl` change stays checked but is left out until "Use the new URL for <provider>" is ticked.
+- The trust warning is shown on every copy to a host.
+- At `pi_signin`, the host panel can show two equivalent copy buttons (the message's and the panel's).
+- The sign-in command's Copy button falls back to `execCommand`, so no clipboard permission was changed.
+- The result lists what was copied, kept and skipped, the models, and the backups with their full paths on the destination.
+
+### Not run
+
+- A real prompt on a host after copying a real API key. No real key was available, so the container check used a marker key and stopped at `pi auth check` and `connected`.
+- A macOS host. No macOS machine was reachable.
+- A `ps` capture during a copy. The payload travels on the ssh command's stdin by design, and the fake ssh's argument log showed no secret.
+
+### Open problems
+
+- **Flakes.** An unidentified server test failed once during S2 (89 of 90 passed); four reruns were clean. An S3 test once failed with `ENOTEMPTY` while removing a `/tmp/railyard-ssh-*` folder. Neither was reproduced.
+- **`models.json` comments are lost** when Railyard rewrites the file. The backup keeps them.
+- **A failure part-way through a copy** leaves the files already written in place, each with a backup. Files are written in the order `models.json`, `auth.json`, `settings.json`, so a later failure can leave a new provider without its key or selection.
+- **Unchecking a provider can't remove it** from the destination. It only leaves it out of this copy. `replace` also never deletes.
+- **Lock takeover:** Railyard takes over a lock older than 30 s and doesn't refresh its own, so a very slow write could overlap with Pi. The window is small.
+- **Unknown kinds** (and `!command` and `env` keys) are reported as not copied. A future Pi format change shows up this way rather than being copied.
