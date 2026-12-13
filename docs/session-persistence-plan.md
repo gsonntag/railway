@@ -263,10 +263,40 @@ Run `npm run package && npm run test:app` before commits 4 and 5, and on Ubuntu 
 
 - **Naming once.** `set_session_name` is sent after the first accepted prompt of a Pi session that has no name yet, judged by `get_state`'s `sessionName` or an existing cache entry. A resumed session keeps its original title instead of being renamed after the follow-up.
 - **Stricter folder checks.** A saved session's folder must resolve to the exact path in the cache. A folder replaced by a symlink to somewhere else counts as unavailable. A cached session ID can't be started with a `projectId` for another folder.
-- **Partly invalid index.** An entry that fails validation (for example a future remote host kind) is kept untouched in `index.json` but not listed, so a rewrite doesn't drop it. Only an unparseable index, a non-array `sessions` or a version other than 1 counts as corrupt.
+- **Partly invalid index.** An entry that fails validation (for example a future remote host kind) is kept untouched in `index.json` but not listed, so a rewrite doesn't drop it. Only an unparseable index, a non-array `sessions` or a version other than 1 counts as corrupt. (Changed after review: an index with a newer version is now left untouched, and Railyard runs without saving. See below.)
 - **Sending after an unreadable transcript.** The session still shows the error notice. If the user sends anyway, the unreadable file is renamed `<id>.json.corrupt-<timestamp>` and a new transcript starts. Pi's session file still holds the full conversation.
 - **Closing the last window on macOS** stops sessions without quitting, so those sessions are recorded as `interrupted` at that point, not only at quit.
 - **Synchronous cache writes** (`writeFileSync` and `renameSync`) in main. That gives same-tick settle writes and ordered renames without a write queue. Text is batched to at most one write per second.
 - **Smoke test, criterion 5:** 13 rows still fit at 850 × 560, so the test writes 20 synthetic cache entries between launches to force a scrolling list, instead of creating ten sessions through the UI.
 - **Small renderer fixes needed for the acceptance checks:** Electron's "Error invoking remote method …" prefix is stripped so the plan's messages show exactly. Thinking levels now reload per selected session, which fixed an empty Effort picker for restored sessions and for new sessions with the same model. The latter was a pre-existing issue.
 - **Packaging:** `forge.config.cjs`'s file allowlist now includes `session-store.cjs` and `ipc-handlers.cjs`.
+
+### macOS verification and review fixes
+
+Run on macOS (Darwin 27.0.0) arm64, Node.js 26.10.0, Pi **1.9.1**, after an independent review of this branch. This closes the macOS gaps and the G1.3 follow-up listed under "Not run" above.
+
+**Review fixes** (separate commits after `9ac01fd`):
+- **macOS smoke test:** it always failed on macOS, because `tmpdir()` is under `/var`, a symlink to `/private/var`. The test root is now resolved with `realpath`.
+- **Restart Pi after a crash:** a crash used to leave the session unusable until relaunch. Main now forgets the dead process, the next message starts Pi again with the same `--session-id`, and the notice says so. An exit while idle no longer marks the session `failed`.
+- **Closing mid-acceptance:** closing the last window on macOS while Pi was accepting a prompt left the session saved as `working`. Sessions closed by Railyard are now marked, and the late acceptance is recorded as `interrupted`.
+- **Small cache fixes:** an index written by a newer Railyard is left untouched, and the app runs without saving instead of setting the index aside. Session IDs now follow Pi's `--session-id` rule, which requires a letter or digit at both ends. A turn sent while its saved transcript is loading is no longer shown twice.
+- **README:** the tested platforms are updated.
+- **Not fixed:** the G3 commit `9d50364` requires `session-store.cjs` and `ipc-handlers.cjs` before the G4 commit adds them to the packaging list, so a package built from `9d50364` alone fails to start. Fixing it would mean rewriting pushed history, and every later commit packages correctly.
+
+**New tests:**
+- `local-server.test.cjs`: "a Pi crash fails that turn, and the next message restarts Pi on the same saved session", "an idle Pi exit does not mark the session failed", and "closing windows while Pi is accepting a prompt still records the session as interrupted". The last one was confirmed to fail without the fix.
+- `session-store.test.cjs`: "an index written by a newer Railyard is left untouched and nothing is saved", plus identifiers with `_` or `-` at either end in the invalid-ID test.
+- `smoke.mjs`: a crash step that sends `simulate crash`, sees the restart notice, and checks that the next message completes.
+
+**Results on macOS arm64:**
+- **Test suites:** `npm run typecheck` passed, `npm test` passed (28/28 backend, 4/4 state), and `npm run test:browser` passed (5/5).
+- **Packaged smoke test:** `npm run package && npm run test:app` passed, covering G4.1 to G4.5 and the crash step. Screenshot: `review/saved-sessions-850x560-darwin.png`.
+- **Per commit:** each of the five fix commits passed `npm run typecheck` and `npm test` on its own.
+- **G1.3, passed with real Pi through the packaged app:** model `azure/gpt-6.2-sol`, thinking `low`, throwaway project, temporary `--user-data-dir`, two requests.
+  - The first message edited `hello.py`.
+  - The app was quit and relaunched. The sidebar listed the saved session, and its transcript was restored.
+  - The follow-up "Without using any tools: what exact return expression did you put in greet a moment ago?" was answered with `"Hello, " + name + "!"`.
+  - Pi's session file is `~/.pi/agent/sessions/--private-tmp-…-g13-project--/<timestamp>_<session id>.jsonl`, with the same ID as the Railyard cache entry (state `idle`).
+- **macOS data folder:** the app's default user data folder on macOS was observed as `~/Library/Application Support/Railyard` (the running app's `--user-data-dir`), which matches the README.
+
+**Still not run:** Ubuntu x64.
