@@ -337,3 +337,28 @@ test('a subscribe stays pending while its replay is still arriving', async () =>
     await assert.rejects(client.request('subscribe', { sessionId: 'slow', afterSeq: 8 }, 200), (error) => error.code === 'timeout');
   } finally { clearInterval(keepAlive); }
 });
+
+test('daemons starting together against a stale lock leave exactly one running', async () => {
+  const main = join(__dirname, 'main.cjs');
+  const counts = [];
+  for (let trial = 0; trial < 25; trial++) {
+    const home = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-lockrace-'));
+    try {
+      const dir = join(home, '.railyard', 'relay');
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(join(home, '.railyard'), 0o700);
+      const lock = join(dir, 'relay.pid');
+      fs.writeFileSync(lock, '999999\n');
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(lock, old, old);
+      const env = { PATH: process.env.PATH, HOME: home, RAILYARD_RELAY_IDLE_EXIT_MS: '10000' };
+      const daemons = [0, 1, 2, 3].map(() => spawn(process.execPath, [main, 'daemon'], { env, stdio: 'ignore' }));
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+      counts.push(daemons.filter((child) => child.exitCode === null && child.signalCode === null).length);
+      for (const child of daemons) try { child.kill('SIGKILL'); } catch {}
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+  assert.deepEqual(counts, counts.map(() => 1), `daemons alive per trial: ${counts.join(',')}`);
+});

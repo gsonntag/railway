@@ -85,32 +85,71 @@ class RelayDaemon {
   }
 
   // One daemon per user: relay.pid is created exclusively. A pid can be reused by an unrelated
-  // process after a crash or reboot, so the lock counts as held only while relay.sock answers,
-  // or while the lock is young enough that its daemon may still be starting.
+  // process after a crash or reboot, so a lock counts as held only while relay.sock answers,
+  // or while it is young enough that its daemon may still be starting. Replacing a stale lock
+  // is serialised through relay.pid.takeover, also created exclusively: only its holder may
+  // delete relay.pid, and it checks again first. Everyone else steps aside; their connect
+  // finds the winner's socket.
   async acquireLock() {
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (this.createLock()) return true;
+      if (await this.lockInUse()) return false;
+      if (!this.takeOver()) return false;
       try {
-        const fd = fs.openSync(this.paths.lock, 'wx', 0o600);
-        fs.writeSync(fd, `${process.pid}\n`);
-        fs.closeSync(fd);
-        this.lockHeld = true;
-        return true;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
+        if (await this.lockInUse()) return false;
+        fs.rmSync(this.paths.lock, { force: true });
+      } finally {
+        fs.rmSync(this.takeoverPath, { force: true });
       }
-      let stat;
-      try { stat = fs.statSync(this.paths.lock); } catch { continue; } // removed meanwhile: try again
-      if (await socketAnswers(this.paths.socket)) return false;
-      let pid = 0;
-      try { pid = Number(fs.readFileSync(this.paths.lock, 'utf8').trim()); } catch {}
-      const starting = Date.now() - stat.mtimeMs < LOCK_START_GRACE_MS && Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid);
-      if (starting) return false;
-      try {
-        // Remove only the lock that was judged stale, not one another daemon just created.
-        if (fs.statSync(this.paths.lock).ino === stat.ino) fs.rmSync(this.paths.lock, { force: true });
-      } catch {}
     }
     return false;
+  }
+
+  get takeoverPath() { return `${this.paths.lock}.takeover`; }
+
+  // The pid is written to a private file first and then linked into place, so relay.pid
+  // never exists without its pid in it. link() fails if relay.pid already exists.
+  createLock() {
+    const temp = `${this.paths.lock}.${process.pid}`;
+    fs.writeFileSync(temp, `${process.pid}\n`, { mode: 0o600 });
+    try {
+      fs.linkSync(temp, this.paths.lock);
+      this.lockHeld = true;
+      return true;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      return false;
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
+  }
+
+  // The lock file as it is now: held when its socket answers, or when it is young and names a
+  // live process. A lock that disappeared meanwhile is not in use.
+  async lockInUse() {
+    let stat;
+    let pid = 0;
+    try {
+      stat = fs.statSync(this.paths.lock);
+      pid = Number(fs.readFileSync(this.paths.lock, 'utf8').trim());
+    } catch { return false; }
+    if (await socketAnswers(this.paths.socket)) return true;
+    if (Date.now() - stat.mtimeMs >= LOCK_START_GRACE_MS) return false;
+    // A young lock is a daemon still starting unless it plainly names a dead process.
+    const valid = Number.isInteger(pid) && pid > 0;
+    return !valid || (pid !== process.pid && alive(pid));
+  }
+
+  takeOver() {
+    try {
+      fs.closeSync(fs.openSync(this.takeoverPath, 'wx', 0o600));
+      return true;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      // A takeover left by a process that died midway is cleared for the next start.
+      try { if (Date.now() - fs.statSync(this.takeoverPath).mtimeMs > LOCK_START_GRACE_MS) fs.rmSync(this.takeoverPath, { force: true }); } catch {}
+      return false;
+    }
   }
 
   releaseLock() {
@@ -396,7 +435,7 @@ class RelayDaemon {
     this.log(`relay crashed: ${error?.code ?? error?.name ?? 'error'}`);
     try { this.runner.killAll(); } catch {}
     try { this.server?.close(); } catch {}
-    try { fs.unlinkSync(this.paths.socket); } catch {}
+    if (this.lockHeld) try { fs.unlinkSync(this.paths.socket); } catch {}
     try { this.releaseLock(); } catch {}
   }
 
@@ -414,7 +453,7 @@ class RelayDaemon {
     }
     this.server?.close();
     for (const client of this.clients) client.socket.end();
-    try { fs.unlinkSync(this.paths.socket); } catch {}
+    if (this.lockHeld) try { fs.unlinkSync(this.paths.socket); } catch {}
     this.releaseLock();
     await this.runner.close().catch(() => {});
     this.onExit(0);
