@@ -257,7 +257,10 @@ class PiSetupCopies {
     const [source, destination] = plan.direction === 'to_host' ? [plan.ends.local, plan.ends.host] : [plan.ends.host, plan.ends.local];
     this.busy.add(plan.hostId);
     try {
-      const exported = await source.export({ providers: chosen, selection: selectionMode !== 'skip' });
+      // The selection keeps the chosen providers and those the destination already has (the
+      // destination drops any it can't use); an unchecked new provider stays out.
+      const alsoSelect = plan.rows.filter((row) => row.destination && !chosen.includes(row.id)).map((row) => row.id);
+      const exported = await source.export({ providers: chosen, selection: selectionMode !== 'skip', alsoSelect });
       const leftOut = checkLeftOut(exported.leftOut);
       const decisions = {
         providers: Object.fromEntries(chosen.filter((id) => rows.get(id).status === 'different').map((id) => [id, 'replace'])),

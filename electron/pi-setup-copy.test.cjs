@@ -398,3 +398,20 @@ test('an import writes only the providers the user chose, and never a skipped se
   assert.equal(fs.existsSync(join(localDir, 'models.json')), false, 'no provider definition the user did not choose');
   assert.deepEqual(readJson(localDir, 'settings.json'), { theme: 'dark' }, 'a skipped selection is not written');
 });
+
+test('the copied model selection keeps providers the destination already has', async (t) => {
+  const root = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-selection-scope-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const localDir = join(root, 'local');
+  const hostDir = join(root, 'host');
+  writeJson(localDir, 'auth.json', { anthropic: { type: 'api_key', key: `${MARKER}-a` }, openai: { type: 'api_key', key: `${MARKER}-o` }, azure: { type: 'api_key', key: `${MARKER}-z` } });
+  writeJson(localDir, 'settings.json', { enabledModels: ['anthropic/claude-x', 'openai/gpt-y', 'azure/gpt-z'] });
+  writeJson(hostDir, 'auth.json', { anthropic: { type: 'api_key', key: `${MARKER}-a` } });
+  const copies = new PiSetupCopies();
+  const plan = await copies.plan({ direction: 'to_host', host: { id: 'host-2', label: 'Host', alias: 'dev@host' }, ends: { local: localEnd(localDir), host: localEnd(hostDir) } });
+  const rows = Object.fromEntries(plan.providers.map((row) => [row.id, row.status]));
+  assert.deepEqual(rows, { anthropic: 'same', azure: 'will_add', openai: 'will_add' });
+  // The user leaves Azure out.
+  await copies.apply(plan.token, { providers: ['openai'], selection: 'add' });
+  assert.deepEqual(readJson(hostDir, 'settings.json').enabledModels, ['anthropic/claude-x', 'openai/gpt-y'], 'the host keeps its anthropic models, and Azure stays out');
+});

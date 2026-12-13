@@ -354,6 +354,8 @@ function limitSelection(source, providers) {
 // choices: {
 //   providers: string[]   the provider IDs left checked (required; an empty list copies none)
 //   selection?: boolean   copy the model selection, limited to those providers (default true)
+//   alsoSelect?: string[] providers whose selection entries are kept although they aren't
+//                         exported (the destination already has them)
 // }
 // Returns { items, leftOut }. `leftOut` is secret-free: [{ provider, reason }] for each checked
 // provider that can't be copied (account | env | command | unknown | missing), plus
@@ -374,9 +376,14 @@ async function exportItems(dir, choices) {
     if (item) providers[id] = item;
     else leftOut.push({ provider: id, reason });
   }
+  if (choices.alsoSelect !== undefined && (!Array.isArray(choices.alsoSelect) || choices.alsoSelect.length > 1000
+    || choices.alsoSelect.some((id) => typeof id !== 'string' || !PROVIDER_ID.test(id) || FORBIDDEN_KEYS.has(id)))) {
+    throw new TypeError('choices.alsoSelect must list provider IDs.');
+  }
   const wantSelection = choices.selection !== false && setup.settings.status === 'ok';
+  const selectable = new Set([...Object.keys(providers), ...(choices.alsoSelect ?? [])]);
   const { selection, leftOut: selectionLeftOut } = wantSelection
-    ? limitSelection(setup.settings.data, new Set(Object.keys(providers))) : { selection: null, leftOut: 0 };
+    ? limitSelection(setup.settings.data, selectable) : { selection: null, leftOut: 0 };
   return { items: { version: ITEMS_VERSION, providers, selection }, leftOut: { providers: leftOut, selection: selectionLeftOut } };
 }
 

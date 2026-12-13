@@ -646,3 +646,10 @@ test('an import Pi would reject is refused before models.json changes', async ()
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('exportItems refuses an alsoSelect list that is not provider IDs', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'railyard-also-select-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await assert.rejects(exportItems(dir, { providers: [], alsoSelect: ['__proto__'] }), TypeError);
+  await assert.rejects(exportItems(dir, { providers: [], alsoSelect: 'openai' }), TypeError);
+});
