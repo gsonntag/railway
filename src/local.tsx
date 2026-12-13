@@ -48,6 +48,7 @@ const newSession = (modelId = '', hostId: string | null = null): LocalSession =>
 });
 const interruptedNotice = 'Pi was working on this when Railyard closed. That work was stopped.';
 const remoteInterruptedNotice = 'The relay on this host stopped while Pi was working. That work was stopped.';
+const stoppedSession = 'This Pi session has stopped. Send your message again to restart it.';
 const unreadableNotice = 'This session’s saved transcript could not be read.';
 const restoredSession = (entry: SavedSession): LocalSession => ({
   ...newSession(entry.modelId ?? '', entry.hostId ?? null), id: entry.id, title: entry.title, cwd: entry.cwd, effort: entry.effort ?? 'medium',
@@ -175,7 +176,7 @@ export function LocalApp() {
       return;
     }
     if (event.type === 'exit') {
-      updateSession(event.sessionId, (session) => ({ ...session, phase: 'failed', queuePaused: true, lastState: 'failed', notice: 'Pi exited unexpectedly. Start a new session to continue.' }));
+      updateSession(event.sessionId, (session) => ({ ...session, runnerStarted: false, phase: 'failed', queuePaused: true, notice: 'Pi stopped unexpectedly. Send a message to start it again; the conversation continues.' }));
       return;
     }
     if (event.type !== 'settled') return;
@@ -281,7 +282,11 @@ export function LocalApp() {
     const remote = Boolean(selected.hostId);
     updateSession(sessionId, (session) => ({ ...session, transcript: 'loading' }));
     api.loadSession(sessionId).then(({ turns }) => {
-      updateSession(sessionId, (session) => ({ ...session, transcript: 'loaded', turns: [...turns.map((turn) => restoredTurn(turn, remote)), ...session.turns] }));
+      updateSession(sessionId, (session) => {
+        // A message sent while the transcript was loading is already in both lists.
+        const shown = new Set(session.turns.map(({ id }) => id));
+        return { ...session, transcript: 'loaded', turns: [...turns.filter(({ id }) => !shown.has(id)).map((turn) => restoredTurn(turn, remote)), ...session.turns] };
+      });
     }).catch(() => {
       updateSession(sessionId, (session) => ({ ...session, transcript: 'unreadable', notice: session.notice || unreadableNotice }));
     });
@@ -405,7 +410,8 @@ export function LocalApp() {
           queue: fromQueue && !alreadyDisplayed ? [turn, ...current.queue] : current.queue,
           activeTurnId: alreadyDisplayed ? null : current.activeTurnId,
           // A remote start that failed can be retried: the relay keeps the session.
-          runnerStarted: current.hostId ? false : current.runnerStarted,
+          // A local Pi that exited is started again by the next message.
+          runnerStarted: current.hostId || errorMessage(error) === stoppedSession ? false : current.runnerStarted,
           phase: errorMessage(error) === 'Pi session startup was stopped.' ? 'paused' : 'failed',
           queuePaused: true,
           notice: errorMessage(error) === 'Pi session startup was stopped.' ? 'Pi stopped. Your message remains in the composer.' : errorMessage(error),

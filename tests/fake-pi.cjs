@@ -76,6 +76,7 @@ async function handle(request) {
     case 'get_available_thinking_levels': return respond(request, { levels: ['low', 'medium', 'high'] });
     case 'set_thinking_level': return respond(request);
     case 'prompt': {
+      if (process.env.RAILYARD_FAKE_ACCEPT_DELAY_MS) await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_ACCEPT_DELAY_MS)));
       respond(request, { disposition: 'started' });
       messages++;
       active = true;
@@ -84,6 +85,11 @@ async function handle(request) {
       const cancelled = () => aborting || token !== promptToken;
       setImmediate(async () => {
         if (aborting) return;
+        if (request.message === 'simulate crash') {
+          send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Partial' } });
+          setTimeout(() => process.exit(1), 50);
+          return;
+        }
         if (request.message === 'simulate failure') {
           await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_DELAY_MS || 100)));
           send({ type: 'message_end', message: { role: 'assistant', stopReason: 'error' } });

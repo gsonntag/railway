@@ -23,6 +23,7 @@ const CATALOG_ARGS = ['--no-session', ...BASE_ARGS];
 const workerArgs = (sessionId) => ['--session-id', sessionId, ...BASE_ARGS];
 const TITLE_LENGTH = 44;
 const MAX_RECORD_BYTES = 8 * 1024 * 1024;
+const STOPPED_SESSION = 'This Pi session has stopped. Send your message again to restart it.';
 const SAFE_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
 class PiRpc {
@@ -373,7 +374,7 @@ class PiRunner {
       const state = await worker.request('get_state').catch(() => null);
       const named = Boolean(saved) || (typeof state?.sessionName === 'string' && state.sessionName.length > 0);
       if (this.cancelledStarts.delete(sessionId)) throw new Error('Pi session startup was stopped.');
-      this.sessions.set(sessionId, { worker, cwd: directory, named, activeTurn: null, hasPrompt: false, configuring: false, stopRequested: false, stopping: false, turnFailed: false, processFailed: false, authenticatedModels: new Set([modelId]) });
+      this.sessions.set(sessionId, { worker, cwd: directory, named, activeTurn: null, hasPrompt: false, configuring: false, stopRequested: false, stopping: false, turnFailed: false, authenticatedModels: new Set([modelId]) });
       return { sessionId };
     } catch (error) {
       await worker.close();
@@ -390,7 +391,7 @@ class PiRunner {
     validateId(turnId, 'turn');
     if (typeof message !== 'string' || !message.trim() || message.length > 100_000) throw new Error('Enter a message under 100,000 characters.');
     const session = this.sessions.get(sessionId);
-    if (!session || session.processFailed) throw new Error('This Pi session has stopped. Create a new session to continue.');
+    if (!session) throw new Error(STOPPED_SESSION);
     if (session.activeTurn || session.configuring) throw new Error('Pi is already working on this session.');
     if (!this.models.some(({ id }) => id === modelId)) throw new Error('Choose a model provided by Pi.');
     if (!SAFE_EFFORTS.has(thinkingLevel)) throw new Error('Choose a supported thinking level.');
@@ -483,6 +484,8 @@ class PiRunner {
         status: record.final?.status ?? 'active', startedAt, ...(record.final ? { settledAt: record.final.settledAt } : {}),
       });
       record.recorded = true;
+      // Railyard closed this session while Pi was accepting the prompt.
+      if (session.closedByRailyard) this.store.interruptSession(sessionId);
     } catch {}
   }
 
@@ -533,14 +536,14 @@ class PiRunner {
       this.recordSettled(sessionId, session, turnId, aborted ? 'stopped' : failed ? 'error' : 'done', aborted ? 'stopped' : failed ? 'failed' : 'idle');
       this.emit({ type: 'settled', sessionId, turnId, aborted, failed });
     } else if (event.type === 'exit') {
-      session.processFailed = true;
+      // Forget the dead process: the next message starts Pi again and resumes the
+      // saved Pi session by ID. An exit while idle loses nothing, so it is not a failure.
+      this.sessions.delete(sessionId);
       if (turnId) {
         session.activeTurn = null;
         session.stopping = false;
         this.recordSettled(sessionId, session, turnId, 'error', 'failed');
         this.emit({ type: 'settled', sessionId, turnId, aborted: false, failed: true });
-      } else if (this.store?.get(sessionId)) {
-        try { this.store.updateSession(sessionId, { state: 'failed' }); } catch {}
       }
       this.emit({ type: 'exit', sessionId });
     }
@@ -552,6 +555,7 @@ class PiRunner {
     const workers = [...this.workers].filter((worker) => worker !== this.catalog);
     // Work stopped by closing is recorded as interrupted, not as a failure.
     for (const [sessionId, session] of this.sessions) {
+      session.closedByRailyard = true;
       if (session.activeTurn && session.record?.recorded) try { this.store.interruptSession(sessionId); } catch {}
     }
     this.sessions.clear();
@@ -594,7 +598,7 @@ function sessionTitle(prompt) {
 }
 
 function validateId(id, name) {
-  if (typeof id !== 'string' || !/^[\w-]{1,80}$/u.test(id)) throw new Error(`Invalid ${name} identifier.`);
+  if (typeof id !== 'string' || !/^[A-Za-z0-9](?:[\w-]{0,78}[A-Za-z0-9])?$/u.test(id)) throw new Error(`Invalid ${name} identifier.`);
 }
 
 async function canonicalDirectory(value) {

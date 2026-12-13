@@ -389,3 +389,60 @@ test('closing all windows interrupts running sessions while the app keeps runnin
   assert.equal(fixture.store.get('windowless').state, 'interrupted');
   assert.equal(fixture.store.readTranscript('windowless').turns[0].status, 'stopped');
 });
+
+test('a Pi crash fails that turn, and the next message restarts Pi on the same saved session', async (t) => {
+  const log = join(tmpdir(), `railyard-crash-${process.pid}.log`);
+  t.after(() => rm(log, { force: true }));
+  const fixture = await recorded(t, { RAILYARD_FAKE_ARGS_LOG: log });
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'crashing', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'crashing', turnId: 'turn-1', message: 'simulate crash', modelId, thinkingLevel: 'low' });
+  const settled = await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-1');
+  assert.equal(settled.failed, true);
+  await waitFor(fixture.events, (event) => event.type === 'exit' && event.sessionId === 'crashing');
+  assert.equal(fixture.store.get('crashing').state, 'failed');
+  assert.equal(fixture.store.readTranscript('crashing').turns[0].status, 'error');
+  // The dead process is forgotten, so a prompt asks for a restart instead of hanging.
+  await assert.rejects(() => handlers['local:prompt']({ sessionId: 'crashing', turnId: 'turn-2', message: 'Again', modelId, thinkingLevel: 'low' }),
+    (error) => error.message === 'This Pi session has stopped. Send your message again to restart it.');
+  await handlers['local:start-session']({ sessionId: 'crashing', modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'crashing', turnId: 'turn-3', message: 'After the crash', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-3');
+  assert.equal(fixture.store.get('crashing').state, 'idle');
+  assert.deepEqual(fixture.store.readTranscript('crashing').turns.map(({ status }) => status), ['error', 'done']);
+  const workers = (await readLog(log)).filter((entry) => entry.args?.includes('--session-id'));
+  assert.deepEqual(workers.map((entry) => valueAfter(entry.args, '--session-id')), ['crashing', 'crashing']);
+});
+
+test('an idle Pi exit does not mark the session failed', async (t) => {
+  const fixture = await recorded(t);
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'idle-exit', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'idle-exit', turnId: 'turn-1', message: 'Hello', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-1');
+  fixture.server.sessions.get('idle-exit').worker.process.kill('SIGKILL');
+  await waitFor(fixture.events, (event) => event.type === 'exit' && event.sessionId === 'idle-exit');
+  assert.equal(fixture.store.get('idle-exit').state, 'idle');
+});
+
+test('closing windows while Pi is accepting a prompt still records the session as interrupted', async (t) => {
+  const fixture = await recorded(t, { RAILYARD_FAKE_ACCEPT_DELAY_MS: '400', RAILYARD_FAKE_DELAY_MS: '5000' });
+  const { handlers, server } = fixture;
+  await handlers['local:start-session']({ sessionId: 'racing', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  const accepted = handlers['local:prompt']({ sessionId: 'racing', turnId: 'turn-1', message: 'Long task', modelId, thinkingLevel: 'low' });
+  // Wait until the prompt itself has been sent to Pi, then close before Pi accepts it.
+  const session = server.sessions.get('racing');
+  const start = Date.now();
+  while (session.configuring || session.activeTurn !== 'turn-1') {
+    if (Date.now() - start > 4_000) throw new Error('The prompt was never sent.');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await Promise.all([server.closeSessions(), accepted.catch(() => {})]);
+  const entry = fixture.store.get('racing');
+  if (entry) {
+    assert.equal(entry.state, 'interrupted');
+    assert.equal(fixture.store.readTranscript('racing').turns[0].status, 'stopped');
+  }
+  const reopened = new SessionStore({ dir: fixture.dir });
+  for (const saved of reopened.load()) assert.notEqual(saved.state, 'working');
+});

@@ -39,8 +39,8 @@ class RelayRunner extends PiRunner {
   }
 
   isAlive(sessionId) {
-    const session = this.sessions.get(sessionId);
-    return Boolean(session && !session.processFailed);
+    // The runner forgets a session whose Pi process exited.
+    return this.sessions.has(sessionId);
   }
 }
 

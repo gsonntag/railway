@@ -11,7 +11,8 @@ const executablePath = platform === 'darwin'
   ? join(packaged, 'Railyard.app', 'Contents', 'MacOS', 'Railyard')
   : join(packaged, 'Railyard');
 await access(executablePath);
-const root = await mkdtemp(join(tmpdir(), 'railyard-app-'));
+// Resolve symlinks (macOS /var is /private/var) so paths match what Electron reports.
+const root = await realpath(await mkdtemp(join(tmpdir(), 'railyard-app-')));
 const profile = join(root, 'profile');
 const fakePi = join(root, 'pi');
 const firstProject = join(root, 'first-project');
@@ -130,6 +131,15 @@ try {
   assert.equal(await readFile(join(secondProject, 'fake-pi.txt'), 'utf8'), 'Write in the other project\n');
   await page.getByRole('button', { name: 'Resume queue' }).click();
   await expect(page.getByText('Fake Pi completed: Run after failure (turn 3)')).toBeVisible();
+
+  // A Pi crash fails that reply; the next message starts Pi again in the same session.
+  await message.fill('simulate crash');
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Pi stopped unexpectedly. Send a message to start it again', { exact: false })).toBeVisible();
+  await message.fill('After the crash');
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Fake Pi completed: After the crash (turn 1)')).toBeVisible();
+  await expect(page.locator('.local-banner')).toHaveCount(0);
 
   const viewport = () => page.evaluate(() => [innerWidth, innerHeight]);
   const resize = (width, height) => app.evaluate(({ BrowserWindow }, size) => {
