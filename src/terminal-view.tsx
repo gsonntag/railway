@@ -8,6 +8,7 @@ import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { SquareTerminal } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import { EarlyOutput } from './terminal-early';
 
 type Entry = {
   tabId: string;
@@ -28,8 +29,8 @@ type Entry = {
 
 const entries = new Map<string, Entry>();
 const byTerminal = new Map<string, Entry>();
-// Output for a terminal whose open() reply has not arrived yet.
-const early = new Map<string, string[]>();
+// Output for a terminal whose open() reply has not arrived yet (bounded; dropped once its tab closes).
+const early = new EarlyOutput();
 const listeners = new Set<() => void>();
 let version = 0;
 let unsubscribe: (() => void) | null = null;
@@ -47,8 +48,7 @@ function subscribe() {
     const entry = byTerminal.get(event.terminalId);
     if (!entry) {
       if (event.type === 'data') {
-        const queued = early.get(event.terminalId) ?? [];
-        if (queued.length < 64) early.set(event.terminalId, [...queued, event.data]);
+        early.add(event.terminalId, event.data);
         terminals.ack(event.terminalId, event.data.length).catch(() => {});
       }
       return;
@@ -64,6 +64,7 @@ function subscribe() {
     } else {
       entry.state = 'exited';
       byTerminal.delete(event.terminalId);
+      early.closed(event.terminalId);
       entry.term.write(`\r\n\x1b[2m[Process exited${event.exitCode ? ` with code ${event.exitCode}` : ''}]\x1b[0m\r\n`);
       notify();
     }
@@ -125,20 +126,19 @@ async function start(entry: Entry, sessionId: string) {
       // A remote shell that kept running: its recent output first, then live output.
       const attached = await terminals.attach(sessionId, entry.attachTo);
       terminalId = attached.terminalId;
-      if (entry.closed) { terminals.close(terminalId).catch(() => {}); return; }
+      if (entry.closed) { early.closed(terminalId); terminals.close(terminalId).catch(() => {}); return; }
       entry.term.write(attached.data);
       const cols = Math.max(2, entry.term.cols);
       const rows = Math.max(1, entry.term.rows);
       terminals.resize(terminalId, cols, rows).catch(() => {});
     } else {
       terminalId = (await terminals.open(sessionId, Math.max(2, entry.term.cols), Math.max(1, entry.term.rows))).terminalId;
-      if (entry.closed) { terminals.close(terminalId).catch(() => {}); return; }
+      if (entry.closed) { early.closed(terminalId); terminals.close(terminalId).catch(() => {}); return; }
     }
     entry.terminalId = terminalId;
     entry.state = 'open';
     byTerminal.set(terminalId, entry);
-    for (const data of early.get(terminalId) ?? []) entry.term.write(data);
-    early.delete(terminalId);
+    for (const data of early.take(terminalId)) entry.term.write(data);
   } catch (error) {
     entry.state = 'failed';
     entry.message = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, '') : 'The terminal could not start.';
@@ -161,6 +161,7 @@ export function closeTerminal(tabId: string) {
   entries.delete(tabId);
   if (entry.terminalId) {
     byTerminal.delete(entry.terminalId);
+    early.closed(entry.terminalId);
     api()?.close(entry.terminalId).catch(() => {});
   }
   entry.term.dispose();

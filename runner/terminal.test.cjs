@@ -394,3 +394,29 @@ test('script backend: a flood pauses at the high-water mark and arrives complete
   clearTimeout(timeout);
   assert.equal(lines, 5_000_000, `every line arrived (${received} characters)`);
 });
+
+test('no output reaches the viewer once closing starts, not even output already batched', async () => {
+  let onData;
+  let onExit;
+  const backend = {
+    spawn: () => ({
+      pid: 999_999_998, ttyName: '', write: () => {}, resize: () => {}, pause: () => {}, resume: () => {}, kill: () => {},
+      onData: (listener) => { onData = listener; }, onExit: (listener) => { onExit = listener; },
+    }),
+  };
+  const sent = [];
+  const service = new TerminalService({ backend, shell: '/bin/sh', env: {}, emit: (_owner, event) => sent.push(event), ps: async () => '', killGraceMs: 10 });
+  const owner = {};
+  const { terminalId } = await service.open({ owner, cwd: '/tmp' });
+  onData('before');
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(sent, [{ type: 'data', terminalId, data: 'before' }]);
+  onData('batched, not yet sent');
+  const closing = service.close(owner, terminalId);
+  onData('while closing');
+  onData('x'.repeat(64 * 1024));
+  onExit({ exitCode: 0, signal: null });
+  await closing;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(sent.filter((event) => event.type === 'data'), [{ type: 'data', terminalId, data: 'before' }]);
+});

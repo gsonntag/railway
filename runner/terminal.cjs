@@ -234,7 +234,7 @@ class TerminalService {
     const shell = this.shell ?? loginShell(this.env);
     const terminalId = randomBytes(16).toString('base64url');
     const child = this.backend.spawn(shell, ['-l'], { cwd, env: shellEnvironment(this.env, shell), cols: dimension(cols, 80), rows: dimension(rows, 24) });
-    const terminal = { id: terminalId, owner, child, pending: '', timer: null, unacked: 0, paused: false, exited: false, closing: null };
+    const terminal = { id: terminalId, owner, child, pending: '', timer: null, unacked: 0, paused: false, exited: false, ending: false, closing: null };
     this.terminals.set(terminalId, terminal);
     child.onData((data) => this.output(terminal, data));
     child.onExit(({ exitCode, signal: exitSignal }) => {
@@ -345,6 +345,8 @@ class TerminalService {
   }
 
   output(terminal, data) {
+    // A closing terminal's tab is gone: its last output goes nowhere.
+    if (terminal.ending) return;
     terminal.pending += data;
     if (terminal.pending.length >= this.batchChars) this.flush(terminal);
     else terminal.timer ??= setTimeout(() => this.flush(terminal), this.batchMs);
@@ -353,7 +355,7 @@ class TerminalService {
   flush(terminal) {
     if (terminal.timer) clearTimeout(terminal.timer);
     terminal.timer = null;
-    if (!terminal.pending) return;
+    if (!terminal.pending || terminal.ending) return;
     const data = terminal.pending;
     terminal.pending = '';
     terminal.unacked += data.length;
@@ -367,6 +369,11 @@ class TerminalService {
   // Ends the shell and everything started from it: SIGHUP (as when a terminal window closes),
   // then SIGKILL for anything still running after a short grace period.
   end(terminal) {
+    // From here on no output is sent, batched output included.
+    terminal.ending = true;
+    if (terminal.timer) clearTimeout(terminal.timer);
+    terminal.timer = null;
+    terminal.pending = '';
     terminal.closing ??= (async () => {
       const { pid, ttyName } = terminal.child;
       let targets = { pids: [pid], groups: [pid] };
