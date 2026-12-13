@@ -14,13 +14,61 @@
 // - settings.json: enabledModels, defaultProvider, defaultModel, defaultThinkingLevel
 const { execFile } = require('node:child_process');
 const { createHmac, randomBytes } = require('node:crypto');
-const { chmod, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } = require('node:fs/promises');
-const { homedir } = require('node:os');
+const { chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile } = require('node:fs/promises');
+const { homedir, tmpdir } = require('node:os');
 const { basename, dirname, join, resolve } = require('node:path');
 const { fileURLToPath } = require('node:url');
 
-const SUMMARY_VERSION = 1;
+const SUMMARY_VERSION = 2;
 const FILES = { auth: 'auth.json', models: 'models.json', settings: 'settings.json' };
+// The parts of a provider a copy moves separately: its key (auth.json, a models.json apiKey or
+// an environment variable; always written to auth.json), its definition (models.json
+// providers.<id> without apiKey) and a base URL that only an environment variable sets.
+const PARTS = ['key', 'models', 'baseUrl'];
+// Pi 1.10.0's built-in providers (pi-ai dist/providers/all.js builtinProviders(), plus
+// google-ai-ultra). A provider that is none of these, that Pi itself doesn't list (see
+// piModelList) and that has no models.json definition comes from a Pi extension, which never
+// loads under Railyard (Pi runs with --no-extensions).
+const BUILTIN_PROVIDERS = new Set(['amazon-bedrock', 'ant-ling', 'anthropic', 'azure', 'baseten', 'cerebras', 'cloudflare-ai-gateway',
+  'cloudflare-workers-ai', 'deepseek', 'fireworks', 'github-copilot', 'google', 'google-ai-ultra', 'google-vertex', 'groq', 'huggingface',
+  'kimi-coding', 'meta', 'minimax', 'minimax-cn', 'mistral', 'moonshotai', 'moonshotai-cn', 'nvidia', 'openai', 'openai-codex', 'opencode',
+  'opencode-go', 'openrouter', 'qwen-token-plan', 'qwen-token-plan-cn', 'qwen-token-plan-individual', 'qwen-token-plan-individual-cn', 'radius',
+  'together', 'typesafe', 'vercel-ai-gateway', 'xai', 'xiaomi', 'xiaomi-token-plan-ams', 'xiaomi-token-plan-cn', 'xiaomi-token-plan-sgp', 'zai',
+  'zai-coding-cn']);
+// The environment variables Pi 1.10.0 reads a built-in provider's API key from, in its order
+// (pi-ai dist/env-api-keys.js getApiKeyEnvVars). Anthropic's ANTHROPIC_AUTH_TOKEN and
+// ANTHROPIC_OAUTH_TOKEN are left out: they are bearer or account tokens, not API keys. Amazon
+// Bedrock and Google Vertex credentials (AWS profiles, ADC files) are never copied.
+const KEY_ENV = {
+  'ant-ling': ['ANT_LING_API_KEY'], anthropic: ['ANTHROPIC_API_KEY'], azure: ['AZURE_OPENAI_API_KEY'], baseten: ['BASETEN_API_KEY'],
+  cerebras: ['CEREBRAS_API_KEY'], 'cloudflare-ai-gateway': ['CLOUDFLARE_API_KEY'], 'cloudflare-workers-ai': ['CLOUDFLARE_API_KEY'],
+  deepseek: ['DEEPSEEK_API_KEY'], fireworks: ['FIREWORKS_API_KEY'], 'github-copilot': ['COPILOT_GITHUB_TOKEN'], google: ['GEMINI_API_KEY'],
+  'google-vertex': ['GOOGLE_CLOUD_API_KEY'], groq: ['GROQ_API_KEY'], huggingface: ['HF_TOKEN'], 'kimi-coding': ['KIMI_API_KEY'],
+  meta: ['META_API_KEY'], minimax: ['MINIMAX_API_KEY'], 'minimax-cn': ['MINIMAX_CN_API_KEY'], mistral: ['MISTRAL_API_KEY'],
+  moonshotai: ['MOONSHOT_API_KEY'], 'moonshotai-cn': ['MOONSHOT_API_KEY'], nvidia: ['NVIDIA_API_KEY'], openai: ['OPENAI_API_KEY'],
+  opencode: ['OPENCODE_API_KEY'], 'opencode-go': ['OPENCODE_API_KEY'], openrouter: ['OPENROUTER_API_KEY'],
+  'qwen-token-plan': ['QWEN_TOKEN_PLAN_TEAM_API_KEY', 'QWEN_TOKEN_PLAN_API_KEY'], 'qwen-token-plan-cn': ['QWEN_TOKEN_PLAN_TEAM_CN_API_KEY', 'QWEN_TOKEN_PLAN_CN_API_KEY'],
+  'qwen-token-plan-individual': ['QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY', 'QWEN_TOKEN_PLAN_API_KEY'],
+  'qwen-token-plan-individual-cn': ['QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY', 'QWEN_TOKEN_PLAN_CN_API_KEY'],
+  radius: ['RADIUS_API_KEY'], together: ['TOGETHER_API_KEY'], typesafe: ['TYPESAFE_API_KEY'], 'vercel-ai-gateway': ['AI_GATEWAY_API_KEY'],
+  xai: ['XAI_API_KEY'], xiaomi: ['XIAOMI_API_KEY'], 'xiaomi-token-plan-ams': ['XIAOMI_TOKEN_PLAN_AMS_API_KEY'],
+  'xiaomi-token-plan-cn': ['XIAOMI_TOKEN_PLAN_CN_API_KEY'], 'xiaomi-token-plan-sgp': ['XIAOMI_TOKEN_PLAN_SGP_API_KEY'],
+  zai: ['ZAI_API_KEY'], 'zai-coding-cn': ['ZAI_CODING_CN_API_KEY'],
+};
+// The environment variables that set a built-in provider's base URL in Pi 1.10.0, in Pi's order.
+// Only Azure has any (pi-ai dist/api/azure-openai-config.js resolveAzureBaseUrl): the URL, or a
+// resource name Pi turns into one. Both beat a models.json baseUrl. Cloudflare's account and
+// gateway IDs fill in a URL template but are not URLs, so they are not offered.
+const BASE_URL_ENV = {
+  azure: [
+    { name: 'AZURE_OPENAI_BASE_URL', url: (value) => value.trim() },
+    { name: 'AZURE_OPENAI_RESOURCE_NAME', url: (value) => (/^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/u.test(value.trim()) ? `https://${value.trim()}.openai.azure.com/openai/v1` : '') },
+  ],
+};
+const MAX_URL_LENGTH = 2048;
+// Every variable a summary or export reads from the environment (tests clear these, so a test
+// machine's own keys never reach a fixture).
+const PROVIDER_ENV_NAMES = [...new Set([...Object.values(KEY_ENV).flat(), ...Object.values(BASE_URL_ENV).flat().map(({ name }) => name)])];
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MIN_NONCE_BYTES = 16;
 const PROVIDER_ID = /^[A-Za-z0-9][\w.@:-]{0,99}$/u;
@@ -144,18 +192,141 @@ function keyKind(value, ownEnv) {
   return { kind: 'env', envVars: missing.filter((name) => REPORTED_ENV_NAME.test(name)) };
 }
 
-// What authenticates a provider, in Pi's order: auth.json first, then models.json `apiKey`.
-// `none` means no key is configured at all, for example a local server.
-function providerKind(authEntry, modelsEntry) {
+// A template's value, as Pi resolves it (dist/core/resolve-config-value.js): `$NAME` and
+// `${NAME}` from the credential's own `env`, then `env`; `$$` and `$!` are escapes. null when a
+// variable is unset or empty.
+function resolveTemplate(value, ownEnv, env) {
+  let resolved = '';
+  let index = 0;
+  const lookup = (name) => {
+    const stored = isObject(ownEnv) && own(ownEnv, name) && typeof ownEnv[name] === 'string' ? ownEnv[name] : '';
+    const outer = isObject(env) && own(env, name) && typeof env[name] === 'string' ? env[name] : '';
+    return stored || outer || null;
+  };
+  while (index < value.length) {
+    const dollar = value.indexOf('$', index);
+    if (dollar < 0) { resolved += value.slice(index); break; }
+    resolved += value.slice(index, dollar);
+    const next = value[dollar + 1];
+    if (next === '$' || next === '!') { resolved += next; index = dollar + 2; continue; }
+    if (next === '{') {
+      const end = value.indexOf('}', dollar + 2);
+      if (end < 0) { resolved += '$'; index = dollar + 1; continue; }
+      const name = value.slice(dollar + 2, end);
+      if (ENV_NAME.test(name)) {
+        const found = lookup(name);
+        if (found === null) return null;
+        resolved += found;
+      } else resolved += value.slice(dollar, end + 1);
+      index = end + 1;
+      continue;
+    }
+    const match = value.slice(dollar + 1).match(ENV_NAME_PREFIX);
+    if (match) {
+      const found = lookup(match[0]);
+      if (found === null) return null;
+      resolved += found;
+      index = dollar + 1 + match[0].length;
+      continue;
+    }
+    resolved += '$';
+    index = dollar + 1;
+  }
+  return resolved;
+}
+
+// A literal value written so Pi reads it back unchanged: `$` doubled, and a leading `!` (a
+// command) escaped as `$!`.
+const escapeLiteral = (value) => {
+  const doubled = value.replace(/\$/gu, '$$$$');
+  return doubled.startsWith('!') ? `$!${doubled.slice(1)}` : doubled;
+};
+
+// What authenticates a provider, in Pi's order: auth.json, then models.json `apiKey`, then a
+// built-in provider's environment variable. `none` means no key at all, for example a local
+// server. With `env` (the machine's environment), a template whose variables are all set, and a
+// built-in provider's key variable, resolve to an `api_key` whose `value` is the auth.json entry
+// a copy writes. `value` holds the secret, so it never leaves this module except in an export.
+function providerKey(id, authEntry, modelsEntry, env = {}) {
+  const fromTemplate = (raw, ownEnv, keySource) => {
+    const kind = keyKind(raw, ownEnv);
+    if (kind.kind === 'api_key') return { kind: 'api_key', keySource, value: { key: raw, ...(ownEnv !== undefined ? { env: ownEnv } : {}) } };
+    if (kind.kind !== 'env') return { ...kind, keySource };
+    const resolved = resolveTemplate(raw, ownEnv, env);
+    if (resolved === null || resolved === '') return { ...kind, keySource };
+    return { kind: 'api_key', keySource, envVars: kind.envVars, value: { key: escapeLiteral(resolved), ...(ownEnv !== undefined ? { env: ownEnv } : {}) } };
+  };
   if (authEntry !== undefined) {
     if (!isObject(authEntry)) return { kind: 'unknown', keySource: 'auth' };
     if (authEntry.type === 'oauth') return { kind: 'account', keySource: 'auth' };
-    if (authEntry.type === 'api_key') return { ...keyKind(authEntry.key, authEntry.env), keySource: 'auth' };
-    return { kind: 'unknown', keySource: 'auth' };
+    if (authEntry.type !== 'api_key') return { kind: 'unknown', keySource: 'auth' };
+    const ownEnv = authEntry.env;
+    if (ownEnv !== undefined) {
+      if (!isObject(ownEnv) || Object.values(ownEnv).some((value) => typeof value !== 'string')) return { kind: 'unknown', keySource: 'auth' };
+      if (Object.values(ownEnv).some((value) => value.startsWith('!'))) return { kind: 'command', keySource: 'auth' };
+    }
+    return fromTemplate(authEntry.key, ownEnv, 'auth');
   }
-  if (isObject(modelsEntry) && own(modelsEntry, 'apiKey')) return { ...keyKind(modelsEntry.apiKey), keySource: 'models' };
+  if (isObject(modelsEntry) && own(modelsEntry, 'apiKey')) return fromTemplate(modelsEntry.apiKey, undefined, 'models');
   if (isObject(modelsEntry) && modelsEntry.oauth !== undefined) return { kind: 'account', keySource: 'models' };
+  for (const name of own(KEY_ENV, id) ? KEY_ENV[id] : []) {
+    const value = isObject(env) && own(env, name) && typeof env[name] === 'string' ? env[name] : '';
+    if (value) return { kind: 'api_key', keySource: 'env', envVars: [name], value: { key: escapeLiteral(value) } };
+  }
   return { kind: 'none', keySource: null };
+}
+
+// A provider's definition: its models.json entry without the key. `kind` is how its headers
+// resolve: 'literal' can be copied; 'env', 'command', 'unknown' and 'account' (an `oauth` entry) can't.
+function providerDefinition(modelsEntry) {
+  if (modelsEntry === undefined) return null;
+  if (!isObject(modelsEntry)) return { kind: 'unknown', entry: null, models: 0 };
+  const { apiKey: _apiKey, ...entry } = modelsEntry;
+  const models = Array.isArray(entry.models) ? entry.models.length : 0;
+  if (entry.oauth !== undefined) return { kind: 'account', entry: null, models };
+  const headersKind = modelsEntryKind(entry);
+  return { kind: headersKind === 'invalid' ? 'unknown' : headersKind, entry, models };
+}
+
+// Where a provider's base URL comes from. A built-in provider's environment variable (Azure's)
+// beats models.json, as in Pi. Returns { source: 'env', envVar, url, alsoModels } |
+// { source: 'models', url } | null. Only a valid http(s) URL from the environment counts.
+function providerBaseUrl(id, modelsEntry, env = {}) {
+  const fromModels = isObject(modelsEntry) && typeof modelsEntry.baseUrl === 'string' ? modelsEntry.baseUrl : null;
+  for (const { name, url } of own(BASE_URL_ENV, id) ? BASE_URL_ENV[id] : []) {
+    const value = isObject(env) && own(env, name) && typeof env[name] === 'string' ? env[name] : '';
+    if (!value.trim()) continue;
+    const candidate = url(value);
+    if (candidate && candidate.length <= MAX_URL_LENGTH && !/[\u0000-\u001f\u007f]/u.test(candidate)) {
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return { source: 'env', envVar: name, url: candidate, alsoModels: fromModels !== null };
+      } catch {}
+    }
+  }
+  return fromModels !== null ? { source: 'models', url: fromModels } : null;
+}
+
+// Providers this setup names (files, and the environment's key and base URL variables).
+function setupProviderIds(authData, modelProviders, env) {
+  const fromEnv = [...Object.keys(KEY_ENV), ...Object.keys(BASE_URL_ENV)].filter((id) => providerKey(id, undefined, undefined, env).keySource === 'env'
+    || providerBaseUrl(id, undefined, env) !== null);
+  return [...new Set([...Object.keys(authData), ...Object.keys(modelProviders), ...fromEnv])].sort();
+}
+
+// Providers Pi knows without an extension: the built-in list, plus those Pi itself lists models
+// for (`catalog(providers)` resolves to a Map of provider → model IDs, or null). A provider with
+// a models.json definition is never an extension's.
+async function knownProviders(candidates, catalog) {
+  const known = new Set(candidates.filter((id) => BUILTIN_PROVIDERS.has(id)));
+  const unknown = candidates.filter((id) => !known.has(id));
+  if (unknown.length && typeof catalog === 'function') {
+    try {
+      const listed = await catalog(unknown);
+      if (listed instanceof Map) for (const id of unknown) if (listed.has(id)) known.add(id);
+    } catch {}
+  }
+  return known;
 }
 
 // JSON with object keys sorted at every level, so equal values give equal text.
@@ -202,28 +373,47 @@ function summarizeSelection(settings, nonce) {
 }
 
 // A secret-free summary of the Pi setup in `dir`, fingerprinted with `nonce`.
-async function summary(dir, nonce) {
+// options: { env: this machine's environment for keys and base URLs set there (default none),
+//            catalog: (providers) => Map | null, Pi's own list (piModelList) for extension checks }.
+// Each provider has its parts' fingerprints: `key` (the effective key, wherever it comes from),
+// `definition` (models.json without apiKey) and `baseUrl`. A base URL is reported only when an
+// environment variable sets it: that URL is the one value from the environment that a copy moves.
+async function summary(dir, nonce, { env = {}, catalog = null } = {}) {
   checkNonce(nonce);
   const setup = await readSetup(dir);
   const authData = setup.auth.status === 'ok' ? setup.auth.data : {};
   const modelProviders = setup.models.status === 'ok' ? setup.models.data.providers : {};
-  const ids = [...new Set([...Object.keys(authData), ...Object.keys(modelProviders)])].sort();
+  const ids = setupProviderIds(authData, modelProviders, env);
   const providers = [];
   let skippedProviders = 0;
+  const valid = ids.filter((id) => PROVIDER_ID.test(id) && !FORBIDDEN_KEYS.has(id));
+  const known = await knownProviders(valid.filter((id) => !own(modelProviders, id)), catalog);
   for (const id of ids) {
     // Provider IDs come from files a host controls; odd ones are counted, not shown.
-    if (!PROVIDER_ID.test(id)) { skippedProviders++; continue; }
+    if (!valid.includes(id)) { skippedProviders++; continue; }
     const authEntry = own(authData, id) ? authData[id] : undefined;
     const modelsEntry = own(modelProviders, id) ? modelProviders[id] : undefined;
-    const { kind, keySource, envVars } = providerKind(authEntry, modelsEntry);
-    const models = isObject(modelsEntry) && Array.isArray(modelsEntry.models) ? modelsEntry.models.length : 0;
+    const { kind, keySource, envVars, value } = providerKey(id, authEntry, modelsEntry, env);
+    const definition = providerDefinition(modelsEntry);
+    const baseUrl = providerBaseUrl(id, modelsEntry, env);
     providers.push({
       id,
       kind,
       keySource,
       ...(envVars ? { envVars } : {}),
       custom: modelsEntry !== undefined,
-      models,
+      models: definition ? definition.models : 0,
+      extension: modelsEntry === undefined && !known.has(id),
+      key: value ? fingerprint(nonce, { part: 'key', ...value }) : null,
+      // The definition is compared with its effective base URL, so a destination that got its
+      // URL from this machine's environment variable matches.
+      definition: definition ? { kind: definition.kind, models: definition.models,
+        fingerprint: fingerprint(nonce, { part: 'models', entry: definition.entry && baseUrl ? { ...definition.entry, baseUrl: baseUrl.url } : definition.entry }) } : null,
+      baseUrl: baseUrl ? {
+        source: baseUrl.source,
+        ...(baseUrl.source === 'env' ? { envVar: baseUrl.envVar, url: baseUrl.url, alsoModels: baseUrl.alsoModels } : {}),
+        fingerprint: fingerprint(nonce, { part: 'baseUrl', url: baseUrl.url }),
+      } : null,
       fingerprint: fingerprint(nonce, providerRecord(authEntry, modelsEntry)),
     });
   }
@@ -306,27 +496,29 @@ function modelsEntryKind(entry) {
   return 'literal';
 }
 
-// What a copy of one source provider would carry, or why it can't be copied.
-function exportProvider(authEntry, modelsEntry) {
-  const { kind, keySource } = providerKind(authEntry, modelsEntry);
-  if (kind === 'account' || kind === 'env' || kind === 'command' || kind === 'unknown') return { reason: kind };
-  if (modelsEntry !== undefined && (!isObject(modelsEntry) || modelsEntry.oauth !== undefined)) return { reason: isObject(modelsEntry) ? 'account' : 'unknown' };
-  if (kind === 'none' && modelsEntry === undefined) return { reason: 'unknown' };
+// What a copy of one source provider's chosen parts would carry, and why any chosen part can't
+// be copied. The key always travels as an auth.json api_key entry, wherever it comes from; the
+// definition never carries the key; a base URL from the environment travels as models.json
+// baseUrl. Returns { item | null, reasons: string[] }.
+function exportProvider(id, authEntry, modelsEntry, parts, env) {
   const item = {};
-  if (keySource === 'auth') {
-    const env = authEntry.env;
-    if (env !== undefined) {
-      if (!isObject(env) || Object.values(env).some((value) => typeof value !== 'string')) return { reason: 'unknown' };
-      if (Object.values(env).some((value) => value.startsWith('!'))) return { reason: 'command' };
-    }
-    item.auth = { type: 'api_key', key: authEntry.key, ...(env !== undefined ? { env: clone(env) } : {}) };
+  const reasons = [];
+  const key = providerKey(id, authEntry, modelsEntry, env);
+  const definition = providerDefinition(modelsEntry);
+  if (definition && definition.kind === 'account') return { item: null, reasons: ['account'] };
+  if (parts.includes('key')) {
+    if (key.value) item.auth = { type: 'api_key', key: key.value.key, ...(key.value.env !== undefined ? { env: clone(key.value.env) } : {}) };
+    else if (key.kind !== 'none') reasons.push(key.kind);
   }
-  if (modelsEntry !== undefined) {
-    const modelsKind = modelsEntryKind(modelsEntry);
-    if (modelsKind !== 'literal') return { reason: modelsKind === 'invalid' ? 'unknown' : modelsKind };
-    item.models = clone(modelsEntry);
+  if (parts.includes('models') && definition) {
+    if (definition.kind === 'literal') item.models = clone(definition.entry);
+    else reasons.push(definition.kind);
   }
-  return { item };
+  if (parts.includes('baseUrl')) {
+    const baseUrl = providerBaseUrl(id, modelsEntry, env);
+    if (baseUrl && baseUrl.source === 'env' && !baseUrl.alsoModels) item.models = { ...(item.models ?? {}), baseUrl: baseUrl.url };
+  }
+  return { item: Object.keys(item).length ? item : null, reasons };
 }
 
 // The model selection limited to `providers`. Patterns without a provider (`gpt-5*`) can't be
@@ -355,36 +547,50 @@ function limitSelection(source, providers) {
 // Exports the items the user chose from the setup in `dir`.
 //
 // choices: {
-//   providers: string[]   the provider IDs left checked (required; an empty list copies none)
+//   providers: string[]   the provider IDs with a checked part (required; an empty list copies none)
+//   parts?: { [id]: ('key' | 'models' | 'baseUrl')[] }   the checked parts (default: all of them)
 //   selection?: boolean   copy the model selection, limited to those providers (default true)
 //   alsoSelect?: string[] providers whose selection entries are kept although they aren't
 //                         exported (the destination already has them)
 // }
+// options: { env, catalog }: this machine's environment, for keys and base URLs set there
+// (default none), and Pi's own provider list (see summary()).
 // Returns { items, leftOut }. `leftOut` is secret-free: [{ provider, reason }] for each checked
-// provider that can't be copied (account | env | command | unknown | missing), plus
-// `selection` (how many selection entries were dropped).
-async function exportItems(dir, choices) {
+// provider with a part that can't be copied (account | env | command | unknown | missing |
+// extension), plus `selection` (how many selection entries were dropped). A provider only a Pi
+// extension provides is never exported, and nor are its selection entries.
+async function exportItems(dir, choices, { env = {}, catalog = null } = {}) {
   if (!isObject(choices) || !Array.isArray(choices.providers)) throw new TypeError('choices.providers must list the checked provider IDs.');
-  const setup = await readSetup(dir);
-  const authData = setup.auth.status === 'ok' ? setup.auth.data : {};
-  const modelProviders = setup.models.status === 'ok' ? setup.models.data.providers : {};
-  const providers = {};
-  const leftOut = [];
-  for (const id of [...new Set(choices.providers)].sort()) {
-    if (typeof id !== 'string' || !PROVIDER_ID.test(id) || FORBIDDEN_KEYS.has(id)) { leftOut.push({ provider: null, reason: 'invalid_id' }); continue; }
-    const authEntry = own(authData, id) ? authData[id] : undefined;
-    const modelsEntry = own(modelProviders, id) ? modelProviders[id] : undefined;
-    if (authEntry === undefined && modelsEntry === undefined) { leftOut.push({ provider: id, reason: 'missing' }); continue; }
-    const { item, reason } = exportProvider(authEntry, modelsEntry);
-    if (item) providers[id] = item;
-    else leftOut.push({ provider: id, reason });
+  if (choices.parts !== undefined && (!isObject(choices.parts) || Object.entries(choices.parts).some(([id, list]) => FORBIDDEN_KEYS.has(id)
+    || !Array.isArray(list) || list.some((part) => !PARTS.includes(part))))) {
+    throw new TypeError('choices.parts must list key, models or baseUrl for each provider.');
   }
   if (choices.alsoSelect !== undefined && (!Array.isArray(choices.alsoSelect) || choices.alsoSelect.length > 1000
     || choices.alsoSelect.some((id) => typeof id !== 'string' || !PROVIDER_ID.test(id) || FORBIDDEN_KEYS.has(id)))) {
     throw new TypeError('choices.alsoSelect must list provider IDs.');
   }
+  const setup = await readSetup(dir);
+  const authData = setup.auth.status === 'ok' ? setup.auth.data : {};
+  const modelProviders = setup.models.status === 'ok' ? setup.models.data.providers : {};
+  const providers = {};
+  const leftOut = [];
+  const wanted = [...new Set(choices.providers)].filter((id) => typeof id === 'string' && PROVIDER_ID.test(id) && !FORBIDDEN_KEYS.has(id));
+  const also = choices.alsoSelect ?? [];
+  const known = await knownProviders([...new Set([...wanted, ...also])].filter((id) => !own(modelProviders, id)), catalog);
+  for (const id of [...new Set(choices.providers)].sort()) {
+    if (typeof id !== 'string' || !PROVIDER_ID.test(id) || FORBIDDEN_KEYS.has(id)) { leftOut.push({ provider: null, reason: 'invalid_id' }); continue; }
+    const authEntry = own(authData, id) ? authData[id] : undefined;
+    const modelsEntry = own(modelProviders, id) ? modelProviders[id] : undefined;
+    if (authEntry === undefined && modelsEntry === undefined && !setupProviderIds({}, {}, env).includes(id)) { leftOut.push({ provider: id, reason: 'missing' }); continue; }
+    if (modelsEntry === undefined && !known.has(id)) { leftOut.push({ provider: id, reason: 'extension' }); continue; }
+    const parts = choices.parts && own(choices.parts, id) ? choices.parts[id] : PARTS;
+    const { item, reasons } = exportProvider(id, authEntry, modelsEntry, parts, env);
+    if (item) providers[id] = item;
+    if (reasons.length) leftOut.push({ provider: id, reason: reasons[0] });
+    else if (!item) leftOut.push({ provider: id, reason: 'unknown' });
+  }
   const wantSelection = choices.selection !== false && setup.settings.status === 'ok';
-  const selectable = new Set([...Object.keys(providers), ...(choices.alsoSelect ?? [])]);
+  const selectable = new Set([...Object.keys(providers), ...also.filter((id) => own(modelProviders, id) || known.has(id))]);
   const { selection, leftOut: selectionLeftOut } = wantSelection
     ? limitSelection(setup.settings.data, selectable) : { selection: null, leftOut: 0 };
   return { items: { version: ITEMS_VERSION, providers, selection }, leftOut: { providers: leftOut, selection: selectionLeftOut } };
@@ -739,18 +945,75 @@ function usableProviders(authData, modelProviders) {
   return usable;
 }
 
+// decisions.providers values: 'keep' | 'replace' for every part, or { key?, models? } per part.
+const DECISION_VALUES = new Set(['keep', 'replace']);
 function checkDecisions(decisions) {
   if (decisions === undefined || decisions === null) return { providers: {}, selection: 'keep', confirmed: new Set() };
   if (!isObject(decisions)) throw new TypeError('decisions must be an object.');
   const providers = decisions.providers ?? {};
-  if (!isObject(providers) || Object.values(providers).some((value) => value !== 'keep' && value !== 'replace')) {
-    throw new TypeError('decisions.providers values must be keep or replace.');
+  if (!isObject(providers) || Object.values(providers).some((value) => !DECISION_VALUES.has(value)
+    && !(isObject(value) && Object.entries(value).every(([part, choice]) => (part === 'key' || part === 'models') && DECISION_VALUES.has(choice))))) {
+    throw new TypeError('decisions.providers values must be keep or replace, for the provider or for its key and models.');
   }
   const selection = decisions.selection ?? 'keep';
   if (!['keep', 'replace', 'add'].includes(selection)) throw new TypeError('decisions.selection must be keep, replace or add.');
   const confirmed = decisions.confirmedBaseUrls ?? [];
   if (!Array.isArray(confirmed)) throw new TypeError('decisions.confirmedBaseUrls must be a list of provider IDs.');
   return { providers, selection, confirmed: new Set(confirmed) };
+}
+
+// The decision for one part ('auth' is the key) of a provider that differs; keep by default.
+function partDecision(providerDecisions, id, part) {
+  const value = own(providerDecisions, id) ? providerDecisions[id] : 'keep';
+  if (typeof value === 'string') return value;
+  const name = part === 'auth' ? 'key' : 'models';
+  return own(value, name) ? value[name] : 'keep';
+}
+
+// Whether a selection pattern names a model the destination knows. `known` is Pi's list there:
+// provider → lower-case model IDs. Pi's own matching (dist/core/model-resolver.js) is followed
+// loosely: a `:level` suffix is ignored, a glob needs one match, and a plain ID matches exactly or
+// as part of an ID (Pi's fuzzy match), on its own provider or as another provider's whole ID.
+function namesKnownModel(pattern, known) {
+  const provider = providerOf(pattern);
+  let text = pattern.slice(provider.length + 1);
+  const colon = text.lastIndexOf(':');
+  if (colon > 0 && THINKING_LEVELS.includes(text.slice(colon + 1))) text = text.slice(0, colon);
+  const ids = known.get(provider) ?? new Set();
+  const lower = text.toLowerCase();
+  if (/[*?[]/u.test(text)) {
+    const source = [...lower].map((char) => (char === '*' ? '.*' : char === '?' ? '.' : char.replace(/[\\^$.|+()[\]{}]/u, '\\$&'))).join('');
+    const glob = new RegExp(`^${source}$`, 'u');
+    return [...ids].some((id) => glob.test(id)) || ids.has(lower);
+  }
+  if (ids.has(lower) || [...ids].some((id) => id.includes(lower))) return true;
+  const whole = pattern.toLowerCase();
+  return [...known.values()].some((other) => other.has(whole));
+}
+
+// Drops selection entries naming models the destination won't know. A provider Pi didn't list
+// at all is judged only if it isn't built in (a built-in one may list nothing without its own
+// credentials, so its entries are kept). Returns { selection, notDefined }.
+function knownSelection(selection, known, defined) {
+  const judged = (provider) => known.has(provider) || (!BUILTIN_PROVIDERS.has(provider) && !defined.has(provider));
+  const notDefined = [];
+  const next = { ...selection };
+  if (Array.isArray(selection.enabledModels)) {
+    next.enabledModels = selection.enabledModels.filter((pattern) => {
+      const keep = !judged(providerOf(pattern)) || namesKnownModel(pattern, known);
+      if (!keep) notDefined.push(pattern);
+      return keep;
+    });
+    if (!next.enabledModels.length) delete next.enabledModels;
+  }
+  if (typeof selection.defaultProvider === 'string' && typeof selection.defaultModel === 'string' && judged(selection.defaultProvider)
+    && !namesKnownModel(`${selection.defaultProvider}/${selection.defaultModel}`, known)) {
+    const name = `${selection.defaultProvider}/${selection.defaultModel}`;
+    if (!notDefined.includes(name)) notDefined.push(name);
+    delete next.defaultProvider;
+    delete next.defaultModel;
+  }
+  return { selection: Object.keys(next).length ? next : null, notDefined };
 }
 
 // Merges the selection in `incoming` into settings `data`. Returns the outcome name.
@@ -790,11 +1053,11 @@ function mergeSelection(data, incoming, mode) {
 // Applies items to the setup in `dir`.
 //
 // decisions: {
-//   providers?: { [id]: 'keep' | 'replace' }      for providers that differ; default keep
+//   providers?: { [id]: 'keep' | 'replace' | { key?, models? } }   for parts that differ; default keep
 //   selection?: 'keep' | 'replace' | 'add'          for a selection that differs; default keep
 //   confirmedBaseUrls?: string[]                    providers whose base URL change the user confirmed
 // }
-// options (for tests): { rename, now, lockWaitMs }.
+// options: { checkModels, listModels } (piModelsCheck, piModelList), and for tests { rename, now, lockWaitMs }.
 //
 // Items are checked again with validateItems(), so nothing unsafe is ever written. Returns a
 // secret-free result: provider IDs per outcome, the selection outcome, which files were
@@ -809,12 +1072,13 @@ async function apply(dir, items, decisions, options = {}) {
     now: options.now ?? (() => new Date()),
     lockWaitMs: options.lockWaitMs ?? LOCK_WAIT_MS,
     checkModels: options.checkModels ?? null,
+    listModels: options.listModels ?? null,
   };
   const incoming = checked.items;
   const result = {
     agentDirCreated: false,
     providers: { added: [], replaced: [], kept: [], skipped: [], held: [] },
-    selection: { outcome: 'none', leftOut: 0 },
+    selection: { outcome: 'none', leftOut: 0, notDefined: [] },
     files: { models: 'unchanged', auth: 'unchanged', settings: 'unchanged' },
     backups: [],
   };
@@ -829,34 +1093,53 @@ async function apply(dir, items, decisions, options = {}) {
       result.agentDirCreated = true;
     }
 
-    // Decide each provider against the destination as it is now; each write re-reads its file.
+    // Decide each part of each provider against the destination as it is now; each write
+    // re-reads its file. The key part is compared with the destination's effective key: its
+    // auth.json entry, else its models.json apiKey.
     const setup = await readSetup(dir);
     const destAuth = setup.auth.status === 'ok' ? setup.auth.data : {};
     const destModels = setup.models.status === 'ok' ? setup.models.data.providers : {};
-    const actions = {};
+    const actions = {}; // id → { auth?, models? }: add | replace | keep | skip, or 'hold'
     for (const id of Object.keys(incoming.providers).sort()) {
       const item = incoming.providers[id];
       const authEntry = own(destAuth, id) ? destAuth[id] : undefined;
       const modelsEntry = own(destModels, id) ? destModels[id] : undefined;
-      if (authEntry === undefined && modelsEntry === undefined) {
-        // New here, but a baseUrl without its own key would route this computer's key (from
-        // the environment, for a built-in provider) to that URL: it needs confirming too.
-        actions[id] = baseUrlChange(id, item, undefined, undefined) && !confirmed.has(id) ? 'hold' : 'add';
-        continue;
+      const currentKey = authEntry !== undefined ? authEntry
+        : isObject(modelsEntry) && own(modelsEntry, 'apiKey') ? { type: 'api_key', key: modelsEntry.apiKey } : undefined;
+      const parts = {};
+      if (item.auth !== undefined) {
+        parts.auth = currentKey === undefined ? 'add' : sameJson(item.auth, currentKey) ? 'skip'
+          : partDecision(providerDecisions, id, 'auth') === 'replace' ? 'replace' : 'keep';
       }
-      const same = (item.auth === undefined || sameJson(item.auth, authEntry)) && (item.models === undefined || sameJson(item.models, modelsEntry));
-      if (same) { actions[id] = 'skip'; continue; }
-      if ((own(providerDecisions, id) ? providerDecisions[id] : 'keep') !== 'replace') { actions[id] = 'keep'; continue; }
-      actions[id] = baseUrlChange(id, item, authEntry, modelsEntry) && !confirmed.has(id) ? 'hold' : 'replace';
+      if (item.models !== undefined) {
+        const same = isObject(modelsEntry) && Object.keys(item.models).every((field) => sameJson(item.models[field], modelsEntry[field]));
+        parts.models = modelsEntry === undefined ? 'add' : same ? 'skip'
+          : partDecision(providerDecisions, id, 'models') === 'replace' ? 'replace' : 'keep';
+      }
+      // What is written must not send requests (and a key) somewhere new unless confirmed; a
+      // provider that is new here and brings its own key is exempt (see baseUrlChange).
+      const written = Object.fromEntries(Object.entries(parts).filter(([, action]) => action === 'add' || action === 'replace').map(([part]) => [part, item[part]]));
+      const hold = Object.keys(written).length && !confirmed.has(id) && baseUrlChange(id, written, authEntry, modelsEntry);
+      actions[id] = hold ? 'hold' : parts;
     }
-    const writes = (part) => Object.keys(actions).filter((id) => (actions[id] === 'add' || actions[id] === 'replace') && incoming.providers[id][part] !== undefined);
-    // An added part is only written if the file still lacks it when re-read.
+    const writes = (part) => Object.keys(actions).filter((id) => actions[id] !== 'hold' && (actions[id][part] === 'add' || actions[id][part] === 'replace'));
+    // An added part is only written if the file still lacks it when re-read. A replaced
+    // definition gets the fields that come in; the destination's other fields (its apiKey) stay.
     const mergePart = (part, target) => {
       let changed = false;
       for (const id of writes(part)) {
-        if (actions[id] === 'add' && own(target, id)) continue;
-        if (own(target, id) && sameJson(target[id], incoming.providers[id][part])) continue;
-        target[id] = clone(incoming.providers[id][part]);
+        const value = incoming.providers[id][part];
+        if (actions[id][part] === 'add' && own(target, id)) continue;
+        if (part === 'models' && isObject(target[id])) {
+          for (const [field, fieldValue] of Object.entries(value)) {
+            if (sameJson(target[id][field], fieldValue)) continue;
+            target[id][field] = clone(fieldValue);
+            changed = true;
+          }
+          continue;
+        }
+        if (own(target, id) && sameJson(target[id], value)) continue;
+        target[id] = clone(value);
         changed = true;
       }
       return changed;
@@ -884,9 +1167,24 @@ async function apply(dir, items, decisions, options = {}) {
       }
       let selectionOutcome = 'none';
       if (incoming.selection) {
-        // Only selection entries for providers usable here after the copy.
-        const { selection, leftOut } = limitSelection(incoming.selection, usableProviders(authData, modelProviders));
+        // Only selection entries for providers usable here after the copy,
+        let { selection, leftOut } = limitSelection(incoming.selection, usableProviders(authData, modelProviders));
         result.selection.leftOut = leftOut;
+        // and for models Pi here will know after the copy (built in, or defined in models.json).
+        if (selection && context.listModels) {
+          const providers = [...new Set([...(selection.enabledModels ?? []).map(providerOf), ...(selection.defaultProvider ? [selection.defaultProvider] : [])])].sort();
+          let modelsText = prepared.models && prepared.models.changed ? prepared.models.text : null;
+          if (modelsText === null) {
+            const current = await readJsonFileWithBytes(join(dir, FILES.models), { comments: true });
+            modelsText = current.status === 'ok' ? current.bytes.toString('utf8') : null;
+          }
+          const known = await context.listModels(modelsText, providers, dir).catch(() => null);
+          if (known instanceof Map) {
+            const filtered = knownSelection(selection, known, new Set(Object.keys(modelProviders)));
+            selection = filtered.selection;
+            result.selection.notDefined = filtered.notDefined;
+          }
+        }
         if (selection) {
           prepared.settings = await prepareFile(dir, FILES.settings, (data) => {
             selectionOutcome = mergeSelection(data, selection, selectionMode);
@@ -910,9 +1208,10 @@ async function apply(dir, items, decisions, options = {}) {
       for (const release of releases.reverse()) await release().catch(() => {});
     }
     for (const id of Object.keys(actions)) {
-      const bucket = { add: 'added', replace: 'replaced', keep: 'kept', skip: 'skipped' }[actions[id]];
-      if (bucket) result.providers[bucket].push(id);
-      else result.providers.held.push({ provider: id, reason: 'confirm_base_url' });
+      if (actions[id] === 'hold') { result.providers.held.push({ provider: id, reason: 'confirm_base_url' }); continue; }
+      const done = Object.values(actions[id]);
+      const bucket = done.includes('replace') ? 'replaced' : done.includes('add') ? 'added' : done.includes('keep') ? 'kept' : 'skipped';
+      result.providers[bucket].push(id);
     }
     return result;
   } catch (error) {
@@ -956,8 +1255,53 @@ function piModelsCheck(findPiPath, { timeoutMs = 30_000, extraEnv = {} } = {}) {
   };
 }
 
+// The models Pi knows: `pi --list-models --no-extensions --offline`, as Railyard runs Pi, in a
+// private folder with `modelsText` (a models.json, or null) and a stand-in key for each of
+// `providers`, so Pi lists every model of those providers rather than only signed-in ones. No real
+// credential and none of this machine's environment besides PATH reaches Pi. The folder is made
+// inside `parent` (the agent folder, since models.json can hold keys), or in the system temporary
+// folder when there is no models.json. Resolves to a Map of provider → lower-case model IDs, or
+// null when Pi can't be run or its output can't be read.
+function piModelList(findPiPath, { timeoutMs = 30_000, extraEnv = {} } = {}) {
+  return async (modelsText, providers, parent = null) => {
+    const piPath = await findPiPath();
+    if (!piPath) return null;
+    const ids = [...new Set(providers)].filter((id) => typeof id === 'string' && PROVIDER_ID.test(id) && !FORBIDDEN_KEYS.has(id));
+    let folder;
+    if (modelsText !== null && parent) {
+      folder = join(parent, `.railyard-list-${randomBytes(6).toString('hex')}`);
+      await mkdir(folder, { mode: 0o700 });
+    } else folder = await mkdtemp(join(tmpdir(), 'railyard-pi-list-'));
+    try {
+      if (modelsText !== null) await writeFile(join(folder, FILES.models), modelsText, { mode: 0o600 });
+      await writeFile(join(folder, FILES.auth), JSON.stringify(Object.fromEntries(ids.map((id) => [id, { type: 'api_key', key: 'railyard-model-list' }]))), { mode: 0o600 });
+      const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: folder, PI_CODING_AGENT_DIR: folder, PI_OFFLINE: '1', ...extraEnv };
+      const output = await new Promise((resolveOutput) => {
+        execFile(piPath, ['--list-models', '--no-extensions', '--offline'], { env, cwd: folder, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+          resolveOutput({ error, stdout: String(stdout), stderr: String(stderr) });
+        });
+      });
+      const lines = output.stdout.split('\n');
+      const header = lines.findIndex((line) => /^provider\s+model(\s|$)/u.test(line));
+      if (header < 0) return /No models available/u.test(`${output.stdout}\n${output.stderr}`) && !output.error ? new Map() : null;
+      const known = new Map();
+      for (const line of lines.slice(header + 1)) {
+        const [provider, model] = line.trim().split(/\s+/u);
+        if (!provider || !model || !PROVIDER_ID.test(provider) || model.length > SELECTION_TEXT_LENGTH) continue;
+        if (!known.has(provider)) known.set(provider, new Set());
+        known.get(provider).add(model.toLowerCase());
+      }
+      return known;
+    } catch {
+      return null;
+    } finally {
+      await rm(folder, { recursive: true, force: true });
+    }
+  };
+}
+
 module.exports = {
-  piModelsCheck,
+  piModelsCheck, piModelList, BUILTIN_PROVIDERS, PARTS, PROVIDER_ENV_NAMES,
   summary, agentDir, exportItems, validateItems, checkImport, apply,
   FILES, SUMMARY_VERSION, ITEMS_VERSION, MAX_IMPORT_BYTES, canonicalJson, envNames, stripJsonComments,
 };

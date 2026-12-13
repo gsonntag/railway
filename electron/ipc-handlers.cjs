@@ -15,11 +15,13 @@ const optionalHostId = (hostId) => {
 };
 
 // Copying a Pi setup: the renderer sends only a host ID, a direction, the plan's opaque token
-// and the providers it checked. Every value is checked here before main sees it.
+// and the rows (provider parts) it checked. Every value is checked here before main sees it.
 const COPY_DIRECTIONS = new Set(['to_host', 'from_host']);
 const COPY_SELECTIONS = new Set(['add', 'replace', 'keep', 'skip']);
 const COPY_TOKEN = /^[A-Za-z0-9_-]{32}$/u;
 const PROVIDER_ID = /^[A-Za-z0-9][\w.@:-]{0,99}$/u;
+// A checked row: `<provider>/<part>` (the provider's key, its models or its base URL).
+const COPY_ROW_ID = /^[A-Za-z0-9][\w.@:-]{0,99}\/(?:key|models|baseUrl)$/u;
 const MAX_COPY_PROVIDERS = 200;
 
 function validateCopyToken(token) {
@@ -27,10 +29,10 @@ function validateCopyToken(token) {
   return token;
 }
 
-function providerIds(value, what) {
+function providerIds(value, what, pattern = PROVIDER_ID) {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > MAX_COPY_PROVIDERS) throw new Error(`Invalid ${what}.`);
-  for (const id of value) if (typeof id !== 'string' || !PROVIDER_ID.test(id)) throw new Error(`Invalid ${what}.`);
+  if (!Array.isArray(value) || value.length > MAX_COPY_PROVIDERS * 3) throw new Error(`Invalid ${what}.`);
+  for (const id of value) if (typeof id !== 'string' || !pattern.test(id)) throw new Error(`Invalid ${what}.`);
   return [...new Set(value)];
 }
 
@@ -39,7 +41,7 @@ function validateCopyChoices(choices) {
   if (!choices || typeof choices !== 'object' || Array.isArray(choices) || Object.getPrototypeOf(choices) !== Object.prototype) throw new Error('Invalid copy choices.');
   for (const key of Object.keys(choices)) if (!['providers', 'selection', 'confirmedBaseUrls'].includes(key)) throw new Error('Invalid copy choices.');
   if (!Array.isArray(choices.providers)) throw new Error('Invalid providers.');
-  const providers = providerIds(choices.providers, 'providers');
+  const providers = providerIds(choices.providers, 'providers', COPY_ROW_ID);
   const confirmedBaseUrls = providerIds(choices.confirmedBaseUrls, 'confirmed providers');
   if (choices.selection !== undefined && !COPY_SELECTIONS.has(choices.selection)) throw new Error('Invalid model selection choice.');
   return { providers, ...(choices.selection !== undefined ? { selection: choices.selection } : {}), confirmedBaseUrls };

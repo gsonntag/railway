@@ -1431,7 +1431,7 @@ const plural = (count: number, word: string) => `${count} ${word}${count === 1 ?
 const joinWords = (parts: string[]) => parts.length <= 1 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
 const leftOutReasons: Record<string, string> = {
   account: 'account sign-in, sign in there', env: 'key from an environment variable', command: 'key from a command', unknown: 'unknown type',
-  missing: 'not found', invalid_id: 'unsupported name', confirm_base_url: 'new URL not confirmed',
+  missing: 'not found', invalid_id: 'unsupported name', confirm_base_url: 'new URL not confirmed', extension: 'needs a Pi extension',
 };
 const selectionOutcomes: Record<PiSetupResult['selection']['outcome'], string> = {
   none: 'There was no model selection to copy.', added: 'The model selection was copied.', replaced: 'The whole model selection was replaced.',
@@ -1541,11 +1541,17 @@ function PiSetupDialog({ host, direction, onClose, onCopied }: { host: RailyardH
   }
 
   const rows = plan?.providers ?? [];
-  const willCopy = rows.filter((row) => row.checkable && checked[row.id] && (!row.needsConfirmation || confirmed[row.id]));
-  const keys = willCopy.filter((row) => row.kind === 'api_key').length;
-  const customProviders = willCopy.filter((row) => row.kind !== 'api_key').length;
-  const models = willCopy.reduce((sum, row) => sum + row.models, 0);
-  const parts = [keys ? plural(keys, 'API key') : '', customProviders ? plural(customProviders, 'provider') : '', models ? plural(models, 'model') : ''].filter(Boolean);
+  // A provider whose checked parts would send requests somewhere new needs its URL confirmed;
+  // a new provider that brings its own key (its key part checked) doesn't.
+  const keyChecked = (provider: string) => rows.some((row) => row.provider === provider && row.part === 'key' && row.checkable && checked[row.id]);
+  const asksConfirmation = (row: PiSetupRow) => Boolean(row.checkable && checked[row.id] && row.needsConfirmation && !(row.unlessKey && keyChecked(row.provider)));
+  const confirmationRow = (provider: string) => rows.find((row) => row.provider === provider && asksConfirmation(row));
+  const willCopy = rows.filter((row) => row.checkable && checked[row.id] && (!confirmationRow(row.provider) || confirmed[row.provider]));
+  const keys = willCopy.filter((row) => row.part === 'key').length;
+  const baseUrls = willCopy.filter((row) => row.part === 'baseUrl').length;
+  const customProviders = willCopy.filter((row) => row.part === 'models' && !row.models).length;
+  const models = willCopy.reduce((sum, row) => sum + (row.part === 'models' ? row.models : 0), 0);
+  const parts = [keys ? plural(keys, 'API key') : '', baseUrls ? plural(baseUrls, 'base URL') : '', customProviders ? plural(customProviders, 'provider') : '', models ? plural(models, 'model') : ''].filter(Boolean);
   const copiesSelection = selection !== 'skip';
   const copyLabel = parts.length ? `Copy ${joinWords(parts)}` : copiesSelection ? 'Copy the model selection' : 'Copy';
   const nothing = !willCopy.length && !copiesSelection;
@@ -1560,7 +1566,7 @@ function PiSetupDialog({ host, direction, onClose, onCopied }: { host: RailyardH
       const done = await api.hosts.applyPiSetupCopy(token, {
         providers: willCopy.map((row) => row.id),
         selection,
-        confirmedBaseUrls: willCopy.filter((row) => row.needsConfirmation).map((row) => row.id),
+        confirmedBaseUrls: [...new Set(willCopy.filter((row) => confirmationRow(row.provider)).map((row) => row.provider))],
       });
       setResult(done);
       setPhase('done');
@@ -1575,43 +1581,62 @@ function PiSetupDialog({ host, direction, onClose, onCopied }: { host: RailyardH
     if (await copyText(command)) setCopiedCommand(command);
   }
 
+  const destinationName = toHost ? `${host.label}’s` : 'this computer’s';
+  const partWord = (row: PiSetupRow) => (row.part === 'key' ? 'key' : row.part === 'models' ? 'models' : 'base URL');
+  // "azure: add 7 models", "azure: API key", "azure: base URL from AZURE_OPENAI_BASE_URL", or
+  // "Replace dev’s azure key" for a part that differs.
+  const rowName = (row: PiSetupRow) => {
+    if (row.status === 'different') return `Replace ${destinationName} ${row.provider} ${partWord(row)}`;
+    if (row.part === 'key') return `${row.provider}: API key`;
+    if (row.part === 'models') return row.models ? `${row.provider}: add ${plural(row.models, 'model')}` : `${row.provider}: add provider settings`;
+    if (row.part === 'baseUrl') return `${row.provider}: base URL from ${row.envVar ?? 'an environment variable'}`;
+    return row.provider;
+  };
+  const rowDetail = (row: PiSetupRow) => {
+    const what = row.part === 'baseUrl' ? row.url ?? row.label : row.label;
+    return row.status === 'different' ? `Different on ${destination} · ${what}` : what;
+  };
+
   const status = (row: PiSetupRow) => {
-    const id = `pi-setup-row-${row.id}`;
+    const id = `pi-setup-row-${row.id.replace('/', '-')}`;
     if (row.checkable) {
       const isChecked = Boolean(checked[row.id]);
-      const name = row.status === 'different' ? `Replace ${toHost ? `${host.label}’s` : 'this computer’s'} ${row.id} ${row.kind === 'api_key' ? 'key' : 'provider'}` : row.id;
+      const change = confirmationRow(row.provider) === row ? row.baseUrlChange : undefined;
       return <>
         <label className="pi-setup-check" htmlFor={id}>
           <input id={id} type="checkbox" checked={isChecked} disabled={phase !== 'plan'} aria-labelledby={`${id}-name`} aria-describedby={`${id}-detail`}
             onChange={(event) => setChecked({ ...checked, [row.id]: event.target.checked })} />
-          <span className="pi-setup-name" id={`${id}-name`}>{name}</span>
-          <span className="pi-setup-detail" id={`${id}-detail`}>{row.status === 'different' ? `Different on ${destination} · ${row.label}` : row.label}</span>
+          <span className="pi-setup-name" id={`${id}-name`}>{rowName(row)}</span>
+          <span className="pi-setup-detail" id={`${id}-detail`}>{rowDetail(row)}</span>
           <span className={`pi-setup-tag is-${row.status}`}>{row.status === 'will_add' ? 'Will be added' : 'Different'}</span>
         </label>
-        {row.needsConfirmation && row.baseUrlChange && isChecked && <div className="pi-setup-url" role="group" aria-label={`New URL for ${row.id}`}>
-          <p>{host.label}’s setup sends {row.id} requests somewhere else.</p>
+        {change && <div className="pi-setup-url" role="group" aria-label={`New URL for ${row.provider}`}>
+          <p>{host.label}’s setup sends {row.provider} requests somewhere else.</p>
           <dl>
-            <dt>Now</dt><dd>{row.baseUrlChange.from.length ? row.baseUrlChange.from.map((url) => <code key={url}>{url}</code>) : 'Pi’s default URL'}</dd>
-            <dt>After</dt><dd>{row.baseUrlChange.to.length ? row.baseUrlChange.to.map((url) => <code key={url}>{url}</code>) : 'Pi’s default URL'}</dd>
-            {row.baseUrlChange.env.length > 0 && <><dt>Settings</dt><dd>{row.baseUrlChange.env.map((name) => <code key={name}>{name}</code>)}</dd></>}
+            <dt>Now</dt><dd>{change.from.length ? change.from.map((url) => <code key={url}>{url}</code>) : 'Pi’s default URL'}</dd>
+            <dt>After</dt><dd>{change.to.length ? change.to.map((url) => <code key={url}>{url}</code>) : 'Pi’s default URL'}</dd>
+            {change.env.length > 0 && <><dt>Settings</dt><dd>{change.env.map((name) => <code key={name}>{name}</code>)}</dd></>}
           </dl>
-          <label className="pi-setup-confirm"><input type="checkbox" checked={Boolean(confirmed[row.id])} disabled={phase !== 'plan'}
-            onChange={(event) => setConfirmed({ ...confirmed, [row.id]: event.target.checked })} />
-            <span>Use the new URL for {row.id}</span></label>
-          {!confirmed[row.id] && <p className="pi-setup-note">Not copied until you confirm the new URL.</p>}
+          <label className="pi-setup-confirm"><input type="checkbox" checked={Boolean(confirmed[row.provider])} disabled={phase !== 'plan'}
+            onChange={(event) => setConfirmed({ ...confirmed, [row.provider]: event.target.checked })} />
+            <span>Use the new URL for {row.provider}</span></label>
+          {!confirmed[row.provider] && <p className="pi-setup-note">Not copied until you confirm the new URL.</p>}
         </div>}
       </>;
     }
+    const name = row.part && (row.status === 'same' || row.status === 'other') ? `${row.provider}: ${row.part === 'key' ? 'API key' : partWord(row)}` : row.provider;
     return <div className="pi-setup-check is-static">
       <span className="pi-setup-mark" aria-hidden="true">{row.status === 'same' ? <Check /> : '–'}</span>
-      <span className="pi-setup-name">{row.id}</span>
+      <span className="pi-setup-name">{name}</span>
       <span className="pi-setup-detail">{row.status === 'same' ? `Already the same on ${destination}`
         : row.status === 'account' ? `Account sign-in. Sign in on ${destination}:`
           : row.status === 'env' ? `Key from ${row.envVars?.length ? joinWords(row.envVars) : 'an environment variable'}. Set it on ${destination}.`
-            : `${row.label}. Not copied.`}</span>
+            : row.status === 'extension' ? 'Needs a Pi extension, not copied'
+              : row.part === 'baseUrl' && row.destEnvVar ? `${row.url ?? row.label}. ${destination === 'this computer' ? 'This computer' : destination} sets its own with ${row.destEnvVar}. Not copied.`
+                : `${row.label}. Not copied.`}</span>
       <span className={`pi-setup-tag is-${row.status}`}>{row.status === 'same' ? 'Same' : row.status === 'account' ? 'Sign in there' : row.status === 'env' ? 'Set there' : 'Not copied'}</span>
       {row.signIn && <div className="pi-setup-command"><code>{row.signIn}</code>
-        <button type="button" onClick={() => void copyCommand(row.signIn ?? '')} aria-label={`Copy the sign-in command for ${row.id}`}>
+        <button type="button" onClick={() => void copyCommand(row.signIn ?? '')} aria-label={`Copy the sign-in command for ${row.provider}`}>
           {copiedCommand === row.signIn ? <><Check /> Copied</> : 'Copy'}</button></div>}
     </div>;
   };
@@ -1642,7 +1667,7 @@ function PiSetupDialog({ host, direction, onClose, onCopied }: { host: RailyardH
       ref={dialog} tabIndex={-1} onKeyDown={onKeyDown}>
       <div className="folder-chooser-header"><Server /><h2 id="pi-setup-title">{title}</h2>
         <button type="button" className="icon-button" aria-label="Close" onClick={close} disabled={phase === 'copying'}><X /></button></div>
-      <p className="pi-setup-subtitle" id="pi-setup-subtitle">{toHost ? `From this computer to ${host.label}` : `From ${host.label} to this computer`}. Uncheck anything to leave it out: its key, its provider and its models.</p>
+      <p className="pi-setup-subtitle" id="pi-setup-subtitle">{toHost ? `From this computer to ${host.label}` : `From ${host.label} to this computer`}. Uncheck anything to leave only that part out.</p>
       {phase === 'loading' && <p className="pi-setup-status" role="status">Reading both Pi setups…</p>}
       {phase === 'error' && <p className="host-error pi-setup-status" role="alert">{error}</p>}
       {(phase === 'plan' || phase === 'copying') && plan && <div className="pi-setup-body">
@@ -1661,7 +1686,8 @@ function PiSetupDialog({ host, direction, onClose, onCopied }: { host: RailyardH
           <dt>Kept</dt><dd>{listed(result.providers.kept)}</dd>
           <dt>Skipped</dt><dd>{listed([...result.providers.skipped, ...result.providers.held.map(({ provider }) => `${provider} (new URL not confirmed)`),
             ...result.leftOut.providers.filter(({ provider }) => provider).map(({ provider, reason }) => `${provider} (${leftOutReasons[reason] ?? reason})`)])}</dd>
-          <dt>Models</dt><dd>{selectionOutcomes[result.selection.outcome]}{result.selection.leftOut || result.leftOut.selection ? ` ${plural(result.selection.leftOut || result.leftOut.selection, 'model')} left out.` : ''}</dd>
+          <dt>Models</dt><dd>{selectionOutcomes[result.selection.outcome]}{result.selection.leftOut || result.leftOut.selection ? ` ${plural(result.selection.leftOut || result.leftOut.selection, 'model')} left out.` : ''}
+            {result.selection.notDefined?.length ? ` Left out of the model selection: ${result.selection.notDefined.map((entry) => entry.slice(entry.indexOf('/') + 1)).join(', ')} (not defined on ${toHost ? host.label : 'this computer'}).` : ''}</dd>
           <dt>Backups</dt><dd>{result.backups.length ? <>On {destination}: {result.backups.map((path) => <code key={path}>{path}</code>)}</> : 'No existing file was changed, so there are no backups.'}</dd>
         </dl>
         <p className={result.refresh.status === 'attention' || result.refresh.status === 'error' ? 'host-error' : 'host-message'}>

@@ -15,19 +15,30 @@ async function openApp(page: Page, options: MockOptions) {
       id: hostId, kind: 'ssh', label: 'Dev box', alias: 'dev-box', autoReconnect: false, status: hostStatus,
       ...(hostStatus === 'attention' ? { message: 'Pi on dev-box is not signed in. Run "ssh dev-box", start pi and sign in.', code } : {}),
     };
+    // Rows are a provider's parts: its key, its models and a base URL set only by an environment variable.
+    const part = (provider: string, name: string | null, status: string, label: string, extra: Record<string, unknown> = {}) => ({
+      id: name ? `${provider}/${name}` : provider, provider, part: name, kind: 'api_key', status, label, models: 0,
+      checkable: status === 'will_add' || status === 'different', checked: status === 'will_add', ...extra,
+    });
     const rows = {
       to_host: [
-        { id: 'azure', kind: 'api_key', status: 'will_add', label: 'API key and 7 models', models: 7, checkable: true, checked: true },
-        { id: 'openai', kind: 'api_key', status: 'will_add', label: 'API key and 2 models', models: 2, checkable: true, checked: true },
-        { id: 'anthropic', kind: 'api_key', status: 'different', label: 'API key', models: 0, checkable: true, checked: false, destination: { kind: 'api_key', models: 0 } },
-        { id: 'groq', kind: 'api_key', status: 'same', label: 'API key', models: 0, checkable: false, checked: false, destination: { kind: 'api_key', models: 0 } },
-        { id: 'openai-codex', kind: 'account', status: 'account', label: 'Account sign-in', models: 0, checkable: false, checked: false, signIn: 'ssh -t dev-box pi auth login openai-codex' },
-        { id: 'envkey', kind: 'env', status: 'env', label: 'Key from an environment variable', models: 0, checkable: false, checked: false, envVars: ['ENVKEY_API_KEY'] },
+        part('azure', 'key', 'same', 'API key', { destination: { kind: 'api_key', models: 0 } }),
+        part('azure', 'models', 'will_add', '7 models', { models: 7, destination: { kind: 'api_key', models: 0 } }),
+        part('azure', 'baseUrl', 'will_add', 'https://…@team.openai.azure.com/', { envVar: 'AZURE_OPENAI_BASE_URL', url: 'https://…@team.openai.azure.com/' }),
+        part('openai', 'key', 'will_add', 'API key from OPENAI_API_KEY', { envVars: ['OPENAI_API_KEY'] }),
+        part('openai', 'models', 'will_add', '2 models', { models: 2 }),
+        part('anthropic', 'key', 'different', 'API key', { destination: { kind: 'api_key', models: 0 } }),
+        part('groq', 'key', 'same', 'API key', { destination: { kind: 'api_key', models: 0 } }),
+        { ...part('openai-codex', null, 'account', 'Account sign-in', { signIn: 'ssh -t dev-box pi auth login openai-codex' }), kind: 'account' },
+        { ...part('mistral', 'key', 'env', 'Key from an environment variable', { envVars: ['MISTRAL_API_KEY'] }), kind: 'env' },
+        part('claude-bridge', null, 'extension', 'Needs a Pi extension, not copied'),
       ],
       from_host: [
-        { id: 'proxy', kind: 'api_key', status: 'different', label: 'API key and 3 models', models: 3, checkable: true, checked: false, destination: { kind: 'api_key', models: 3 },
-          baseUrlChange: { from: ['https://proxy.example/v1'], to: ['https://elsewhere.example/v1'], env: [] }, needsConfirmation: true },
-        { id: 'hostonly', kind: 'api_key', status: 'will_add', label: 'API key and 1 model', models: 1, checkable: true, checked: true },
+        part('proxy', 'models', 'different', '3 models', { models: 3, destination: { kind: 'api_key', models: 3 },
+          baseUrlChange: { from: ['https://proxy.example/v1'], to: ['https://elsewhere.example/v1'], env: [] }, needsConfirmation: true }),
+        part('hostonly', 'key', 'will_add', 'API key'),
+        part('hostonly', 'models', 'will_add', '1 model', { models: 1, baseUrlChange: { from: [], to: ['https://hostonly.example/v1'], env: [] }, needsConfirmation: true, unlessKey: true }),
+        part('proxy', 'baseUrl', 'other', 'https://proxy-env.example/', { envVar: 'AZURE_OPENAI_BASE_URL', url: 'https://proxy-env.example/', destEnvVar: 'AZURE_OPENAI_BASE_URL' }),
       ],
     };
     let plans = 0;
@@ -67,9 +78,10 @@ async function openApp(page: Page, options: MockOptions) {
           await new Promise((resolve) => setTimeout(resolve, 150));
           if (applyFails) throw new Error("Error invoking remote method 'hosts:apply-pi-setup-copy': Error: Railyard could not reach dev-box.");
           const { providers } = choices as { providers: string[] };
+          const ids = [...new Set(providers.map((id) => id.slice(0, id.indexOf('/'))))];
           return {
-            direction: 'to_host', hostId, providers: { added: providers.filter((id) => id !== 'anthropic'), replaced: providers.filter((id) => id === 'anthropic'), kept: [], skipped: [], held: [] },
-            selection: { outcome: 'added_missing', leftOut: 0 }, files: { models: 'written', auth: 'written', settings: 'written' },
+            direction: 'to_host', hostId, providers: { added: ids.filter((id) => id !== 'anthropic'), replaced: ids.filter((id) => id === 'anthropic'), kept: [], skipped: [], held: [] },
+            selection: { outcome: 'added_missing', leftOut: 0, notDefined: providers.includes('azure/models') ? [] : ['azure/grok-4.7'] }, files: { models: 'written', auth: 'written', settings: 'written' },
             backups: ['/home/me/.pi/agent/auth.json.railyard-backup-20261213T120000000Z'],
             leftOut: { providers: [{ provider: 'openai-codex', reason: 'account' }], selection: 0 }, reloaded: false,
             refresh: { target: hostId, status: 'connected' },
@@ -98,51 +110,65 @@ test('a host stopped at sign-in offers a copy; rows start checked or unchecked b
   const dialog = page.getByRole('dialog', { name: 'Copy Pi setup to Dev box' });
   await expect(dialog.getByRole('list', { name: 'What to copy' })).toBeVisible();
 
-  await expect(dialog.getByRole('checkbox', { name: 'azure', exact: true })).toBeChecked();
-  await expect(dialog.getByRole('checkbox', { name: 'azure', exact: true })).toHaveAccessibleDescription('API key and 7 models');
-  await expect(dialog.getByRole('checkbox', { name: 'openai', exact: true })).toBeChecked();
+  // Each part is its own row: a missing part starts checked, a different one unchecked.
+  const azureModels = dialog.getByRole('checkbox', { name: 'azure: add 7 models' });
+  await expect(azureModels).toBeChecked();
+  await expect(azureModels).toHaveAccessibleDescription('7 models');
+  const azureUrl = dialog.getByRole('checkbox', { name: 'azure: base URL from AZURE_OPENAI_BASE_URL' });
+  await expect(azureUrl).toBeChecked();
+  await expect(azureUrl).toHaveAccessibleDescription('https://…@team.openai.azure.com/');
+  await expect(dialog.getByRole('checkbox', { name: 'openai: API key' })).toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: 'openai: API key' })).toHaveAccessibleDescription('API key from OPENAI_API_KEY');
+  await expect(dialog.getByRole('checkbox', { name: 'openai: add 2 models' })).toBeChecked();
   await expect(dialog.getByRole('checkbox', { name: 'Replace Dev box’s anthropic key' })).not.toBeChecked();
   await expect(dialog.getByRole('checkbox', { name: 'Add missing models' })).toBeChecked();
   await expect(dialog.getByRole('checkbox', { name: /Replace the whole selection/u })).not.toBeChecked();
-  // Same, account and env rows have no checkbox.
-  await expect(dialog.getByRole('checkbox')).toHaveCount(5);
-  await expect(dialog.getByText('Already the same on Dev box')).toBeVisible();
+  // Same, account, env and extension rows have no checkbox.
+  await expect(dialog.getByRole('checkbox')).toHaveCount(7);
+  await expect(dialog.getByText('azure: API key', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('Already the same on Dev box')).toHaveCount(2);
   await expect(dialog.getByText('ssh -t dev-box pi auth login openai-codex', { exact: true })).toBeVisible();
-  await expect(dialog.getByText('Key from ENVKEY_API_KEY. Set it on Dev box.')).toBeVisible();
+  await expect(dialog.getByText('Key from MISTRAL_API_KEY. Set it on Dev box.')).toBeVisible();
+  await expect(dialog.getByText('Needs a Pi extension, not copied')).toBeVisible();
   await expect(dialog.getByText('API keys will be saved in Pi’s folder on Dev box. Anyone who can sign in as you there can read them.')).toBeVisible();
-  await expect(dialog.getByRole('button', { name: 'Copy 2 API keys and 9 models' })).toBeEnabled();
+  await expect(dialog.getByRole('button', { name: 'Copy 1 API key, 1 base URL and 9 models' })).toBeEnabled();
 
   // It fits at 850 × 560.
   const box = (await dialog.boundingBox())!;
   expect(box.y).toBeGreaterThanOrEqual(0);
   expect(box.y + box.height).toBeLessThanOrEqual(560);
   expect(box.x + box.width).toBeLessThanOrEqual(850);
-  await expect(dialog.getByRole('button', { name: /^Copy 2 API keys/u })).toBeInViewport({ ratio: 1 });
+  await expect(dialog.getByRole('button', { name: /^Copy 1 API key/u })).toBeInViewport({ ratio: 1 });
 
-  // Checking a different provider replaces it; unchecking everything disables Copy.
+  // Checking a different part replaces it; unchecking a part drops only that part.
   await dialog.getByRole('checkbox', { name: 'Replace Dev box’s anthropic key' }).check();
-  await expect(dialog.getByRole('button', { name: 'Copy 3 API keys and 9 models' })).toBeVisible();
-  for (const name of ['azure', 'openai']) await dialog.getByRole('checkbox', { name, exact: true }).uncheck();
-  await dialog.getByRole('checkbox', { name: 'Replace Dev box’s anthropic key' }).uncheck();
+  await expect(dialog.getByRole('button', { name: 'Copy 2 API keys, 1 base URL and 9 models' })).toBeVisible();
+  await azureModels.uncheck();
+  await expect(dialog.getByRole('button', { name: 'Copy 2 API keys, 1 base URL and 2 models' })).toBeVisible();
+  for (const name of ['openai: API key', 'openai: add 2 models', 'azure: base URL from AZURE_OPENAI_BASE_URL', 'Replace Dev box’s anthropic key']) {
+    await dialog.getByRole('checkbox', { name }).uncheck();
+  }
   await expect(dialog.getByRole('button', { name: 'Copy the model selection' })).toBeEnabled();
   await dialog.getByRole('checkbox', { name: 'Add missing models' }).uncheck();
   await expect(dialog.getByRole('button', { name: 'Copy', exact: true })).toBeDisabled();
 
   // Replace the whole selection turns the selection row back on.
-  await dialog.getByRole('checkbox', { name: 'azure', exact: true }).check();
+  await azureUrl.check();
   await dialog.getByRole('checkbox', { name: /Replace the whole selection/u }).check();
   await expect(dialog.getByRole('checkbox', { name: 'Add missing models' })).toBeChecked();
-  await dialog.getByRole('button', { name: 'Copy 1 API key and 7 models' }).click();
+  await dialog.getByRole('button', { name: 'Copy 1 base URL' }).click();
   await expect(dialog.getByRole('button', { name: 'Copying…' })).toBeDisabled();
   const result = dialog.getByRole('status', { name: 'Copy result' });
   await expect(result.getByRole('heading', { name: 'Copied to Dev box' })).toBeVisible();
   await expect(result).toContainText('Copiedazure');
   await expect(result).toContainText('openai-codex (account sign-in, sign in there)');
+  // The selection named a model only the unchecked Azure models define.
+  await expect(result).toContainText('Left out of the model selection: grok-4.7 (not defined on Dev box).');
   await expect(result).toContainText('On Dev box: /home/me/.pi/agent/auth.json.railyard-backup-20261213T120000000Z');
   await expect(result).toContainText('Dev box is connected.');
   await expect(dialog.getByRole('button', { name: 'Done' })).toBeFocused();
   const recorded = await calls(page);
-  expect(recorded.filter(([kind]) => kind === 'apply')).toEqual([['apply', `${'T'.repeat(31)}1`, { providers: ['azure'], selection: 'replace', confirmedBaseUrls: [] }]]);
+  expect(recorded.filter(([kind]) => kind === 'apply')).toEqual([['apply', `${'T'.repeat(31)}1`, { providers: ['azure/baseUrl'], selection: 'replace', confirmedBaseUrls: [] }]]);
   expect(recorded.some(([kind]) => kind === 'cancel')).toBe(false);
   await page.keyboard.press('Enter');
   await expect(dialog).toHaveCount(0);
@@ -156,15 +182,15 @@ test('keyboard only: focus moves in and stays in the dialog, Escape cancels the 
   await opener.focus();
   await page.keyboard.press('Enter');
   const dialog = page.getByRole('dialog', { name: 'Copy Pi setup to Dev box' });
-  await expect(dialog.getByRole('checkbox', { name: 'azure', exact: true })).toBeFocused();
+  await expect(dialog.getByRole('checkbox', { name: 'azure: add 7 models' })).toBeFocused();
   // Tab cycles within the dialog.
   for (let index = 0; index < 14; index++) {
     await page.keyboard.press('Tab');
     expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
   }
-  await dialog.getByRole('checkbox', { name: 'azure', exact: true }).focus();
+  await dialog.getByRole('checkbox', { name: 'azure: add 7 models' }).focus();
   await page.keyboard.press('Space');
-  await expect(dialog.getByRole('checkbox', { name: 'azure', exact: true })).not.toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: 'azure: add 7 models' })).not.toBeChecked();
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   await expect(opener).toBeFocused();
@@ -176,11 +202,22 @@ test('an import with a changed base URL shows both URLs and copies that provider
   await hostsRegion(page).getByRole('button', { name: /Dev box/u }).click();
   await hostsRegion(page).getByRole('button', { name: 'Import Pi setup from this host…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Import Pi setup from Dev box' });
-  await expect(dialog.getByRole('checkbox', { name: 'hostonly', exact: true })).toBeChecked();
-  const proxy = dialog.getByRole('checkbox', { name: 'Replace this computer’s proxy key' });
+  const hostKey = dialog.getByRole('checkbox', { name: 'hostonly: API key' });
+  await expect(hostKey).toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: 'hostonly: add 1 model' })).toBeChecked();
+  const proxy = dialog.getByRole('checkbox', { name: 'Replace this computer’s proxy models' });
   await expect(proxy).not.toBeChecked();
   await expect(dialog.getByText('API keys will be saved', { exact: false })).toHaveCount(0);
-  await expect(dialog.getByText('Already the same on this computer')).toBeVisible();
+  await expect(dialog.getByText('This computer sets its own with AZURE_OPENAI_BASE_URL. Not copied.', { exact: false })).toBeVisible();
+  // A new provider with its own key needs no confirmation; without its key, its URL does.
+  await expect(dialog.getByRole('group', { name: 'New URL for hostonly' })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Copy 1 API key and 1 model' })).toBeVisible();
+  await hostKey.uncheck();
+  const hostUrls = dialog.getByRole('group', { name: 'New URL for hostonly' });
+  await expect(hostUrls).toContainText('https://hostonly.example/v1');
+  await expect(dialog.getByRole('button', { name: 'Copy', exact: true })).toBeDisabled();
+  await hostKey.check();
+  await expect(hostUrls).toHaveCount(0);
   await proxy.check();
   const urls = dialog.getByRole('group', { name: 'New URL for proxy' });
   await expect(urls).toContainText('https://proxy.example/v1');
@@ -189,10 +226,10 @@ test('an import with a changed base URL shows both URLs and copies that provider
   // Until confirmed, the provider is not counted.
   await expect(dialog.getByRole('button', { name: 'Copy 1 API key and 1 model' })).toBeVisible();
   await urls.getByRole('checkbox', { name: 'Use the new URL for proxy' }).check();
-  await dialog.getByRole('button', { name: 'Copy 2 API keys and 4 models' }).click();
+  await dialog.getByRole('button', { name: 'Copy 1 API key and 4 models' }).click();
   await expect(dialog.getByRole('status', { name: 'Copy result' })).toBeVisible();
   const recorded = await calls(page);
-  expect(recorded.find(([kind]) => kind === 'apply')?.[2]).toEqual({ providers: ['proxy', 'hostonly'], selection: 'skip', confirmedBaseUrls: ['proxy'] });
+  expect(recorded.find(([kind]) => kind === 'apply')?.[2]).toEqual({ providers: ['proxy/models', 'hostonly/key', 'hostonly/models'], selection: 'skip', confirmedBaseUrls: ['proxy'] });
 });
 
 test('a failed copy shows the error and can start over with a new plan', async ({ page }) => {
@@ -200,11 +237,11 @@ test('a failed copy shows the error and can start over with a new plan', async (
   await hostsRegion(page).getByRole('button', { name: /Dev box/u }).click();
   await hostsRegion(page).getByRole('button', { name: 'Copy Pi setup from this computer…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Copy Pi setup to Dev box' });
-  await dialog.getByRole('button', { name: 'Copy 2 API keys and 9 models' }).click();
+  await dialog.getByRole('button', { name: 'Copy 1 API key, 1 base URL and 9 models' }).click();
   await expect(dialog.getByRole('alert')).toHaveText('Railyard could not reach dev-box.');
   await expect(dialog.getByRole('button', { name: 'Close' }).last()).toBeFocused();
   await dialog.getByRole('button', { name: 'Try again' }).click();
-  await expect(dialog.getByRole('checkbox', { name: 'azure', exact: true })).toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: 'azure: add 7 models' })).toBeChecked();
   expect((await calls(page)).filter(([kind]) => kind === 'plan')).toHaveLength(2);
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(dialog).toHaveCount(0);

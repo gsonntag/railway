@@ -85,25 +85,37 @@ declare global {
   }
 
   type PiSetupDirection = 'to_host' | 'from_host';
-  type PiSetupRowStatus = 'will_add' | 'different' | 'same' | 'account' | 'env' | 'other';
+  type PiSetupRowStatus = 'will_add' | 'different' | 'same' | 'account' | 'env' | 'other' | 'extension';
   type PiSetupSelectionMode = 'add' | 'replace' | 'keep' | 'skip';
+  /** A provider's parts, copied separately: its key, its models (models.json) and a base URL set only by an environment variable. */
+  type PiSetupPart = 'key' | 'models' | 'baseUrl';
 
-  /** One provider in a Pi setup copy plan. Never holds a key, token or header value. */
+  /** One part of a provider in a Pi setup copy plan, or one row for a whole provider (part null). Never holds a key, token or header value. */
   interface PiSetupRow {
+    /** `<provider>/<part>`, or the provider for a whole-provider row. */
     id: string;
+    provider: string;
+    part: PiSetupPart | null;
     kind: 'api_key' | 'account' | 'env' | 'command' | 'unknown' | 'none';
     status: PiSetupRowStatus;
-    /** For example "API key and 7 models". */
+    /** For example "7 models" or "API key from AZURE_OPENAI_API_KEY". */
     label: string;
     models: number;
     checkable: boolean;
     checked: boolean;
     destination?: { kind: string; models: number };
     envVars?: string[];
+    /** A base URL part: the variable that sets it, and the URL with any credentials hidden. */
+    envVar?: string;
+    url?: string;
+    /** The destination's own variable when it sets a different base URL. */
+    destEnvVar?: string | null;
     /** The exact command to sign in on the destination. */
     signIn?: string;
     baseUrlChange?: { from: string[]; to: string[]; env: string[] };
     needsConfirmation?: boolean;
+    /** The confirmation isn't needed when the provider's key part is checked too. */
+    unlessKey?: boolean;
   }
 
   interface PiSetupPlan {
@@ -124,7 +136,8 @@ declare global {
     hostId: string;
     agentDirCreated?: boolean;
     providers: { added: string[]; replaced: string[]; kept: string[]; skipped: string[]; held: { provider: string; reason: string }[] };
-    selection: { outcome: 'none' | 'added' | 'replaced' | 'kept' | 'skipped' | 'added_missing'; leftOut: number };
+    /** notDefined: selection entries left out because the destination's Pi won't know those models. */
+    selection: { outcome: 'none' | 'added' | 'replaced' | 'kept' | 'skipped' | 'added_missing'; leftOut: number; notDefined?: string[] };
     files: { models: string; auth: string; settings: string };
     /** Where each changed file's backup is, on the destination. */
     backups: string[];

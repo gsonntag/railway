@@ -11,7 +11,7 @@ const { validNodePath, VERSION_PATTERN: NODE_VERSION_PATTERN } = require('./host
 const { piRecord } = require('./host-pi.cjs');
 const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState, cleanErrorMessage } = require('../relay/protocol.cjs');
 const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-runner.cjs');
-const { agentDir, piModelsCheck } = require('../runner/pi-setup.cjs');
+const { agentDir, piModelsCheck, piModelList } = require('../runner/pi-setup.cjs');
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
 const { validateFix, SETUP_FIXES } = require('./host-assist.cjs');
 const { environmentMessage } = require('./host-maintenance.cjs');
@@ -598,12 +598,15 @@ class HostRegistry {
 
   // direction: 'to_host' (this computer → host) | 'from_host' (host → this computer).
   // Returns a plan with an opaque `token` for applyPiSetupCopy (see electron/pi-setup-copy.cjs).
-  // Checks a merged models.json with this computer's Pi before an import writes it.
-  localModelsCheck() {
+  // This computer's end of a copy: its agent folder, main's environment (for keys and base URLs
+  // set there), and this computer's Pi to check a merged models.json before an import writes it
+  // and to list the models it knows.
+  localCopyEnd() {
     const server = this.local.server;
     const env = server?.env ?? this.env;
     const extraEnv = Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('RAILYARD_FAKE_')));
-    return piModelsCheck(() => findPi(server?.executablePath, buildPath(env.PATH)), { extraEnv });
+    const findPiPath = () => findPi(server?.executablePath, buildPath(env.PATH));
+    return localEnd(this.localAgentDir, { checkModels: piModelsCheck(findPiPath, { extraEnv }), listModels: piModelList(findPiPath, { extraEnv }), env: this.env });
   }
 
   async planPiSetupCopy(hostId, direction) {
@@ -611,10 +614,10 @@ class HostRegistry {
     if (!this.relay) throw new HostError('This copy of Railyard has no relay to install. Rebuild it with npm run build.', 'bundle');
     const { id, label, alias } = host.record;
     const ssh = this.makeSsh(host.sshOptions());
-    return this.copies.plan({ direction, host: { id, label, alias }, ends: { local: localEnd(this.localAgentDir, { checkModels: this.localModelsCheck() }), host: remoteEnd(ssh) } });
+    return this.copies.plan({ direction, host: { id, label, alias }, ends: { local: this.localCopyEnd(), host: remoteEnd(ssh) } });
   }
 
-  // choices: { providers: string[], selection?: 'add'|'replace'|'keep'|'skip', confirmedBaseUrls?: string[] }.
+  // choices: { providers: string[] (row IDs, `<provider>/<part>`), selection?: 'add'|'replace'|'keep'|'skip', confirmedBaseUrls?: string[] }.
   // Applies the copy, then checks Pi again where it landed: a host is reconnected (or
   // re-verified over its open connection) so verifyPi runs; this computer drops its model
   // catalog and inspects Pi again.

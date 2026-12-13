@@ -46,13 +46,14 @@ let app;
 const azureError = 'Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.';
 let consoleOutput = '';
 // H2: a stand-in for nodejs.org/dist, so a host without Node.js gets a tiny fixture "Node.js".
-const { makeNodeDist, makePiDist } = createRequire(import.meta.url)('../tests/ssh-helpers.cjs');
+const { makeNodeDist, makePiDist, withoutProviderEnv } = createRequire(import.meta.url)('../tests/ssh-helpers.cjs');
 const nodeDist = makeNodeDist(join(root, 'node-dist'));
 // H3: a stand-in for Pi's release, so a host without Pi gets a tiny fixture "Pi" from npm ci, offline.
 const piDist = makePiDist(join(root, 'pi-dist'));
 
 const baseEnv = {
-  ...process.env,
+  // Never this machine's own provider keys: a Pi setup copy would read them.
+  ...withoutProviderEnv(process.env),
   PATH: `${bin}:${process.env.PATH}`,
   RAILYARD_PI_PATH: localPi,
   RAILYARD_FAKE_SSH_ROOT: root,
@@ -555,7 +556,7 @@ try {
     test: { type: 'api_key', key: MARKER },
     mistral: { type: 'api_key', key: `${MARKER}-local-mistral` },
     'openai-codex': { type: 'oauth', access: `${MARKER}-access`, refresh: REFRESH, expires: 9_999_999_999_999 },
-    envkey: { type: 'api_key', key: '$ENVKEY_API_KEY' },
+    groq: { type: 'api_key', key: '$GROQ_API_KEY' },
   });
   await writeJson(localAgent, 'models.json', { providers: { azure: {
     baseUrl: 'https://azure.example/v1', api: 'openai-completions', apiKey: `${MARKER}-azure`,
@@ -604,16 +605,19 @@ try {
   await page.keyboard.press('Enter');
   await expect(copyDialog.getByRole('list', { name: 'What to copy' })).toBeVisible({ timeout: 20_000 });
 
-  // Criterion 2: missing providers start checked, different ones unchecked; others have no checkbox.
-  await expect(copyDialog.getByRole('checkbox', { name: 'test', exact: true })).toBeChecked();
-  const azure = copyDialog.getByRole('checkbox', { name: 'azure', exact: true });
+  // Criterion 2: missing parts start checked, different ones unchecked; others have no checkbox.
+  // A provider's key and its models are separate rows.
+  await expect(copyDialog.getByRole('checkbox', { name: 'test: API key' })).toBeChecked();
+  const azure = copyDialog.getByRole('checkbox', { name: 'azure: API key' });
+  const azureModels = copyDialog.getByRole('checkbox', { name: 'azure: add 1 model' });
   await expect(azure).toBeChecked();
+  await expect(azureModels).toBeChecked();
   await expect(copyDialog.getByRole('checkbox', { name: 'Replace Fresh box’s mistral key' })).not.toBeChecked();
   await expect(copyDialog.getByRole('checkbox', { name: 'Add missing models' })).toBeChecked();
-  await expect(copyDialog.getByRole('checkbox')).toHaveCount(5);
+  await expect(copyDialog.getByRole('checkbox')).toHaveCount(6);
   await expect(copyDialog.getByText('ssh -t dev@nosignin-pi pi auth login openai-codex', { exact: true })).toBeVisible();
   await expect(copyDialog.getByRole('button', { name: 'Copy the sign-in command for openai-codex' })).toBeVisible();
-  await expect(copyDialog.getByText('Key from ENVKEY_API_KEY. Set it on Fresh box.')).toBeVisible();
+  await expect(copyDialog.getByText('Key from GROQ_API_KEY. Set it on Fresh box.')).toBeVisible();
   await expect(copyDialog.getByText('API keys will be saved in Pi’s folder on Fresh box. Anyone who can sign in as you there can read them.')).toBeVisible();
   await expect(copyDialog.getByRole('button', { name: 'Copy 2 API keys and 1 model' })).toBeEnabled();
   await assertNoSecrets('copy plan');
@@ -623,10 +627,12 @@ try {
   await expect(copyDialog.getByRole('button', { name: /^Copy 2 API keys/u })).toBeInViewport();
   await page.screenshot({ path: join(repo, 'review', `pi-setup-850x560-${platform}.png`), caret: 'hide' });
 
-  // Keyboard only: uncheck Azure with Space, then copy with Enter.
-  await azure.focus();
-  await page.keyboard.press('Space');
-  await expect(azure).not.toBeChecked();
+  // Keyboard only: uncheck Azure's key and models with Space, then copy with Enter.
+  for (const box of [azure, azureModels]) {
+    await box.focus();
+    await page.keyboard.press('Space');
+    await expect(box).not.toBeChecked();
+  }
   const copyButton = copyDialog.getByRole('button', { name: 'Copy 1 API key' });
   await copyButton.focus();
   await page.keyboard.press('Enter');
@@ -674,7 +680,8 @@ try {
   await hostsRegion.getByRole('button', { name: 'Import Pi setup from this host…' }).click();
   const importDialog = page.getByRole('dialog', { name: 'Import Pi setup from Fresh box' });
   await expect(importDialog.getByRole('list', { name: 'What to copy' })).toBeVisible({ timeout: 20_000 });
-  await expect(importDialog.getByRole('checkbox', { name: 'hostonly', exact: true })).toBeChecked();
+  await expect(importDialog.getByRole('checkbox', { name: 'hostonly: API key' })).toBeChecked();
+  await expect(importDialog.getByRole('checkbox', { name: 'hostonly: add 1 model' })).toBeChecked();
   await expect(importDialog.getByRole('checkbox', { name: 'Replace this computer’s mistral key' })).not.toBeChecked();
   await expect(importDialog.getByText('Already the same on this computer')).toBeVisible();
   await expect(importDialog.getByText('API keys will be saved', { exact: false })).toHaveCount(0);

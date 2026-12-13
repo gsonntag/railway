@@ -115,26 +115,28 @@ A new host's Pi often has no API keys or models yet. Railyard can copy your Pi s
 
 **What is copied.** Three things from Pi's agent folder (`~/.pi/agent`, or `$PI_CODING_AGENT_DIR` when set):
 
-- API keys in `auth.json`.
-- Custom providers in `models.json`.
-- The model selection in `settings.json` (`enabledModels`, and the default provider, model and thinking level).
+- API keys in `auth.json`, a `models.json` `apiKey`, or a built-in provider's environment variable such as `AZURE_OPENAI_API_KEY`. A copied key is always written to the destination's `auth.json`.
+- Custom providers and models in `models.json`.
+- A base URL that only an environment variable sets on the source, such as `AZURE_OPENAI_BASE_URL`. It is written as the provider's `baseUrl` in the destination's `models.json`. That URL is the only environment value that leaves its machine.
+- The model selection in `settings.json` (`enabledModels`, and the default provider, model and thinking level). Models the destination's Pi won't know after the copy are left out, and the result names them.
 
 Nothing else moves: no sessions, extensions, skills or other settings.
 
 **What is not copied, and why.**
 
 - **Account sign-ins** (OAuth tokens). Providers often rotate refresh tokens, so a copied sign-in can sign one of the two machines out. For each one, Railyard shows the command to sign in on the destination, for example `ssh -t <host> pi auth login <provider>`, with a Copy button.
-- **Keys from environment variables**, such as `OPENAI_API_KEY`, or a `models.json` key that names one. Railyard names the variable. Set it on the destination.
+- **Keys from environment variables that aren't set**, such as a `models.json` key that names a variable this machine doesn't have. Railyard names the variable. Set it on the destination.
+- **Providers that only a Pi extension provides**, such as `claude-bridge`. Railyard runs Pi without extensions, so they show as "Needs a Pi extension, not copied".
 - **`!command` keys**, which run a command to get the key. The command may not exist or work on the other machine. Imports that contain one are refused.
 
-**You choose what moves.** Railyard never copies on its own, also not on connect or reconnect. The dialog lists one row per provider:
+**You choose what moves.** Railyard never copies on its own, also not on connect or reconnect. The dialog lists each provider's parts as separate rows: its key, its models, and a base URL from an environment variable.
 
-- A provider missing on the destination starts checked. Uncheck it to leave out its key, its provider definition and its models.
-- A provider that differs on the destination starts unchecked, labeled "Replace <host>'s <provider> key". It is left unchanged unless you tick it.
-- A provider that is already the same has no checkbox.
+- A part missing on the destination starts checked, for example "azure: add 7 models" or "azure: API key". Uncheck it to leave out only that part.
+- A part that differs on the destination starts unchecked, labeled "Replace <host>'s azure key" or "Replace <host>'s azure models". It is left unchanged unless you tick it.
+- A part that is already the same has no checkbox.
 - The model selection has its own row: "Add missing models", and "Replace the whole selection" when the destination's selection differs.
 
-The Copy button says what will move, for example "Copy 2 API keys and 9 models". Unchecking a provider only leaves it out of this copy. It doesn't remove anything already on the destination. When importing, a provider whose `baseUrl` would change shows both URLs and is copied only after you confirm the new one, because a changed URL would send this computer's key somewhere else. After a copy, Railyard checks Pi on the destination again. A host's relay stops its idle Pi processes so the next prompt uses the new setup. Running turns are left alone.
+The Copy button says what will move, for example "Copy 2 API keys and 9 models". Unchecking a part only leaves it out of this copy. It doesn't remove anything already on the destination. When importing, a provider whose `baseUrl` would change shows both URLs and is copied only after you confirm the new one, because a changed URL would send this computer's key somewhere else. After a copy, Railyard checks Pi on the destination again. A host's relay stops its idle Pi processes so the next prompt uses the new setup. Running turns are left alone.
 
 **Backups.** Before changing a file, Railyard saves a copy next to it as `<file>.railyard-backup-<UTC timestamp>`, for example `auth.json.railyard-backup-20261213T101500123Z`. Backups are readable only by you (0600), and the newest three per file are kept. A file that didn't exist before gets no backup. The result lists the backups it made. To restore one, stop Pi and any Railyard session that uses this Pi folder, then copy the backup over the file:
 

@@ -18,7 +18,10 @@ const KINDS = new Set(['api_key', 'account', 'env', 'command', 'unknown', 'none'
 const FILE_STATUSES = new Set(['ok', 'missing', 'unreadable', 'too_large', 'malformed', 'invalid']);
 const SETUP_STATUSES = new Set(['ok', 'empty', 'missing', 'unreadable', 'not_a_directory']);
 const SELECTION_MODES = new Set(['add', 'replace', 'keep', 'skip']);
-const LEFT_OUT_REASONS = new Set(['account', 'env', 'command', 'unknown', 'missing', 'invalid_id', 'confirm_base_url']);
+const LEFT_OUT_REASONS = new Set(['account', 'env', 'command', 'unknown', 'missing', 'invalid_id', 'confirm_base_url', 'extension']);
+const KEY_SOURCES = new Set(['auth', 'models', 'env']);
+const DEFINITION_KINDS = new Set(['literal', 'env', 'command', 'unknown', 'account']);
+const PARTS = ['key', 'models', 'baseUrl'];
 const SELECTION_OUTCOMES = new Set(['none', 'added', 'replaced', 'kept', 'skipped', 'added_missing']);
 const ENV_NAME = /^[A-Z][A-Z0-9_]{0,63}$/u;
 const FINGERPRINT = /^[0-9a-f]{64}$/u;
@@ -46,11 +49,33 @@ function checkSummary(value) {
   const seen = new Set();
   const providers = value.providers.map((provider) => {
     if (!isObject(provider) || typeof provider.id !== 'string' || !PROVIDER_ID.test(provider.id) || seen.has(provider.id)
-      || !KINDS.has(provider.kind) || typeof provider.custom !== 'boolean' || !count(provider.models)
-      || typeof provider.fingerprint !== 'string' || !FINGERPRINT.test(provider.fingerprint)) throw invalid('Pi setup summary');
+      || !KINDS.has(provider.kind) || typeof provider.custom !== 'boolean' || !count(provider.models) || typeof provider.extension !== 'boolean'
+      || typeof provider.fingerprint !== 'string' || !FINGERPRINT.test(provider.fingerprint)
+      || !(provider.key === null || (typeof provider.key === 'string' && FINGERPRINT.test(provider.key)))
+      || !(provider.definition === null || (isObject(provider.definition) && DEFINITION_KINDS.has(provider.definition.kind) && count(provider.definition.models)
+        && typeof provider.definition.fingerprint === 'string' && FINGERPRINT.test(provider.definition.fingerprint)))
+      || !(provider.baseUrl === null || (isObject(provider.baseUrl) && (provider.baseUrl.source === 'env' || provider.baseUrl.source === 'models')
+        && typeof provider.baseUrl.fingerprint === 'string' && FINGERPRINT.test(provider.baseUrl.fingerprint)))) throw invalid('Pi setup summary');
     seen.add(provider.id);
     const envVars = Array.isArray(provider.envVars) ? provider.envVars.filter((name) => typeof name === 'string' && ENV_NAME.test(name)).slice(0, 20) : undefined;
-    return { id: provider.id, kind: provider.kind, custom: provider.custom, models: provider.models, fingerprint: provider.fingerprint, ...(envVars ? { envVars } : {}) };
+    // A base URL from the environment is offered only when it is a plain http(s) URL and its
+    // variable has a plain name; anything else is shown as "set there".
+    let baseUrl = null;
+    if (provider.baseUrl) {
+      const { source, envVar, url, alsoModels, fingerprint } = provider.baseUrl;
+      baseUrl = { source, fingerprint };
+      if (source === 'env') {
+        baseUrl.envVar = typeof envVar === 'string' && ENV_NAME.test(envVar) ? envVar : null;
+        baseUrl.url = text(url, 2048) && /^https?:\/\//u.test(url) ? url : null;
+        baseUrl.alsoModels = alsoModels === true;
+      }
+    }
+    return {
+      id: provider.id, kind: provider.kind, keySource: KEY_SOURCES.has(provider.keySource) ? provider.keySource : null, custom: provider.custom,
+      models: provider.models, extension: provider.extension, fingerprint: provider.fingerprint, key: provider.key,
+      definition: provider.definition ? { kind: provider.definition.kind, models: provider.definition.models, fingerprint: provider.definition.fingerprint } : null,
+      baseUrl, ...(envVars ? { envVars } : {}),
+    };
   });
   const selection = value.selection;
   if (!isObject(selection) || typeof selection.fingerprint !== 'string' || !FINGERPRINT.test(selection.fingerprint)) throw invalid('Pi setup summary');
@@ -90,6 +115,7 @@ function checkApplyResult(value) {
     || !Array.isArray(providers.held) || providers.held.length > 1000
     || !providers.held.every((entry) => isObject(entry) && typeof entry.provider === 'string' && PROVIDER_ID.test(entry.provider) && entry.reason === 'confirm_base_url')
     || !isObject(value.selection) || !SELECTION_OUTCOMES.has(value.selection.outcome) || !count(value.selection.leftOut)
+    || !(value.selection.notDefined === undefined || (Array.isArray(value.selection.notDefined) && value.selection.notDefined.length <= 1000 && value.selection.notDefined.every((item) => text(item))))
     || !isObject(value.files) || !['models', 'auth', 'settings'].every((name) => value.files[name] === 'written' || value.files[name] === 'unchanged')
     || !Array.isArray(value.backups) || value.backups.length > 10 || !value.backups.every((path) => text(path, 4096))) throw invalid('Pi setup result');
   return {
@@ -98,7 +124,7 @@ function checkApplyResult(value) {
       added: [...providers.added], replaced: [...providers.replaced], kept: [...providers.kept], skipped: [...providers.skipped],
       held: providers.held.map(({ provider, reason }) => ({ provider, reason })),
     },
-    selection: { outcome: value.selection.outcome, leftOut: value.selection.leftOut },
+    selection: { outcome: value.selection.outcome, leftOut: value.selection.leftOut, notDefined: [...(value.selection.notDefined ?? [])] },
     files: { models: value.files.models, auth: value.files.auth, settings: value.files.settings },
     backups: [...value.backups],
   };
@@ -112,18 +138,20 @@ function checkApplyReply(value) {
 // ---- The two ends of a copy -----------------------------------------------------------
 
 // This computer's Pi agent folder. An import is checked as untrusted before it is applied.
-// checkModels: piSetup.piModelsCheck(...) for this computer's Pi, or null.
-function localEnd(dir, { checkModels = null } = {}) {
+// checkModels, listModels: piSetup.piModelsCheck(...) and piSetup.piModelList(...) for this
+// computer's Pi, or null. env: main's environment, for keys and base URLs set there.
+function localEnd(dir, { checkModels = null, listModels = null, env = {} } = {}) {
+  const catalog = listModels ? (providers) => listModels(null, providers) : null;
   return {
     kind: 'local',
-    summary: (nonce) => piSetup.summary(dir, nonce),
-    export: (choices) => piSetup.exportItems(dir, choices),
+    summary: (nonce) => piSetup.summary(dir, nonce, { env, catalog }),
+    export: (choices) => piSetup.exportItems(dir, choices, { env, catalog }),
     checkImport: (items) => piSetup.checkImport(dir, items),
     async apply(items, decisions) {
       const checked = await piSetup.checkImport(dir, items);
       if (!checked.ok) throw new CopyError(checked.error, 'refused');
       try {
-        return { result: await piSetup.apply(dir, checked.items, decisions, { checkModels }), reloaded: false };
+        return { result: await piSetup.apply(dir, checked.items, decisions, { checkModels, listModels }), reloaded: false };
       } catch (error) {
         throw new CopyError(error.message, 'apply_failed');
       }
@@ -143,13 +171,7 @@ function remoteEnd(ssh) {
 
 // ---- The plan ---------------------------------------------------------------------------
 
-const COPYABLE = (provider) => provider.kind === 'api_key' || (provider.kind === 'none' && provider.custom);
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
-
-function providerLabel(provider) {
-  const what = { api_key: 'API key', account: 'Account sign-in', env: 'Key from an environment variable', command: 'Key from a command', unknown: 'Not copied (unknown type)', none: 'Custom provider' }[provider.kind];
-  return provider.models ? `${what} and ${plural(provider.models, 'model')}` : what;
-}
 
 function selectionPlan(source, destination) {
   const has = (selection) => selection.enabledModels !== null || Boolean(selection.defaultProvider || selection.defaultModel || selection.defaultThinkingLevel);
@@ -172,32 +194,97 @@ function displayUrl(url) {
   return `${parsed.protocol}//${hidden ? '…@' : ''}${parsed.host}${parsed.pathname}${tail}`;
 }
 
-// One row per source provider. `checkable` rows are copied when checked; the others are shown only.
-function providerRows(source, destination, { direction, alias, baseUrlChanges }) {
+const shownChange = (change) => ({
+  from: change.from.filter((url) => text(url, 2048)).map(displayUrl),
+  to: change.to.filter((url) => text(url, 2048)).map(displayUrl),
+  env: change.env.filter((name) => ENV_NAME.test(name)),
+});
+
+// The rows of one part. A part that is missing on the destination starts checked; one that
+// differs starts unchecked (checking it replaces the destination's); one that is the same, or
+// can't be copied, has no checkbox.
+function partRow(provider, part, status, label, extra = {}) {
+  const checkable = status === 'will_add' || status === 'different';
+  return { id: `${provider.id}/${part}`, provider: provider.id, part, kind: provider.kind, status, label, models: 0, checkable, checked: status === 'will_add', ...extra };
+}
+
+// Rows for each source provider, one per part: its key, its definition (models.json) and a base
+// URL that only an environment variable sets. Account sign-ins and providers only a Pi extension
+// provides get one row without a checkbox. `changes`: { keyOnly, noKey, full } maps of provider
+// → base URL change (imports only).
+function providerRows(source, destination, { direction, alias, changes = {} }) {
   const destById = new Map(destination.providers.map((provider) => [provider.id, provider]));
-  const changes = new Map(baseUrlChanges.map((change) => [change.provider, change]));
-  return source.providers.map((provider) => {
+  const rows = [];
+  for (const provider of source.providers) {
     const dest = destById.get(provider.id);
-    let status;
-    if (provider.kind === 'account') status = 'account';
-    else if (provider.kind === 'env') status = 'env';
-    else if (!COPYABLE(provider)) status = 'other';
-    else if (!dest) status = 'will_add';
-    else status = dest.fingerprint === provider.fingerprint ? 'same' : 'different';
-    const row = {
-      id: provider.id, kind: provider.kind, status, label: providerLabel(provider), models: provider.models,
-      checkable: status === 'will_add' || status === 'different', checked: status === 'will_add',
-    };
-    if (dest) row.destination = { kind: dest.kind, models: dest.models };
-    if (status === 'env') row.envVars = provider.envVars ?? [];
-    if (status === 'account') row.signIn = direction === 'to_host' ? `ssh -t ${alias} pi auth login ${provider.id}` : `pi auth login ${provider.id}`;
-    const change = changes.get(provider.id);
-    if (row.checkable && change) {
-      row.baseUrlChange = { from: change.from.filter((url) => text(url, 2048)).map(displayUrl), to: change.to.filter((url) => text(url, 2048)).map(displayUrl), env: change.env.filter((name) => ENV_NAME.test(name)) };
-      row.needsConfirmation = true;
+    const destination = dest ? { kind: dest.kind, models: dest.definition ? dest.definition.models : 0 } : undefined;
+    const base = { id: provider.id, provider: provider.id, part: null, kind: provider.kind, models: 0, checkable: false, checked: false, ...(destination ? { destination } : {}) };
+    if (provider.extension) {
+      rows.push({ ...base, status: 'extension', label: 'Needs a Pi extension, not copied' });
+      continue;
     }
-    return row;
-  });
+    const providerRows = [];
+    // The key.
+    if (provider.kind === 'account') {
+      providerRows.push({ ...base, status: 'account', label: 'Account sign-in',
+        signIn: direction === 'to_host' ? `ssh -t ${alias} pi auth login ${provider.id}` : `pi auth login ${provider.id}` });
+    } else if (provider.key) {
+      const label = provider.keySource === 'env' && provider.envVars?.length ? `API key from ${provider.envVars[0]}` : 'API key';
+      const destHasKey = dest && dest.kind !== 'none';
+      const status = !destHasKey ? 'will_add' : dest.key === provider.key ? 'same' : 'different';
+      // An account sign-in on the destination is never overwritten by a key.
+      if (status === 'different' && dest.kind === 'account') {
+        providerRows.push({ ...base, id: `${provider.id}/key`, part: 'key', status: 'other', label: `${label}; the destination is signed in with an account` });
+      } else providerRows.push(partRow(provider, 'key', status, label, { ...(destination ? { destination } : {}), ...(provider.keySource === 'env' && provider.envVars ? { envVars: provider.envVars } : {}) }));
+    } else if (provider.kind === 'env') {
+      providerRows.push({ ...base, id: `${provider.id}/key`, part: 'key', status: 'env', label: 'Key from an environment variable', envVars: provider.envVars ?? [] });
+    } else if (provider.kind === 'command' || provider.kind === 'unknown') {
+      providerRows.push({ ...base, id: `${provider.id}/key`, part: 'key', status: 'other', label: provider.kind === 'command' ? 'Key from a command' : 'Key of an unknown type' });
+    }
+    // The definition.
+    if (provider.definition) {
+      const models = provider.definition.models;
+      const label = models ? plural(models, 'model') : 'Custom provider settings';
+      if (provider.definition.kind === 'literal') {
+        const status = !dest?.definition ? 'will_add' : dest.definition.fingerprint === provider.definition.fingerprint ? 'same' : 'different';
+        providerRows.push(partRow(provider, 'models', status, label, { models, ...(destination ? { destination } : {}) }));
+      } else if (provider.definition.kind !== 'account') {
+        providerRows.push({ ...base, id: `${provider.id}/models`, part: 'models', models, status: 'other',
+          label: `${label}, with headers from ${provider.definition.kind === 'env' ? 'environment variables' : provider.definition.kind === 'command' ? 'a command' : 'an unknown type'}` });
+      }
+    }
+    // A base URL only an environment variable sets: it would be lost on the destination.
+    const url = provider.baseUrl;
+    if (url && url.source === 'env' && !url.alsoModels && url.url && url.envVar) {
+      const destUrl = dest?.baseUrl;
+      const label = `${displayUrl(url.url)}`;
+      const extra = { envVar: url.envVar, url: displayUrl(url.url), ...(destination ? { destination } : {}) };
+      if (destUrl && destUrl.source === 'env' && destUrl.fingerprint !== url.fingerprint) {
+        providerRows.push({ ...base, id: `${provider.id}/baseUrl`, part: 'baseUrl', status: 'other', label, ...extra, destEnvVar: destUrl.envVar ?? null });
+      } else {
+        const status = !destUrl ? 'will_add' : destUrl.fingerprint === url.fingerprint ? 'same' : 'different';
+        providerRows.push(partRow(provider, 'baseUrl', status, label, extra));
+      }
+    }
+    // An import that would send requests somewhere new needs its own confirmation.
+    for (const row of providerRows) {
+      if (!row.checkable) continue;
+      const change = row.part === 'key' ? changes.keyOnly?.get(provider.id) : changes.noKey?.get(provider.id);
+      if (!change) continue;
+      row.baseUrlChange = shownChange(change);
+      row.needsConfirmation = true;
+      // A provider that is new here and brings its own key is exempt: only that key can be sent.
+      if (row.part !== 'key' && !changes.full?.get(provider.id)) row.unlessKey = true;
+    }
+    rows.push(...providerRows);
+  }
+  return rows;
+}
+
+// Whether the checked rows of one provider need its base URL change confirmed.
+function needsConfirming(rows, checked) {
+  const keyChecked = rows.some((row) => row.part === 'key' && checked.has(row.id));
+  return rows.some((row) => checked.has(row.id) && row.needsConfirmation && !(row.unlessKey && keyChecked));
 }
 
 class PiSetupCopies {
@@ -213,23 +300,32 @@ class PiSetupCopies {
     const [source, destination] = direction === 'to_host' ? [ends.local, ends.host] : [ends.host, ends.local];
     const nonce = randomBytes(32).toString('hex');
     const [sourceSummary, destinationSummary] = await Promise.all([source.summary(nonce), destination.summary(nonce)]);
-    let baseUrlChanges = [];
+    const changes = {};
     if (direction === 'from_host') {
-      // Which imported providers would send this computer's requests to a new URL. The export
-      // is checked and dropped right away; apply() exports again.
-      const candidates = sourceSummary.providers.filter(COPYABLE).map((provider) => provider.id);
+      // Which imported parts would send this computer's requests to a new URL. The export is
+      // checked and dropped right away; apply() exports again. Each provider is checked with
+      // only its key, without its key, and whole (a new provider with its own key is exempt).
+      const candidates = sourceSummary.providers.filter((provider) => !provider.extension).map((provider) => provider.id);
       const exported = await source.export({ providers: candidates, selection: false });
-      const checked = await ends.local.checkImport(exported.items);
-      if (!checked.ok) throw new CopyError(`${host.label}'s Pi setup can't be imported. ${checked.error}`, 'refused');
-      baseUrlChanges = checked.baseUrlChanges;
+      const items = isObject(exported.items) ? exported.items : {};
+      const all = isObject(items.providers) ? items.providers : {};
+      const variant = (pick) => ({ ...items, providers: Object.fromEntries(Object.entries(all).map(([id, item]) => [id, pick(item)]).filter(([, item]) => item && Object.keys(item).length)) });
+      for (const [name, pick] of [['full', (item) => item], ['keyOnly', (item) => (item?.auth ? { auth: item.auth } : null)], ['noKey', (item) => (item?.models ? { models: item.models } : null)]]) {
+        const checked = await ends.local.checkImport(variant(pick));
+        if (!checked.ok) throw new CopyError(`${host.label}'s Pi setup can't be imported. ${checked.error}`, 'refused');
+        changes[name] = new Map(checked.baseUrlChanges.map((change) => [change.provider, change]));
+      }
     }
-    const rows = providerRows(sourceSummary, destinationSummary, { direction, alias: host.alias, baseUrlChanges });
+    const rows = providerRows(sourceSummary, destinationSummary, { direction, alias: host.alias, changes });
     const selection = selectionPlan(sourceSummary.selection, destinationSummary.selection);
     const token = randomBytes(24).toString('base64url');
     const expiresAt = Date.now() + this.ttlMs;
     const timer = setTimeout(() => this.plans.delete(token), this.ttlMs);
     timer.unref?.();
-    this.plans.set(token, { hostId: host.id, direction, rows, selection, timer, ends });
+    // Providers the destination already has (not only through an extension): the copied
+    // selection keeps their entries even when none of their parts is copied.
+    const destinationHas = destinationSummary.providers.filter((provider) => !provider.extension).map((provider) => provider.id);
+    this.plans.set(token, { hostId: host.id, direction, rows, selection, timer, ends, destinationHas });
     return {
       token, direction, hostId: host.id, hostLabel: host.label, expiresAt,
       source: { status: sourceSummary.status, files: sourceSummary.files, skippedProviders: sourceSummary.skippedProviders },
@@ -246,9 +342,10 @@ class PiSetupCopies {
     return { cancelled: true };
   }
 
-  // choices: { providers: string[] (checked rows), selection?: 'add'|'replace'|'keep'|'skip',
-  // confirmedBaseUrls?: string[] (rows whose base URL change the user confirmed) }.
-  // The token is used up whether or not the copy succeeds. Returns the secret-free result.
+  // choices: { providers: string[] (the checked rows' IDs, `<provider>/<part>`),
+  // selection?: 'add'|'replace'|'keep'|'skip', confirmedBaseUrls?: string[] (providers whose base
+  // URL change the user confirmed) }. The token is used up whether or not the copy succeeds.
+  // Returns the secret-free result.
   async apply(token, choices) {
     const plan = typeof token === 'string' ? this.plans.get(token) : undefined;
     if (!plan) throw new CopyError('This copy has expired. Start it again.', 'expired');
@@ -257,37 +354,52 @@ class PiSetupCopies {
     const { providers: checkedIds, selection: selectionMode = plan.selection.defaultDecision, confirmedBaseUrls = [] } = isObject(choices) ? choices : {};
     if (!Array.isArray(checkedIds) || !Array.isArray(confirmedBaseUrls) || !SELECTION_MODES.has(selectionMode)) throw new CopyError('Invalid copy choices.', 'invalid_request');
     const rows = new Map(plan.rows.map((row) => [row.id, row]));
-    for (const id of [...checkedIds, ...confirmedBaseUrls]) {
-      if (typeof id !== 'string' || !rows.get(id)?.checkable) throw new CopyError('Only providers the plan offers can be copied.', 'invalid_request');
+    for (const id of checkedIds) {
+      if (typeof id !== 'string' || !rows.get(id)?.checkable) throw new CopyError('Only parts the plan offers can be copied.', 'invalid_request');
     }
+    const offered = new Set(plan.rows.filter((row) => row.checkable).map((row) => row.provider));
+    for (const id of confirmedBaseUrls) if (typeof id !== 'string' || !offered.has(id)) throw new CopyError('Only providers the plan offers can be copied.', 'invalid_request');
+    const checked = new Set(checkedIds);
     const confirmed = new Set(confirmedBaseUrls);
+    const byProvider = new Map();
+    for (const row of plan.rows) if (checked.has(row.id)) byProvider.set(row.provider, [...(byProvider.get(row.provider) ?? []), row]);
     // A provider whose base URL change wasn't confirmed is not copied at all (even when new).
-    const held = [...new Set(checkedIds)].filter((id) => rows.get(id).needsConfirmation && !confirmed.has(id));
-    const chosen = [...new Set(checkedIds)].filter((id) => !held.includes(id));
+    const held = [...byProvider.keys()].filter((id) => needsConfirming(plan.rows.filter((row) => row.provider === id), checked) && !confirmed.has(id));
+    const chosen = [...byProvider.keys()].filter((id) => !held.includes(id));
+    const parts = Object.fromEntries(chosen.map((id) => [id, byProvider.get(id).map((row) => row.part)]));
     const [source, destination] = plan.direction === 'to_host' ? [plan.ends.local, plan.ends.host] : [plan.ends.host, plan.ends.local];
     this.busy.add(plan.hostId);
     try {
       // The selection keeps the chosen providers and those the destination already has (the
       // destination drops any it can't use); an unchecked new provider stays out.
-      const alsoSelect = plan.rows.filter((row) => row.destination && !chosen.includes(row.id)).map((row) => row.id);
-      const exported = await source.export({ providers: chosen, selection: selectionMode !== 'skip', alsoSelect });
+      const alsoSelect = plan.destinationHas.filter((id) => !chosen.includes(id));
+      const exported = await source.export({ providers: chosen, parts, selection: selectionMode !== 'skip', alsoSelect });
       const leftOut = checkLeftOut(exported.leftOut);
+      const replace = (id, part) => (byProvider.get(id).some((row) => row.status === 'different' && (part === 'key' ? row.part === 'key' : row.part !== 'key')) ? 'replace' : 'keep');
       const decisions = {
-        providers: Object.fromEntries(chosen.filter((id) => rows.get(id).status === 'different').map((id) => [id, 'replace'])),
+        providers: Object.fromEntries(chosen.map((id) => [id, { key: replace(id, 'key'), models: replace(id, 'models') }])),
         selection: selectionMode === 'skip' ? 'keep' : selectionMode,
         // Copying to a host sends this computer's own provider settings, which the user chose
         // to replace; an import needs each base URL change confirmed in the plan.
         confirmedBaseUrls: plan.direction === 'to_host' ? chosen : chosen.filter((id) => confirmed.has(id)),
       };
-      // The source may not be honest (an import): only providers the user chose go on, and
-      // a skipped selection never does, whatever the export holds.
+      // The source may not be honest (an import): only the parts the user chose go on, and a
+      // skipped selection never does, whatever the export holds.
       const items = isObject(exported.items) ? exported.items : {};
       const providers = isObject(items.providers) ? items.providers : {};
-      const scoped = {
-        ...items,
-        providers: Object.fromEntries(chosen.filter((id) => Object.prototype.hasOwnProperty.call(providers, id)).map((id) => [id, providers[id]])),
-        selection: selectionMode === 'skip' ? null : items.selection ?? null,
-      };
+      const scopedProviders = {};
+      for (const id of chosen) {
+        const item = Object.prototype.hasOwnProperty.call(providers, id) && isObject(providers[id]) ? providers[id] : {};
+        const scoped = {};
+        if (parts[id].includes('key') && item.auth !== undefined) scoped.auth = item.auth;
+        if (isObject(item.models)) {
+          const fields = Object.entries(item.models).filter(([field]) => (field === 'baseUrl' ? parts[id].includes('models') || parts[id].includes('baseUrl')
+            : field !== 'apiKey' && parts[id].includes('models')));
+          if (fields.length) scoped.models = Object.fromEntries(fields);
+        }
+        if (Object.keys(scoped).length) scopedProviders[id] = scoped;
+      }
+      const scoped = { ...items, providers: scopedProviders, selection: selectionMode === 'skip' ? null : items.selection ?? null };
       // The items leave this function only through destination.apply(); nothing keeps them.
       const applied = await destination.apply(scoped, decisions);
       exported.items = null;
@@ -300,4 +412,4 @@ class PiSetupCopies {
   }
 }
 
-module.exports = { PiSetupCopies, localEnd, remoteEnd, checkSummary, checkExport, checkApplyResult, checkApplyReply, providerRows, selectionPlan, CopyError, PLAN_TTL_MS };
+module.exports = { PiSetupCopies, localEnd, remoteEnd, checkSummary, checkExport, checkApplyResult, checkApplyReply, providerRows, needsConfirming, selectionPlan, displayUrl, CopyError, PLAN_TTL_MS, PARTS };

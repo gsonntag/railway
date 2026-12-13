@@ -32,6 +32,24 @@ async function waitFor(check, timeout = 10_000, message = 'Timed out.') {
   }
 }
 
+const AZURE_MODELS = ['grok-4.7', 'kimi-k3.1-pro', 'gpt-6.2-astra', 'gpt-6.2-astra-mini', 'deepseek-v4', 'llama-5', 'phi-6'].map((id) => ({ id }));
+
+// The fake Pi as an executable file, for piModelList (it lists like Pi: built-ins with a key, plus models.json).
+function fakePiFile(t) {
+  const dir = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-fake-pi-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'pi');
+  fs.copyFileSync(FAKE_PI, path);
+  fs.chmodSync(path, 0o755);
+  return path;
+}
+const piEnd = (t, dir, env = {}) => {
+  const { piModelList } = require('../runner/pi-setup.cjs');
+  const pi = fakePiFile(t);
+  return localEnd(dir, { env, listModels: piModelList(async () => pi) });
+};
+const statuses = (plan) => Object.fromEntries(plan.providers.map((row) => [row.id, [row.status, row.checked]]));
+
 const writeJson = (dir, name, value) => {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(join(dir, name), `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
@@ -45,7 +63,7 @@ function writeMarkedSetup(dir, { customProvider = 'azure' } = {}) {
   writeJson(dir, 'auth.json', {
     test: { type: 'api_key', key: MARKER },
     'openai-codex': { type: 'oauth', access: `${MARKER}-access`, refresh: REFRESH, expires: 9_999_999_999_999 },
-    envkey: { type: 'api_key', key: '$ENVKEY_API_KEY' },
+    groq: { type: 'api_key', key: '$GROQ_API_KEY' },
   });
   writeJson(dir, 'models.json', {
     providers: {
@@ -67,6 +85,8 @@ async function setup(t, { env = {}, local = {} } = {}) {
   const store = new SessionStore({ dir: join(userData, 'sessions') });
   store.load();
   const events = [];
+  // This computer's Pi is the fake one unless a test says otherwise (local.pi: null).
+  if (local.pi === undefined) local = { ...local, pi: FAKE_PI };
   let localPi = join(fixture.root, 'no-local-pi');
   if (local.pi) {
     localPi = join(fixture.root, 'local-pi');
@@ -129,18 +149,18 @@ test('S3.1: a host stopping at pi_signin with the relay installed is summarized 
   const copies = new PiSetupCopies();
   const ssh = new SshHost({ id: 'h1', alias, relay: fixture.relay, env: fixture.env });
   const host = { id: 'h1', label: 'No sign-in', alias };
-  const plan = await copies.plan({ direction: 'to_host', host, ends: { local: localEnd(localAgentDir), host: remoteEnd(ssh) } });
+  const plan = await copies.plan({ direction: 'to_host', host, ends: { local: piEnd(t, localAgentDir), host: remoteEnd(ssh) } });
   assert.equal(plan.destination.status, 'missing');
   const rows = Object.fromEntries(plan.providers.map((row) => [row.id, row]));
-  assert.deepEqual(Object.fromEntries(Object.entries(rows).map(([id, row]) => [id, [row.status, row.checked]])), {
-    azure: ['will_add', true], envkey: ['env', false], 'openai-codex': ['account', false], test: ['will_add', true],
+  assert.deepEqual(statuses(plan), {
+    'azure/key': ['will_add', true], 'azure/models': ['will_add', true], 'groq/key': ['env', false], 'openai-codex': ['account', false], 'test/key': ['will_add', true],
   });
-  assert.equal(rows.azure.label, 'API key and 1 model');
-  assert.deepEqual(rows.envkey.envVars, ['ENVKEY_API_KEY']);
+  assert.equal(rows['azure/models'].label, '1 model');
+  assert.deepEqual(rows['groq/key'].envVars, ['GROQ_API_KEY']);
   assert.equal(rows['openai-codex'].signIn, `ssh -t ${alias} pi auth login openai-codex`);
   assert.deepEqual(plan.selection, { status: 'will_add', models: 3, missingModels: 3, defaultDecision: 'add' });
 
-  const result = await copies.apply(plan.token, { providers: ['azure', 'test'] });
+  const result = await copies.apply(plan.token, { providers: ['azure/key', 'azure/models', 'test/key'] });
   assert.deepEqual(result.providers.added, ['azure', 'test']);
   assert.equal(result.selection.outcome, 'added');
   assert.equal(result.reloaded, false, 'no daemon was running');
@@ -155,7 +175,7 @@ test('S3.1: a host stopping at pi_signin with the relay installed is summarized 
   assert.ok(!calls.some(isConnectCommand));
   assert.equal(fs.existsSync(join(relayDir, 'relay.pid')), false, 'no daemon was started');
   // The token is used up.
-  await assert.rejects(copies.apply(plan.token, { providers: ['test'] }), (error) => error.code === 'expired');
+  await assert.rejects(copies.apply(plan.token, { providers: ['test/key'] }), (error) => error.code === 'expired');
 });
 
 test('S3.2 and S3.5: after a copy to a host stopped at pi_signin, it reaches connected and a prompt runs; no secret leaks', async (t) => {
@@ -200,7 +220,7 @@ test('S3.3: a turn running on the host during an apply finishes normally', async
   const release = join(fs.mkdtempSync(join(tmpdir(), 'railyard-hold-')), 'release');
   t.after(() => fs.rmSync(dirname(release), { recursive: true, force: true }));
   const { fixture, registry, events, store, localAgentDir } = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '500', RAILYARD_FAKE_CHUNKS: '10', RAILYARD_FAKE_HOLD_FILE: release } });
-  writeJson(localAgentDir, 'auth.json', { other: { type: 'api_key', key: MARKER } });
+  writeJson(localAgentDir, 'auth.json', { mistral: { type: 'api_key', key: MARKER } });
   const alias = 'me@busy';
   const added = await registry.add(alias, 'Busy');
   assert.equal(added.status, 'connected');
@@ -212,8 +232,8 @@ test('S3.3: a turn running on the host during an apply finishes normally', async
   await waitFor(() => events.some((event) => event.type === 'text' && event.sessionId === sessionId));
 
   const plan = await registry.planPiSetupCopy(added.id, 'to_host');
-  const result = await registry.applyPiSetupCopy(plan.token, { providers: ['other'] });
-  assert.deepEqual(result.providers.added, ['other']);
+  const result = await registry.applyPiSetupCopy(plan.token, { providers: ['mistral/key'] });
+  assert.deepEqual(result.providers.added, ['mistral']);
   assert.equal(result.reloaded, true, 'the running daemon was told');
   assert.equal(result.refresh.status, 'connected');
   assert.ok(!events.some((event) => event.type === 'settled' && event.sessionId === sessionId), 'the turn was still running during the apply');
@@ -231,11 +251,11 @@ test('S3.3: a turn running on the host during an apply finishes normally', async
   await waitFor(() => events.some((event) => event.type === 'settled' && event.turnId === 'turn-2' && !event.failed), 15_000);
 
   // Now the session is idle: a copy stops its Pi, and the next prompt starts Pi again.
-  writeJson(localAgentDir, 'auth.json', { other: { type: 'api_key', key: `${MARKER}-2` } });
+  writeJson(localAgentDir, 'auth.json', { mistral: { type: 'api_key', key: `${MARKER}-2` } });
   const second = await registry.planPiSetupCopy(added.id, 'to_host');
-  assert.equal(second.providers[0].status, 'different');
-  const replaced = await registry.applyPiSetupCopy(second.token, { providers: ['other'] });
-  assert.deepEqual(replaced.providers.replaced, ['other']);
+  assert.equal(second.providers.find((row) => row.id === 'mistral/key').status, 'different');
+  const replaced = await registry.applyPiSetupCopy(second.token, { providers: ['mistral/key'] });
+  assert.deepEqual(replaced.providers.replaced, ['mistral']);
   assert.match(readText(join(fixture.relayDir(alias), 'relay.log')), /Pi setup changed; stopped 1 idle Pi process and/u);
   await registry.prompt({ sessionId, turnId: 'turn-3', message: 'After the reload', modelId: MODEL, thinkingLevel: 'low' });
   await waitFor(() => events.some((event) => event.type === 'settled' && event.turnId === 'turn-3' && !event.failed), 15_000);
@@ -258,9 +278,9 @@ test('S3.4 and S3.5: after an import, this computer shows the imported models wi
     return { plan, result };
   });
   const rows = Object.fromEntries(plan.providers.map((row) => [row.id, row]));
-  assert.equal(rows.hostprov.status, 'will_add');
-  assert.equal(rows.test.status, 'different');
-  assert.equal(rows.test.checked, false, 'a different provider starts unchecked');
+  assert.deepEqual(statuses(plan), {
+    'groq/key': ['env', false], 'hostprov/key': ['will_add', true], 'hostprov/models': ['will_add', true], 'openai-codex': ['account', false], 'test/key': ['different', false],
+  });
   assert.equal(rows['openai-codex'].signIn, 'pi auth login openai-codex');
   assert.deepEqual(result.providers.added, ['hostprov']);
   assert.equal(readJson(localAgentDir, 'auth.json').test.key, 'sk-local-own-key', 'the unchecked conflict is left alone');
@@ -282,29 +302,30 @@ test('an import with a changed base URL is held until confirmed, and a !command 
   writeJson(localAgentDir, 'models.json', { providers: { proxy: { baseUrl: 'https://mine.example/v1', api: 'openai-completions', apiKey: 'sk-local', models: [{ id: 'm' }] } } });
   const added = await registry.add(alias, 'Moved');
   const plan = await registry.planPiSetupCopy(added.id, 'from_host');
-  const row = plan.providers.find((item) => item.id === 'proxy');
+  const row = plan.providers.find((item) => item.id === 'proxy/models');
   assert.equal(row.status, 'different');
   assert.equal(row.needsConfirmation, true);
   assert.deepEqual(row.baseUrlChange.from, ['https://mine.example/v1']);
   assert.deepEqual(row.baseUrlChange.to, ['https://elsewhere.example/v1']);
-  const held = await registry.applyPiSetupCopy(plan.token, { providers: ['proxy'] });
+  const held = await registry.applyPiSetupCopy(plan.token, { providers: ['proxy/models'] });
   assert.deepEqual(held.providers.held, [{ provider: 'proxy', reason: 'confirm_base_url' }]);
   assert.equal(readJson(localAgentDir, 'models.json').providers.proxy.baseUrl, 'https://mine.example/v1');
   const again = await registry.planPiSetupCopy(added.id, 'from_host');
-  const confirmed = await registry.applyPiSetupCopy(again.token, { providers: ['proxy'], confirmedBaseUrls: ['proxy'] });
+  const confirmed = await registry.applyPiSetupCopy(again.token, { providers: ['proxy/models'], confirmedBaseUrls: ['proxy'] });
   assert.deepEqual(confirmed.providers.replaced, ['proxy']);
   assert.equal(readJson(localAgentDir, 'models.json').providers.proxy.baseUrl, 'https://elsewhere.example/v1');
+  assert.equal(readJson(localAgentDir, 'models.json').providers.proxy.apiKey, 'sk-local', 'the definition never replaces the key');
   assert.equal(confirmed.backups.length, 1);
 
   // A provider the plan didn't offer can't be slipped in, and a used token is gone.
   const third = await registry.planPiSetupCopy(added.id, 'from_host');
-  await assert.rejects(registry.applyPiSetupCopy(third.token, { providers: ['not-offered'] }), (error) => error.code === 'invalid_request');
+  await assert.rejects(registry.applyPiSetupCopy(third.token, { providers: ['not-offered/key'] }), (error) => error.code === 'invalid_request');
   await assert.rejects(registry.applyPiSetupCopy(third.token, { providers: [] }), (error) => error.code === 'expired');
 
   // A host whose models.json key runs a command shows it as not copyable.
   writeJson(hostAgentDir(fixture, alias), 'models.json', { providers: { proxy: { baseUrl: 'https://x.example', apiKey: '!cat /etc/passwd', models: [{ id: 'm' }] } } });
   const commandPlan = await registry.planPiSetupCopy(added.id, 'from_host');
-  assert.equal(commandPlan.providers.find((item) => item.id === 'proxy').status, 'other');
+  assert.equal(commandPlan.providers.find((item) => item.id === 'proxy/key').status, 'other');
   registry.cancelPiSetupCopy(commandPlan.token);
 });
 
@@ -346,18 +367,18 @@ test('S4: the copy IPC handlers check every input and go through the workspace f
   for (const choices of [
     null, [], 'test', { providers: 'test' }, { providers: [1] }, { providers: ['../auth'] }, { providers: ['a b'] },
     { providers: Array.from({ length: 201 }, (_, index) => `p${index}`) }, { providers: [], selection: 'merge' },
-    { providers: [], confirmedBaseUrls: 'azure' }, { providers: [], path: '/tmp/x' }, { selection: 'add' },
+    { providers: [], confirmedBaseUrls: 'azure' }, { providers: [], path: '/tmp/x' }, { selection: 'add' }, { providers: ['azure'] }, { providers: ['azure/apiKey'] },
     Object.assign(Object.create({ inherited: true }), { providers: [] }),
   ]) await assert.rejects(apply(token, choices), undefined, JSON.stringify(choices));
   assert.deepEqual(calls, []);
 
   assert.deepEqual(await plan(hostId, 'from_host'), { token: 't' });
-  await apply(token, { providers: ['azure', 'test', 'azure'], selection: 'replace', confirmedBaseUrls: ['azure'] });
+  await apply(token, { providers: ['azure/key', 'test/models', 'azure/key', 'azure/baseUrl'], selection: 'replace', confirmedBaseUrls: ['azure'] });
   await apply(token, { providers: [] });
   assert.deepEqual(await cancel(token), { cancelled: true });
   assert.deepEqual(calls, [
     ['plan', hostId, 'from_host'],
-    ['apply', token, { providers: ['azure', 'test'], selection: 'replace', confirmedBaseUrls: ['azure'] }],
+    ['apply', token, { providers: ['azure/key', 'test/models', 'azure/baseUrl'], selection: 'replace', confirmedBaseUrls: ['azure'] }],
     ['apply', token, { providers: [], confirmedBaseUrls: [] }],
     ['cancel', token],
   ]);
@@ -386,7 +407,7 @@ test('an import writes only the providers the user chose, and never a skipped se
   const hostDir = join(root, 'host');
   // This computer uses OPENAI_API_KEY from its environment: nothing about openai in its files.
   writeJson(localDir, 'settings.json', { theme: 'dark' });
-  writeJson(hostDir, 'auth.json', { harmless: { type: 'api_key', key: MARKER } });
+  writeJson(hostDir, 'auth.json', { mistral: { type: 'api_key', key: MARKER } });
   // A compromised host answers the plan honestly, then adds more when the copy is applied.
   const hostEnd = localEnd(hostDir);
   const honestExport = hostEnd.export;
@@ -401,9 +422,9 @@ test('an import writes only the providers the user chose, and never a skipped se
   };
   const copies = new PiSetupCopies();
   const plan = await copies.plan({ direction: 'from_host', host: { id: 'host-1', label: 'Host', alias: 'dev@host' }, ends: { local: localEnd(localDir), host: hostEnd } });
-  assert.deepEqual(plan.providers.map((row) => row.id), ['harmless']);
-  const result = await copies.apply(plan.token, { providers: ['harmless'], selection: 'skip' });
-  assert.deepEqual(result.providers.added, ['harmless']);
+  assert.deepEqual(plan.providers.map((row) => row.id), ['mistral/key']);
+  const result = await copies.apply(plan.token, { providers: ['mistral/key'], selection: 'skip' });
+  assert.deepEqual(result.providers.added, ['mistral']);
   assert.equal(fs.existsSync(join(localDir, 'models.json')), false, 'no provider definition the user did not choose');
   assert.deepEqual(readJson(localDir, 'settings.json'), { theme: 'dark' }, 'a skipped selection is not written');
 });
@@ -419,9 +440,9 @@ test('the copied model selection keeps providers the destination already has', a
   const copies = new PiSetupCopies();
   const plan = await copies.plan({ direction: 'to_host', host: { id: 'host-2', label: 'Host', alias: 'dev@host' }, ends: { local: localEnd(localDir), host: localEnd(hostDir) } });
   const rows = Object.fromEntries(plan.providers.map((row) => [row.id, row.status]));
-  assert.deepEqual(rows, { anthropic: 'same', azure: 'will_add', openai: 'will_add' });
+  assert.deepEqual(rows, { 'anthropic/key': 'same', 'azure/key': 'will_add', 'openai/key': 'will_add' });
   // The user leaves Azure out.
-  await copies.apply(plan.token, { providers: ['openai'], selection: 'add' });
+  await copies.apply(plan.token, { providers: ['openai/key'], selection: 'add' });
   assert.deepEqual(readJson(hostDir, 'settings.json').enabledModels, ['anthropic/claude-x', 'openai/gpt-y'], 'the host keeps its anthropic models, and Azure stays out');
 });
 
@@ -434,8 +455,128 @@ test('a base URL change shown in the plan hides user names, passwords and querie
   writeJson(hostDir, 'models.json', { providers: { proxy: { baseUrl: `https://elsewhere.example/v1#${MARKER}`, api: 'openai-completions', models: [{ id: 'm' }] } } });
   const copies = new PiSetupCopies();
   const plan = await copies.plan({ direction: 'from_host', host: { id: 'host-2', label: 'Host', alias: 'dev@host' }, ends: { local: localEnd(localDir), host: localEnd(hostDir) } });
-  const row = plan.providers.find((item) => item.id === 'proxy');
+  const row = plan.providers.find((item) => item.id === 'proxy/models');
   assert.deepEqual(row.baseUrlChange.from, ['https://…@mine.example/v1?…']);
   assert.deepEqual(row.baseUrlChange.to, ['https://elsewhere.example/v1?…']);
   assert.equal(JSON.stringify(plan).includes(MARKER), false);
+});
+
+// ---- Final fix: a provider's key and models are compared and copied as separate parts ----------
+
+
+test('Final fix: the same Azure key with 7 new models offers "add 7 models", checked, and the selection keeps grok-4.7', async (t) => {
+  const root = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-parts-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const localDir = join(root, 'local');
+  const hostDir = join(root, 'host');
+  writeJson(localDir, 'auth.json', { azure: { type: 'api_key', key: MARKER } });
+  writeJson(localDir, 'models.json', { providers: { azure: { baseUrl: 'https://team.openai.azure.com/openai/v1', api: 'azure-openai-responses', models: AZURE_MODELS } } });
+  writeJson(localDir, 'settings.json', { enabledModels: ['azure/grok-4.7', 'azure/gpt-5.4'], defaultProvider: 'azure', defaultModel: 'grok-4.7' });
+  writeJson(hostDir, 'auth.json', { azure: { type: 'api_key', key: MARKER } });
+  const copies = new PiSetupCopies();
+  const host = { id: 'host-parts', label: 'dev', alias: 'dev' };
+  const plan = await copies.plan({ direction: 'to_host', host, ends: { local: piEnd(t, localDir), host: piEnd(t, hostDir) } });
+  assert.deepEqual(statuses(plan), { 'azure/key': ['same', false], 'azure/models': ['will_add', true] });
+  const models = plan.providers.find((row) => row.id === 'azure/models');
+  assert.deepEqual([models.provider, models.part, models.models, models.label, models.checkable], ['azure', 'models', 7, '7 models', true]);
+  assert.ok(!JSON.stringify(plan).includes('RAILYARD-MARKER'));
+  const result = await copies.apply(plan.token, { providers: ['azure/models'], selection: 'add' });
+  assert.deepEqual(result.providers.added, ['azure']);
+  assert.deepEqual(result.selection.notDefined, []);
+  assert.equal(readJson(hostDir, 'models.json').providers.azure.models.length, 7);
+  assert.equal(readJson(hostDir, 'models.json').providers.azure.apiKey, undefined);
+  assert.deepEqual(readJson(hostDir, 'settings.json'), { enabledModels: ['azure/grok-4.7', 'azure/gpt-5.4'], defaultProvider: 'azure', defaultModel: 'grok-4.7' });
+  assert.ok(!JSON.stringify(result).includes('RAILYARD-MARKER'));
+});
+
+test('Final fix: unchecking the models leaves them out, and the selection drops what the destination will not know', async (t) => {
+  const root = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-parts-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const localDir = join(root, 'local');
+  const hostDir = join(root, 'host');
+  writeJson(localDir, 'auth.json', { azure: { type: 'api_key', key: MARKER }, 'claude-bridge': { type: 'api_key', key: `${MARKER}-bridge` } });
+  writeJson(localDir, 'models.json', { providers: { azure: { baseUrl: 'https://team.openai.azure.com/openai/v1', api: 'azure-openai-responses', models: AZURE_MODELS } } });
+  writeJson(localDir, 'settings.json', { enabledModels: ['azure/grok-4.7', 'azure/gpt-5.4', 'claude-bridge/opus'] });
+  writeJson(hostDir, 'auth.json', { azure: { type: 'api_key', key: `${MARKER}-host` } });
+  const copies = new PiSetupCopies();
+  const host = { id: 'host-parts-2', label: 'dev', alias: 'dev' };
+  const plan = await copies.plan({ direction: 'to_host', host, ends: { local: piEnd(t, localDir), host: piEnd(t, hostDir) } });
+  // A different key starts unchecked; the provider only an extension provides has no checkbox.
+  assert.deepEqual(statuses(plan), { 'azure/key': ['different', false], 'azure/models': ['will_add', true], 'claude-bridge': ['extension', false] });
+  assert.equal(plan.providers.find((row) => row.id === 'claude-bridge').label, 'Needs a Pi extension, not copied');
+  await assert.rejects(copies.apply(plan.token, { providers: ['claude-bridge/key'] }), (error) => error.code === 'invalid_request');
+  const again = await copies.plan({ direction: 'to_host', host, ends: { local: piEnd(t, localDir), host: piEnd(t, hostDir) } });
+  const result = await copies.apply(again.token, { providers: [], selection: 'add' });
+  assert.deepEqual(result.selection.notDefined, ['azure/grok-4.7']);
+  assert.deepEqual(readJson(hostDir, 'settings.json').enabledModels, ['azure/gpt-5.4'], 'only models Pi there knows; nothing of the extension provider');
+  assert.equal(fs.existsSync(join(hostDir, 'models.json')), false);
+  assert.equal(readJson(hostDir, 'auth.json').azure.key, `${MARKER}-host`, 'the different key was kept');
+  assert.equal(readJson(hostDir, 'auth.json')['claude-bridge'], undefined);
+});
+
+test('Final fix: a key and a base URL from the environment are offered as parts; only the chosen values travel', async (t) => {
+  const root = fs.mkdtempSync(join(require('node:os').tmpdir(), 'railyard-parts-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const localDir = join(root, 'local');
+  const hostDir = join(root, 'host');
+  const OTHER = `${MARKER}-other-env`;
+  const env = { AZURE_OPENAI_API_KEY: MARKER, AZURE_OPENAI_BASE_URL: `https://me:${MARKER}@team.openai.azure.com`, UNRELATED_TOKEN: OTHER };
+  writeJson(localDir, 'models.json', { providers: { azure: { api: 'azure-openai-responses', models: AZURE_MODELS } } });
+  writeJson(hostDir, 'settings.json', { theme: 'dark' });
+  const copies = new PiSetupCopies();
+  const host = { id: 'host-parts-3', label: 'dev', alias: 'dev' };
+  const plan = await copies.plan({ direction: 'to_host', host, ends: { local: localEnd(localDir, { env }), host: localEnd(hostDir) } });
+  assert.deepEqual(statuses(plan), { 'azure/baseUrl': ['will_add', true], 'azure/key': ['will_add', true], 'azure/models': ['will_add', true] });
+  const rows = Object.fromEntries(plan.providers.map((row) => [row.id, row]));
+  assert.equal(rows['azure/key'].label, 'API key from AZURE_OPENAI_API_KEY');
+  assert.deepEqual([rows['azure/baseUrl'].envVar, rows['azure/baseUrl'].url], ['AZURE_OPENAI_BASE_URL', 'https://…@team.openai.azure.com/']);
+  assert.ok(!JSON.stringify(plan).includes('RAILYARD-MARKER'), 'no key, URL credential or other value in the plan');
+
+  // Unchecking the key drops only the key.
+  const result = await copies.apply(plan.token, { providers: ['azure/models', 'azure/baseUrl'] });
+  assert.deepEqual(result.providers.added, ['azure']);
+  assert.equal(fs.existsSync(join(hostDir, 'auth.json')), false);
+  const written = readJson(hostDir, 'models.json').providers.azure;
+  assert.equal(written.baseUrl, env.AZURE_OPENAI_BASE_URL);
+  assert.equal(written.models.length, 7);
+  assert.ok(!fs.readFileSync(join(hostDir, 'models.json'), 'utf8').includes(OTHER));
+  assert.ok(!JSON.stringify(result).includes('RAILYARD-MARKER'));
+
+  // Now the destination has the same base URL and models but no key: only the key is offered.
+  const next = await copies.plan({ direction: 'to_host', host, ends: { local: localEnd(localDir, { env }), host: localEnd(hostDir) } });
+  assert.deepEqual(statuses(next), { 'azure/baseUrl': ['same', false], 'azure/key': ['will_add', true], 'azure/models': ['same', false] });
+  await copies.apply(next.token, { providers: ['azure/key'] });
+  assert.deepEqual(readJson(hostDir, 'auth.json'), { azure: { type: 'api_key', key: MARKER } });
+  // A destination auth.json key that differs from the environment's is "different", unchecked.
+  writeJson(hostDir, 'auth.json', { azure: { type: 'api_key', key: 'dest-own' } });
+  const third = await copies.plan({ direction: 'to_host', host, ends: { local: localEnd(localDir, { env }), host: localEnd(hostDir) } });
+  assert.deepEqual(statuses(third)['azure/key'], ['different', false]);
+  copies.cancel(third.token);
+});
+
+test('Final fix: an import of a host shell\'s Azure key and base URL; the URL alone needs confirming', async (t) => {
+  const { fixture, registry, localAgentDir } = await setup(t, { local: { pi: FAKE_PI } });
+  const alias = 'me@shellenv-copy';
+  writeJson(hostAgentDir(fixture, alias), 'models.json', { providers: { azure: { api: 'azure-openai-responses', models: [{ id: 'grok-4.7' }] } } });
+  writeJson(localAgentDir, 'auth.json', { azure: { type: 'api_key', key: `${MARKER}-local` } });
+  const added = await registry.add(alias, 'Shell');
+  const { value: plan, output } = await captureConsole(() => registry.planPiSetupCopy(added.id, 'from_host'));
+  assert.deepEqual(statuses(plan), { 'azure/baseUrl': ['will_add', true], 'azure/key': ['different', false], 'azure/models': ['will_add', true] });
+  const rows = Object.fromEntries(plan.providers.map((row) => [row.id, row]));
+  assert.equal(rows['azure/key'].label, 'API key from AZURE_OPENAI_API_KEY');
+  assert.equal(rows['azure/baseUrl'].url, 'https://railyard-fake.openai.azure.example/');
+  // This computer's own azure key would go to the host's URL: that needs confirming.
+  assert.equal(rows['azure/baseUrl'].needsConfirmation, true);
+  assert.deepEqual(rows['azure/baseUrl'].baseUrlChange.to, ['https://railyard-fake.openai.azure.example/']);
+  for (const text of [JSON.stringify(plan), output]) assert.ok(!text.includes('railyard-fake-azure-secret'), 'the host\'s key stays out of the plan and the console');
+
+  const held = await registry.applyPiSetupCopy(plan.token, { providers: ['azure/models', 'azure/baseUrl'] });
+  assert.deepEqual(held.providers.held, [{ provider: 'azure', reason: 'confirm_base_url' }]);
+  assert.equal(fs.existsSync(join(localAgentDir, 'models.json')), false);
+  const again = await registry.planPiSetupCopy(added.id, 'from_host');
+  const done = await registry.applyPiSetupCopy(again.token, { providers: ['azure/models', 'azure/baseUrl'], confirmedBaseUrls: ['azure'] });
+  assert.deepEqual(done.providers.added, ['azure']);
+  assert.equal(readJson(localAgentDir, 'models.json').providers.azure.baseUrl, 'https://railyard-fake.openai.azure.example');
+  assert.equal(readJson(localAgentDir, 'auth.json').azure.key, `${MARKER}-local`, 'the unchecked key was not replaced');
+  assert.ok(!JSON.stringify(done).includes('railyard-fake-azure-secret'));
 });

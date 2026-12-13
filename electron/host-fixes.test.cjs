@@ -22,7 +22,11 @@ async function setup(t, env = {}) {
   fs.mkdirSync(join(userData, 'sessions'), { recursive: true });
   const store = new SessionStore({ dir: join(userData, 'sessions') });
   store.load();
-  const localServer = new LocalServer({ env: fixture.env, executablePath: join(fixture.root, 'no-local-pi'), store, emit: () => {} });
+  // This computer's Pi is the fake one: a Pi setup copy asks it which providers it knows.
+  const localPi = join(fixture.root, 'local-pi');
+  fs.copyFileSync(join(__dirname, '..', 'tests', 'fake-pi.cjs'), localPi);
+  fs.chmodSync(localPi, 0o755);
+  const localServer = new LocalServer({ env: fixture.env, executablePath: localPi, store, emit: () => {} });
   const registry = new HostRegistry({ dir: userData, localServer, store, relay: fixture.relay, env: fixture.env, idleMs: 60_000, localAgentDir });
   registry.load();
   t.after(async () => { await registry.close(); await fixture.cleanup(); });

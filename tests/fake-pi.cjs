@@ -77,7 +77,23 @@ if (args[0] === '--list-models') {
     }
   } catch {}
   if (errors.length) process.stderr.write(`Warning: models.json error: Invalid models.json schema:\n${errors.join('\n')}\n\nFile: ${join(dir, 'models.json')}\n`);
-  process.stdout.write('provider  model  context  max-out  thinking  images\n');
+  // Like Pi, it lists the built-in models of providers with a key in auth.json (a small stand-in
+  // catalog, plus RAILYARD_FAKE_MODELS or test/test-model) and every models.json model. Providers
+  // it doesn't know (only an extension would) list nothing.
+  const rows = [];
+  let fakeModels = [{ id: 'test-model', provider: 'test' }];
+  try { if (process.env.RAILYARD_FAKE_MODELS) fakeModels = JSON.parse(process.env.RAILYARD_FAKE_MODELS); } catch {}
+  const builtin = { openai: ['gpt-5.4', 'gpt-5.4-mini'], azure: ['gpt-5.4', 'gpt-6-astra'], anthropic: ['claude-sonnet-5'], mistral: ['mistral-large'],
+    groq: ['llama-4'], 'openai-codex': ['gpt-6-luna'] };
+  for (const model of fakeModels) (builtin[model.provider] ??= []).push(model.id);
+  let auth = {};
+  let custom = {};
+  try { auth = JSON.parse(require('node:fs').readFileSync(join(dir, 'auth.json'), 'utf8')); } catch {}
+  try { if (!errors.length) custom = JSON.parse(require('node:fs').readFileSync(join(dir, 'models.json'), 'utf8')).providers ?? {}; } catch {}
+  for (const provider of Object.keys(auth)) for (const id of builtin[provider] ?? []) rows.push(`${provider}  ${id}  128K  16.4K  no  no`);
+  for (const [provider, entry] of Object.entries(custom)) for (const model of entry?.models ?? []) if (typeof model?.id === 'string') rows.push(`${provider}  ${model.id}  128K  16.4K  no  no`);
+  if (!rows.length) { process.stdout.write('No models available. Use /login to log into a provider via OAuth or API key.\n'); process.exit(0); }
+  process.stdout.write(`provider  model  context  max-out  thinking  images\n${rows.join('\n')}\n`);
   process.exit(0);
 }
 if (args[0] === 'auth' && args[1] === 'check') {

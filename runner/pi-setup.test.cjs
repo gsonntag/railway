@@ -310,13 +310,20 @@ const tick = () => () => new Date(clock += 1000);
 test('export: only checked, copyable providers, and the selection limited to them', async () => {
   const dir = await folder(sourceFiles());
   const { items, leftOut } = await exportItems(dir, { providers: allChecked() });
-  assert.deepEqual(Object.keys(items.providers).sort(), [...copyable].sort());
+  // A provider's key and definition are separate parts: together's definition goes without its
+  // env key, corp's without its !command key, and sneaky's key without its !command header.
+  assert.deepEqual(Object.keys(items.providers).sort(), [...copyable, 'corp', 'sneaky', 'together'].sort());
+  assert.deepEqual(Object.keys(items.providers.together), ['models']);
+  assert.deepEqual(Object.keys(items.providers.corp), ['models']);
+  assert.deepEqual(Object.keys(items.providers.sneaky), ['auth']);
   const reasons = Object.fromEntries(leftOut.providers.map(({ provider, reason }) => [provider, reason]));
+  // vault and future are neither built into Pi nor defined in models.json: only an extension has them.
   assert.deepEqual(reasons, {
-    'openai-codex': 'account', groq: 'env', vault: 'command', future: 'unknown', together: 'env', corp: 'command', sneaky: 'command',
+    'openai-codex': 'account', groq: 'env', vault: 'extension', future: 'extension', together: 'env', corp: 'command', sneaky: 'command',
   });
   assert.deepEqual(items.providers.openai, { auth: { type: 'api_key', key: MARKER } });
-  assert.equal(items.providers.azure.models.apiKey, MARKER);
+  assert.deepEqual(items.providers.azure.auth, { type: 'api_key', key: MARKER });
+  assert.equal(items.providers.azure.models.apiKey, undefined);
   assert.equal(items.providers['cloudflare-workers-ai'].auth.env.CF_KEY, MARKER);
   assert.deepEqual(items.selection, {
     enabledModels: ['azure/gpt-5.4', 'openai/gpt-5.4*', 'ollama/qwen', 'anthropic/claude-*'],
@@ -372,7 +379,9 @@ test('acceptance 1: missing providers are added, identical ones untouched, keep 
   const replaced = await apply(dest, items, { providers: { anthropic: 'replace', azure: 'replace' } }, { now: tick() });
   assert.deepEqual(replaced.providers.replaced.sort(), ['anthropic', 'azure']);
   assert.equal((await readJson(dest, 'auth.json')).anthropic.key, `${MARKER}-anthropic`);
-  assert.equal((await readJson(dest, 'models.json')).providers.azure.apiKey, MARKER);
+  // The key goes to auth.json, where Pi reads it before models.json's apiKey.
+  assert.equal((await readJson(dest, 'auth.json')).azure.key, MARKER);
+  assert.equal((await readJson(dest, 'models.json')).providers.azure.apiKey, 'dest-own-azure');
 });
 
 test('acceptance 1: only the newest three backups are kept', async () => {
@@ -736,4 +745,199 @@ test('exportItems refuses an alsoSelect list that is not provider IDs', async (t
 test('agentDir reads a file:// PI_CODING_AGENT_DIR the way Pi does', () => {
   assert.equal(agentDir({ PI_CODING_AGENT_DIR: 'file:///srv/pi%20agent' }, '/home/u'), '/srv/pi agent');
   assert.equal(agentDir({ PI_CODING_AGENT_DIR: '~/pi' }, '/home/u'), '/home/u/pi');
+});
+
+// ---- Final fix: a provider's key and its models are separate parts ------------------------------
+
+const AZURE_DEFINITION = () => ({
+  baseUrl: 'https://team.openai.azure.com/openai/v1', api: 'azure-openai-responses',
+  models: ['grok-4.7', 'kimi-k3.1-pro', 'gpt-6.2-astra', 'm4', 'm5', 'm6', 'm7'].map((id) => ({ id })),
+});
+
+test('Final fix: the key and the definition are fingerprinted separately, so the same key with new models is not "different"', async () => {
+  const shared = nonce();
+  const source = byId(await summary(await folder({
+    'auth.json': { azure: { type: 'api_key', key: MARKER } },
+    'models.json': { providers: { azure: AZURE_DEFINITION() } },
+  }), shared));
+  const dest = byId(await summary(await folder({ 'auth.json': { azure: { type: 'api_key', key: MARKER } } }), shared));
+  assert.match(source.azure.key, /^[0-9a-f]{64}$/u);
+  assert.equal(source.azure.key, dest.azure.key, 'the same key gives the same key fingerprint');
+  assert.equal(dest.azure.definition, null);
+  assert.equal(source.azure.definition.models, 7);
+  assert.equal(source.azure.definition.kind, 'literal');
+  // A models.json apiKey is the key part, not the definition: the same key in either file matches.
+  const inModels = byId(await summary(await folder({ 'models.json': { providers: { azure: { ...AZURE_DEFINITION(), apiKey: MARKER } } } }), shared));
+  assert.equal(inModels.azure.key, source.azure.key);
+  assert.equal(inModels.azure.definition.fingerprint, source.azure.definition.fingerprint);
+  const otherKey = byId(await summary(await folder({ 'auth.json': { azure: { type: 'api_key', key: `${MARKER}-2` } } }), shared));
+  assert.notEqual(otherKey.azure.key, source.azure.key);
+  assert.ok(!JSON.stringify(source).includes(MARKER));
+});
+
+test('Final fix: export moves only the chosen parts; a models.json key travels as an auth.json key', async () => {
+  const dir = await folder({
+    'models.json': { providers: { azure: { ...AZURE_DEFINITION(), apiKey: MARKER, headers: { 'x-team': 'blue' } } } },
+  });
+  const both = await exportItems(dir, { providers: ['azure'] });
+  assert.deepEqual(both.items.providers.azure.auth, { type: 'api_key', key: MARKER });
+  assert.equal(both.items.providers.azure.models.apiKey, undefined, 'the definition never carries the key');
+  assert.equal(both.items.providers.azure.models.models.length, 7);
+  const modelsOnly = await exportItems(dir, { providers: ['azure'], parts: { azure: ['models'] } });
+  assert.deepEqual(Object.keys(modelsOnly.items.providers.azure), ['models']);
+  assert.ok(!JSON.stringify(modelsOnly.items).includes(MARKER));
+  const keyOnly = await exportItems(dir, { providers: ['azure'], parts: { azure: ['key'] } });
+  assert.deepEqual(keyOnly.items.providers.azure, { auth: { type: 'api_key', key: MARKER } });
+  await assert.rejects(exportItems(dir, { providers: ['azure'], parts: { azure: ['everything'] } }), TypeError);
+  assert.equal(validateItems(both.items).ok, true);
+});
+
+test('Final fix: applying only the missing models leaves the same key alone and makes grok-4.7 known', async () => {
+  const dest = await folder({ 'auth.json': { azure: { type: 'api_key', key: MARKER } } });
+  const items = { version: 1, providers: { azure: { models: AZURE_DEFINITION() } }, selection: { enabledModels: ['azure/grok-4.7', 'azure/gpt-5.4'] } };
+  // A part the destination lacks is added without a keep/replace decision. Its base URL is new
+  // for the destination's key, so it is confirmed (a copy to a host confirms what it sends).
+  assert.deepEqual((await apply(dest, { ...items, selection: null }, {}, { now: tick() })).providers.held, [{ provider: 'azure', reason: 'confirm_base_url' }]);
+  const result = await apply(dest, items, { confirmedBaseUrls: ['azure'] }, { now: tick() });
+  assert.deepEqual(result.providers.added, ['azure']);
+  assert.deepEqual(result.files, { models: 'written', auth: 'unchanged', settings: 'written' });
+  assert.equal((await readJson(dest, 'models.json')).providers.azure.models.length, 7);
+  assert.deepEqual(await readJson(dest, 'auth.json'), { azure: { type: 'api_key', key: MARKER } });
+
+  // Replacing a definition overwrites the fields that come in and keeps the destination's own key.
+  const owned = await folder({ 'models.json': { providers: { azure: { ...AZURE_DEFINITION(), apiKey: 'dest-own', models: [{ id: 'old' }] } } } });
+  const kept = await apply(owned, items, {}, { now: tick() });
+  assert.deepEqual(kept.providers.kept, ['azure']);
+  const replaced = await apply(owned, items, { providers: { azure: { models: 'replace' } } }, { now: tick() });
+  assert.deepEqual(replaced.providers.replaced, ['azure']);
+  const written = (await readJson(owned, 'models.json')).providers.azure;
+  assert.equal(written.apiKey, 'dest-own');
+  assert.equal(written.models.length, 7);
+  await assert.rejects(apply(owned, items, { providers: { azure: { models: 'merge' } } }), TypeError);
+});
+
+test('Final fix: a key from an environment variable is fingerprinted, exported only when chosen, and written to auth.json', async () => {
+  const shared = nonce();
+  const env = { AZURE_OPENAI_API_KEY: MARKER, OTHER_SECRET: `${MARKER}-other`, GROQ_API_KEY: `${MARKER}-groq` };
+  const dir = await folder({ 'auth.json': { groq: { type: 'api_key', key: '$GROQ_API_KEY' } } });
+  const source = byId(await summary(dir, shared, { env }));
+  assert.equal(source.azure.kind, 'api_key');
+  assert.equal(source.azure.keySource, 'env');
+  assert.deepEqual(source.azure.envVars, ['AZURE_OPENAI_API_KEY']);
+  // A template key whose variable is set counts as that variable's value.
+  assert.equal(source.groq.kind, 'api_key');
+  assert.deepEqual(source.groq.envVars, ['GROQ_API_KEY']);
+  // Compared with the destination's auth.json: the same value matches, another doesn't.
+  const same = byId(await summary(await folder({ 'auth.json': { azure: { type: 'api_key', key: MARKER } } }), shared));
+  const other = byId(await summary(await folder({ 'auth.json': { azure: { type: 'api_key', key: 'dest-key' } } }), shared));
+  assert.equal(source.azure.key, same.azure.key);
+  assert.notEqual(source.azure.key, other.azure.key);
+  // Without the environment the summary is as before: no azure, groq set there.
+  const bare = byId(await summary(dir, shared));
+  assert.equal(bare.azure, undefined);
+  assert.equal(bare.groq.kind, 'env');
+  const text = JSON.stringify(await summary(dir, shared, { env }));
+  assert.ok(!text.includes('RAILYARD-MARKER'), 'no key or other environment value in the summary');
+
+  const { items } = await exportItems(dir, { providers: ['azure', 'groq'] }, { env });
+  assert.deepEqual(items.providers.azure, { auth: { type: 'api_key', key: MARKER } });
+  assert.deepEqual(items.providers.groq, { auth: { type: 'api_key', key: `${MARKER}-groq` } });
+  assert.ok(!JSON.stringify(items).includes(`${MARKER}-other`), 'other environment values never leave');
+  // A value with `$` or a leading `!` is escaped, so Pi reads it back as the same literal.
+  const odd = await exportItems(dir, { providers: ['azure'] }, { env: { AZURE_OPENAI_API_KEY: '!a$b' } });
+  assert.equal(odd.items.providers.azure.auth.key, '$!a$$b');
+  assert.equal(validateItems(odd.items).ok, true);
+  const dest = await folder();
+  await apply(dest, items, {}, { now: tick() });
+  assert.deepEqual((await readJson(dest, 'auth.json')).azure, { type: 'api_key', key: MARKER });
+});
+
+test('Final fix: a base URL set only by AZURE_OPENAI_BASE_URL is its own part, written as models.json baseUrl', async () => {
+  const shared = nonce();
+  const env = { AZURE_OPENAI_BASE_URL: 'https://team.openai.azure.com', AZURE_OPENAI_API_KEY: MARKER, UNRELATED: `${MARKER}-x` };
+  const dir = await folder({ 'models.json': { providers: { azure: { api: 'azure-openai-responses', models: [{ id: 'grok-4.7' }] } } } });
+  const source = byId(await summary(dir, shared, { env }));
+  assert.deepEqual({ ...source.azure.baseUrl, fingerprint: 'x' }, { source: 'env', envVar: 'AZURE_OPENAI_BASE_URL', url: 'https://team.openai.azure.com', alsoModels: false, fingerprint: 'x' });
+  // A resource name gives the URL Pi builds from it.
+  const resource = byId(await summary(await folder(), shared, { env: { AZURE_OPENAI_RESOURCE_NAME: 'team' } }));
+  assert.equal(resource.azure.baseUrl.url, 'https://team.openai.azure.com/openai/v1');
+  assert.equal(resource.azure.baseUrl.envVar, 'AZURE_OPENAI_RESOURCE_NAME');
+  // A destination with that URL in models.json matches.
+  const dest = byId(await summary(await folder({ 'models.json': { providers: { azure: { baseUrl: 'https://team.openai.azure.com' } } } }), shared));
+  assert.equal(dest.azure.baseUrl.source, 'models');
+  assert.equal(dest.azure.baseUrl.fingerprint, source.azure.baseUrl.fingerprint);
+  assert.equal(dest.azure.baseUrl.url, undefined, 'a models.json URL is not reported');
+
+  const urlOnly = await exportItems(dir, { providers: ['azure'], parts: { azure: ['baseUrl'] } }, { env });
+  assert.deepEqual(urlOnly.items.providers.azure, { models: { baseUrl: 'https://team.openai.azure.com' } });
+  const all = await exportItems(dir, { providers: ['azure'] }, { env });
+  assert.equal(all.items.providers.azure.models.baseUrl, 'https://team.openai.azure.com');
+  assert.equal(all.items.providers.azure.models.models.length, 1);
+  assert.ok(!JSON.stringify(all).includes(`${MARKER}-x`));
+  // Not a URL: not offered.
+  const bad = byId(await summary(await folder(), shared, { env: { AZURE_OPENAI_BASE_URL: 'not a url' } }));
+  assert.equal(bad.azure, undefined);
+});
+
+test('Final fix: a provider that only a Pi extension provides is marked and never exported', async () => {
+  const dir = await folder({
+    'auth.json': { 'claude-bridge': { type: 'api_key', key: MARKER }, antigravity: { type: 'oauth', access: MARKER, refresh: MARKER, expires: 1 }, openai: { type: 'api_key', key: MARKER } },
+    'settings.json': { enabledModels: ['claude-bridge/opus', 'openai/gpt-5.4'] },
+  });
+  const result = byId(await summary(dir, nonce()));
+  assert.equal(result['claude-bridge'].extension, true);
+  assert.equal(result.antigravity.extension, true);
+  assert.equal(result.openai.extension, false);
+  // A catalog from Pi itself (here: a stand-in) adds providers the built-in list doesn't name.
+  const known = byId(await summary(dir, nonce(), { catalog: async (providers) => new Map(providers.filter((id) => id === 'claude-bridge').map((id) => [id, new Set(['opus'])])) }));
+  assert.equal(known['claude-bridge'].extension, false);
+  const { items, leftOut } = await exportItems(dir, { providers: ['claude-bridge', 'openai'], alsoSelect: ['claude-bridge'] });
+  assert.deepEqual(Object.keys(items.providers), ['openai']);
+  assert.deepEqual(leftOut.providers, [{ provider: 'claude-bridge', reason: 'extension' }]);
+  assert.deepEqual(items.selection.enabledModels, ['openai/gpt-5.4']);
+});
+
+test('Final fix: the copied selection drops models the destination will not know, and says which', async () => {
+  const dest = await folder({ 'auth.json': { azure: { type: 'api_key', key: MARKER } } });
+  const items = {
+    version: 1, providers: {},
+    selection: { enabledModels: ['azure/grok-4.7', 'azure/gpt-5.4', 'azure/gpt-6*', 'azure/gpt-5.4-mini:high'], defaultProvider: 'azure', defaultModel: 'grok-4.7' },
+  };
+  const seen = [];
+  const listModels = async (modelsText, providers) => {
+    seen.push({ modelsText, providers });
+    return new Map([['azure', new Set(['gpt-5.4', 'gpt-5.4-mini', 'gpt-6-astra'])]]);
+  };
+  const result = await apply(dest, items, {}, { now: tick(), listModels });
+  assert.deepEqual(result.selection.notDefined, ['azure/grok-4.7']);
+  assert.deepEqual(await readJson(dest, 'settings.json'), { enabledModels: ['azure/gpt-5.4', 'azure/gpt-6*', 'azure/gpt-5.4-mini:high'] });
+  assert.deepEqual(seen.map(({ providers }) => providers), [['azure']]);
+  // Once the definition comes along, the listing gets the merged models.json and grok-4.7 stays.
+  const dest2 = await folder({ 'auth.json': { azure: { type: 'api_key', key: MARKER } } });
+  const withModels = { ...items, providers: { azure: { models: AZURE_DEFINITION() } } };
+  const listFromText = async (modelsText) => new Map([['azure', new Set([...JSON.parse(modelsText).providers.azure.models.map((model) => model.id), 'gpt-5.4', 'gpt-5.4-mini'])]]);
+  const kept = await apply(dest2, withModels, { confirmedBaseUrls: ['azure'] }, { now: tick(), listModels: listFromText });
+  assert.deepEqual(kept.selection.notDefined, []);
+  assert.deepEqual((await readJson(dest2, 'settings.json')).enabledModels, ['azure/grok-4.7', 'azure/gpt-5.4', 'azure/gpt-6*', 'azure/gpt-5.4-mini:high']);
+  assert.equal((await readJson(dest2, 'settings.json')).defaultModel, 'grok-4.7');
+});
+
+test('Final fix: piModelList asks Pi which models it knows, with a stand-in key per provider and no real credentials', async () => {
+  const { piModelList } = require('./pi-setup.cjs');
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'railyard-model-list-')));
+  try {
+    const fakePi = join(dir, '..', `fake-pi-list-${process.pid}`);
+    await writeFile(fakePi, await readFile(FAKE_PI), { mode: 0o755 });
+    const list = piModelList(async () => fakePi);
+    const text = JSON.stringify({ providers: { azure: { ...AZURE_DEFINITION(), apiKey: MARKER } } });
+    const known = await list(text, ['azure', 'test', 'claude-bridge'], dir);
+    assert.ok(known.get('azure').has('grok-4.7'));
+    assert.ok(known.get('test').has('test-model'));
+    assert.equal(known.has('claude-bridge'), false);
+    assert.deepEqual(await readdir(dir), [], 'nothing is left in the agent folder');
+    assert.equal(await piModelList(async () => null)(null, ['azure'], dir), null, 'no Pi, no list');
+    await rm(fakePi, { force: true });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -110,7 +110,7 @@ async function makeSshFixture(extraEnv = {}) {
   const nodeDist = makeNodeDist(join(root, 'node-dist'));
   // Never the real npm registry: a host that needs Pi gets the fixture package.
   const piDist = makePiDist(join(root, 'pi-dist'));
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, RAILYARD_FAKE_SSH_ROOT: root, RAILYARD_FAKE_SSH_PI: join(__dirname, 'fake-pi.cjs'), RAILYARD_FAKE_DELAY_MS: '50', RAILYARD_TEST_NODE_DIST: nodeDist, RAILYARD_TEST_PI_DIST: piDist, RAILYARD_PI_WAIT_MS: '200', ...extraEnv };
+  const env = { ...withoutProviderEnv(process.env), PATH: `${bin}:${process.env.PATH}`, RAILYARD_FAKE_SSH_ROOT: root, RAILYARD_FAKE_SSH_PI: join(__dirname, 'fake-pi.cjs'), RAILYARD_FAKE_DELAY_MS: '50', RAILYARD_TEST_NODE_DIST: nodeDist, RAILYARD_TEST_PI_DIST: piDist, RAILYARD_PI_WAIT_MS: '200', ...extraEnv };
   const relay = buildRelay();
   return {
     root, bin, env, relay, nodeDist, piDist,
@@ -141,4 +141,11 @@ function findPidFiles(dir) {
   return found;
 }
 
-module.exports = { makeSshFixture, makeNodeDist, makePiDist, buildRelay, testRelay, FAKE_DEP };
+// The environment without the provider keys and base URLs a Pi setup copy reads from it, so
+// the test machine's own keys never reach a fixture's files or a plan.
+function withoutProviderEnv(env) {
+  const { PROVIDER_ENV_NAMES } = require('../runner/pi-setup.cjs');
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !PROVIDER_ENV_NAMES.includes(name)));
+}
+
+module.exports = { makeSshFixture, makeNodeDist, makePiDist, buildRelay, testRelay, withoutProviderEnv, FAKE_DEP };
