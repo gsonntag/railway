@@ -325,3 +325,43 @@ test('a malformed event for a known session is skipped and the cursor keeps movi
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(subscribes(), syncedBefore, 'no resubscribe was needed');
 });
+
+test('turn fields from a host must be plain values before they reach the cache or the renderer', async (t) => {
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '50' } });
+  const added = await ctx.registry.add('dev@lima', 'Lima');
+  const host = ctx.registry.hosts.get(added.id);
+  const sessionId = 'remote-fields';
+  fs.mkdirSync(join(ctx.fixture.home('lima'), 'work'));
+  ctx.registry.openSession(sessionId, added.id);
+  await ctx.registry.startSession({ sessionId, hostId: added.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  await ctx.registry.prompt({ sessionId, turnId: 'turn-1', message: 'Plain turn', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => ctx.store.get(sessionId)?.state === 'idle');
+  let seq = ctx.store.remoteCursor(sessionId);
+  const base = { type: 'turn_started', turnId: 'turn-2', prompt: 'Hostile', modelId: MODEL, modelName: 'Test', effort: 'low', at: '2026-01-01T00:00:00.000Z' };
+  for (const event of [
+    { ...base, modelName: { evil: 1 } }, { ...base, delivery: { x: 1 } }, { ...base, delivery: 'later' }, { ...base, at: { y: 2 } },
+    { type: 'settled', turnId: 'turn-1', aborted: false, failed: false, at: [1, 2] }, { type: 'settled', turnId: 'turn-1', aborted: 'yes' },
+  ]) host.emit('relay-event', { sessionId, seq: ++seq, event });
+  assert.equal(ctx.store.remoteCursor(sessionId), seq);
+  const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
+  const { turns } = await handlers['local:load-session'](sessionId);
+  assert.equal(turns.length, 1);
+  for (const turn of turns) for (const [field, value] of Object.entries(turn)) assert.notEqual(typeof value, 'object', `${field} is a plain value`);
+
+  // Responses that reach the renderer are checked too.
+  const real = host.request.bind(host);
+  host.request = async (type, params, timeout) => {
+    const result = await real(type, params, timeout);
+    if (type === 'start_session') return { ...result, cwd: { path: '/x' } };
+    if (type === 'subscribe') return { ...result, state: { s: 1 }, activeTurnId: ['t'], replayed: 'many' };
+    return result;
+  };
+  await assert.rejects(ctx.registry.startSession({ sessionId: 'remote-fields-2', hostId: added.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' }), (error) => error.code === 'invalid_response');
+  ctx.events.length = 0;
+  await ctx.registry.subscribe(host, sessionId).catch(() => {});
+  for (const event of ctx.events.filter((entry) => entry.type === 'synced')) {
+    assert.equal(typeof event.state, 'string');
+    assert.ok(event.activeTurnId === null || typeof event.activeTurnId === 'string');
+    assert.equal(typeof event.replayed, 'number');
+  }
+});

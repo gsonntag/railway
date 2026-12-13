@@ -359,6 +359,7 @@ class HostRegistry {
     if (!host.connected) throw new HostError(`Railyard is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
     this.sessionHosts.set(sessionId, host.id);
     const result = await host.request('start_session', params, 90_000);
+    if (!isRemoteDirectory(result?.cwd)) throw new HostError(`${host.record.label} sent an invalid folder for this session.`, 'invalid_response');
     this.remoteCwd.set(sessionId, result.cwd);
     await this.subscribe(host, sessionId);
     return { sessionId, cwd: result.cwd };
@@ -436,12 +437,17 @@ class HostRegistry {
       }
       return result;
     });
-    const pending = request(this.cursor(sessionId)).then((result) => {
-      if (typeof result?.cwd === 'string') this.remoteCwd.set(sessionId, result.cwd);
+    const pending = request(this.cursor(sessionId)).then((response) => {
+      // Only checked values go to the cache and the renderer.
+      const result = isObject(response) ? response : {};
+      const state = SESSION_STATES.has(result.state) ? result.state : undefined;
+      const activeTurnId = isTurnId(result.activeTurnId) ? result.activeTurnId : null;
+      const replayed = Number.isSafeInteger(result.replayed) && result.replayed >= 0 ? result.replayed : 0;
+      if (isRemoteDirectory(result.cwd)) this.remoteCwd.set(sessionId, result.cwd);
       this.live.add(sessionId);
       const entry = this.store?.get(sessionId);
-      if (entry && result.state && entry.state !== result.state) try { this.store.updateSession(sessionId, { state: result.state }); } catch {}
-      this.emit({ type: 'synced', sessionId, hostId: host.id, state: result.state, activeTurnId: result.activeTurnId ?? null, replayed: result.replayed ?? 0 });
+      if (entry && state && entry.state !== state) try { this.store.updateSession(sessionId, { state }); } catch {}
+      this.emit({ type: 'synced', sessionId, hostId: host.id, state: state ?? entry?.state ?? 'idle', activeTurnId, replayed });
       return result;
     }).finally(() => {
       this.syncing.delete(sessionId);
@@ -587,13 +593,20 @@ class HostRegistry {
 
 const isTurnId = (value) => typeof value === 'string' && ID_PATTERN.test(value);
 const isString = (value) => typeof value === 'string';
+const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isBoolean = (value) => typeof value === 'boolean';
+const optional = (value, check) => value === undefined || check(value);
+const SESSION_STATES = new Set(['idle', 'working', 'stopped', 'failed', 'interrupted']);
+const isRemoteDirectory = (value) => typeof value === 'string' && value.startsWith('/') && value.length <= 4096 && !value.includes('\0');
 function validEvent(event) {
   switch (event.type) {
-    case 'turn_started': return isTurnId(event.turnId) && isString(event.prompt) && isString(event.modelId) && isString(event.effort);
+    case 'turn_started': return isTurnId(event.turnId) && isString(event.prompt) && isString(event.modelId) && isString(event.effort)
+      && optional(event.modelName, isString) && optional(event.delivery, (value) => value === 'next' || value === 'queued') && optional(event.at, isString);
     case 'text': return isTurnId(event.turnId) && isString(event.text);
     case 'activity': return isTurnId(event.turnId) && isString(event.label);
-    case 'settled': return isTurnId(event.turnId);
-    case 'state': return isString(event.state);
+    case 'settled': return isTurnId(event.turnId) && optional(event.at, isString)
+      && optional(event.aborted, isBoolean) && optional(event.failed, isBoolean) && optional(event.interrupted, isBoolean);
+    case 'state': return SESSION_STATES.has(event.state);
     default: return isString(event.type);
   }
 }

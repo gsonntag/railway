@@ -28,9 +28,11 @@ function validEntry(entry) {
     && STATES.has(entry.state);
 }
 
+const OPTIONAL_TEXT_FIELDS = ['modelId', 'modelName', 'effort', 'delivery', 'activity', 'startedAt', 'settledAt'];
 function validTurn(turn) {
   return isObject(turn) && typeof turn.id === 'string' && typeof turn.prompt === 'string'
-    && typeof turn.text === 'string' && TURN_STATUSES.has(turn.status);
+    && typeof turn.text === 'string' && TURN_STATUSES.has(turn.status)
+    && OPTIONAL_TEXT_FIELDS.every((field) => turn[field] === undefined || typeof turn[field] === 'string');
 }
 
 function atomicWrite(path, data) {
