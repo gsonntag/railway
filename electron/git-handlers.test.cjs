@@ -130,6 +130,66 @@ test('failures reach the window as one short line, and commit and push do not ov
   assert.equal(run(work, 'rev-list', '--count', 'HEAD').trim(), '2');
 });
 
+test('a remote host\'s git replies are checked field by field; a malformed one becomes a short error', async (t) => {
+  const { work, run, handlers: local } = setup(t);
+  fs.writeFileSync(join(work, 'a.txt'), 'one\ntwo\n');
+  fs.writeFileSync(join(work, 'new.txt'), 'new\n');
+  let reply;
+  const asked = [];
+  const hosts = {
+    panelHost: (id) => (id === REMOTE ? { id: 'h1' } : null),
+    panelRequest: async (sessionId, type, params) => { asked.push([type, params]); return typeof reply === 'function' ? reply(type) : reply; },
+  };
+  const remote = createGitHandlers({ store: { get: () => undefined }, server: { sessions: new Map() }, hosts });
+  // Well-formed replies (what the relay's runner/git.cjs sends) come through unchanged.
+  const good = {
+    git_status: await local['git:status'](SESSION),
+    git_branches: await local['git:branches'](SESSION),
+  };
+  for (const view of ['uncommitted', 'unpushed', 'branch']) good[`git_diff_${view}`] = await local['git:diff'](SESSION, view);
+  reply = (type) => good[type];
+  assert.deepEqual(await remote['git:status'](REMOTE), good.git_status);
+  assert.deepEqual(await remote['git:branches'](REMOTE), good.git_branches);
+  for (const view of ['uncommitted', 'unpushed', 'branch']) {
+    reply = () => good[`git_diff_${view}`];
+    assert.deepEqual(await remote['git:diff'](REMOTE, view), good[`git_diff_${view}`]);
+  }
+  reply = { result: 'committed', commit: 'a'.repeat(40), branch: 'feature' };
+  assert.deepEqual(await remote['git:commit'](REMOTE, 'Message'), reply);
+  reply = { result: 'nothing_to_commit' };
+  assert.deepEqual(await remote['git:commit'](REMOTE, 'Message'), reply);
+  reply = { result: 'pushed', branch: 'feature', remote: 'origin', remoteBranch: 'feature', setUpstream: true, upToDate: false };
+  assert.deepEqual(await remote['git:push'](REMOTE), reply);
+  reply = { repo: false, extra: 'dropped' };
+  assert.deepEqual(await remote['git:status'](REMOTE), { repo: false });
+
+  const diff = good.git_diff_uncommitted;
+  const file = diff.files[0];
+  const malformed = {
+    'git:status': [{}, { repo: true }, { ...good.git_status, ahead: -1 }, { ...good.git_status, branch: 7 }, { ...good.git_status, base: 'main' }, { ...good.git_status, pushBlocked: 5 }],
+    'git:diff': [{}, { view: 'uncommitted' }, { ...diff, files: null }, { ...diff, notes: [1] }, { ...diff, view: 'other' },
+      { ...diff, files: [{ ...file, hunks: [{ header: '@@', lines: 'x' }] }] }, { ...diff, files: [{ ...file, status: 'evil' }] },
+      { ...diff, files: [{ ...file, path: null }] }, { ...diff, files: [{ ...file, hunks: [{ ...file.hunks[0], lines: [{ type: 'add', text: 3 }] }] }] },
+      { ...diff, commits: [{ sha: 1 }] }],
+    'git:branches': [{}, { local: 'main', remote: [], truncated: false }, { local: [], remote: [null], truncated: false }],
+    'git:commit': [{}, { result: 'done' }, { result: 'committed', commit: 42 }],
+    'git:push': [{}, { result: 'pushed' }, { result: 'pushed', branch: 'b', remote: 'origin', remoteBranch: ['x'], setUpstream: true, upToDate: false }],
+  };
+  const call = { 'git:status': () => remote['git:status'](REMOTE), 'git:diff': () => remote['git:diff'](REMOTE, 'uncommitted'), 'git:branches': () => remote['git:branches'](REMOTE),
+    'git:commit': () => remote['git:commit'](REMOTE, 'Message'), 'git:push': () => remote['git:push'](REMOTE) };
+  for (const [channel, replies] of Object.entries(malformed)) {
+    for (const bad of replies) {
+      reply = bad;
+      await assert.rejects(call[channel](), (error) => {
+        assert.match(error.message, /^The host sent an invalid git reply\.$/u, `${channel} ${JSON.stringify(bad).slice(0, 200)}`);
+        return true;
+      });
+    }
+  }
+  assert.ok(asked.every(([, params]) => params.sessionId === REMOTE));
+  assert.equal(run(work, 'rev-list', '--count', 'HEAD').trim(), '1');
+});
+
 test('registered handlers check the frame before running', async () => {
   const registered = new Map();
   const ipcMain = { handle: (channel, handler) => registered.set(channel, handler) };

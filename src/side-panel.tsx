@@ -1,8 +1,8 @@
 // The side panel on the right of the chat: a tab bar (Diff, then terminals) per session.
 // Terminal tabs run a shell (terminal-view.tsx); the Diff tab shows git changes (diff-view.tsx).
 import { FileDiff, PanelRightClose, Plus, SquareTerminal, X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
+import { Component, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react';
 import { TerminalView, closeTerminal, terminalBusy, useUnseenOutput } from './terminal-view';
 import { DiffTab, bridgeMessageWriter } from './diff-view';
 
@@ -254,9 +254,11 @@ export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settl
     </div>
     {state.tabs.map((tab) => <div key={tab.id} role="tabpanel" id={`panel-tabpanel-${tab.id}`} aria-labelledby={`panel-tab-${tab.id}`}
       className="side-panel-content" hidden={tab.id !== active.id} tabIndex={0}>
-      {tab.kind === 'diff'
-        ? <DiffTab sessionId={sessionId} visible={tab.id === active.id} ready={ready} remote={remote} settled={settled} writeMessage={bridgeMessageWriter()} />
-        : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote} ready={ready} attachTo={tab.terminalId} />}
+      <TabErrorBoundary title={tab.kind === 'diff' ? 'The Diff tab' : 'This terminal tab'}>
+        {tab.kind === 'diff'
+          ? <DiffTab sessionId={sessionId} visible={tab.id === active.id} ready={ready} remote={remote} settled={settled} writeMessage={bridgeMessageWriter()} />
+          : <TerminalView tabId={tab.id} sessionId={sessionId} title={tab.title} visible={tab.id === active.id} remote={remote} ready={ready} attachTo={tab.terminalId} />}
+      </TabErrorBoundary>
     </div>)}
     {confirming && <div className="side-panel-confirm" role="alertdialog" aria-modal="true" aria-labelledby="side-panel-confirm-title" aria-describedby="side-panel-confirm-text"
       onKeyDown={(event) => {
@@ -276,4 +278,22 @@ export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settl
       </div>
     </div>}
   </section>;
+}
+
+/** Keeps a tab that fails to draw from taking the whole window down: it shows a short error
+ *  and a button that draws the tab again. The error itself is not shown or logged. */
+class TabErrorBoundary extends Component<{ title: string; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return <div className="side-panel-placeholder" role="alert">
+      <p>{this.props.title} hit an error.</p>
+      <button type="button" onClick={() => this.setState({ failed: false })}>Reload tab</button>
+    </div>;
+  }
 }

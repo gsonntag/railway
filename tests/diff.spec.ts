@@ -322,6 +322,41 @@ test('git errors show as one short line in the tab', async ({ page }) => {
   await expect(diffPanel(page).getByRole('alert')).toHaveText('The push was rejected: origin/feature has commits this branch does not. Update the branch in a terminal, then push again.');
 });
 
+test('a malformed git reply shows an error in the tab, and the app stays usable', async ({ page }) => {
+  await openApp(page, 'changes');
+  await openDiff(page);
+  const uncommitted = section(page, /^Uncommitted/u);
+  await expect(uncommitted.getByRole('button', { name: /^src\/app\.ts/u })).toBeVisible();
+  const diffs = (await git(page)).diffs;
+  // A reply without a file list: that section says so, the others still show.
+  await setGit(page, { diffs: { ...diffs, uncommitted: {} as GitDiff } });
+  await diffPanel(page).getByRole('button', { name: 'Refresh diff' }).click();
+  await expect(uncommitted).toContainText('The diff could not be read.');
+  await expect(section(page, /^Branch vs origin\/main/u).getByRole('button', { name: /^src\/app\.ts/u })).toBeVisible();
+
+  // A file whose hunks are not a list breaks only the Diff tab, which can be reloaded.
+  const good = diffs.uncommitted as GitDiff;
+  await setGit(page, { diffs: { ...diffs, uncommitted: { ...good, files: [{ ...good.files[0], hunks: null as unknown as GitDiffHunk[] }] } } });
+  await diffPanel(page).getByRole('button', { name: 'Refresh diff' }).click();
+  await uncommitted.getByRole('button', { name: /^src\/app\.ts/u }).click();
+  await expect(diffPanel(page).getByRole('alert')).toContainText('The Diff tab hit an error.');
+  // The rest of the window still works: the chat and the session list.
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Local project');
+  await setGit(page, { diffs });
+  await selectSession(page, 'Remote project');
+  await selectSession(page, 'Local project');
+  // The panel stays open on the Diff tab, which is drawn afresh.
+  await expect(uncommitted.getByRole('button', { name: /^src\/app\.ts/u })).toBeVisible();
+  await uncommitted.getByRole('button', { name: /^src\/app\.ts/u }).click();
+  await setGit(page, { diffs: { ...diffs, uncommitted: { ...good, files: [{ ...good.files[0], hunks: null as unknown as GitDiffHunk[] }] } } });
+  await diffPanel(page).getByRole('button', { name: 'Refresh diff' }).click();
+  await expect(diffPanel(page).getByRole('alert')).toContainText('The Diff tab hit an error.');
+  await setGit(page, { diffs });
+  await diffPanel(page).getByRole('button', { name: 'Reload tab' }).click();
+  await expect(uncommitted.getByRole('button', { name: /^src\/app\.ts/u })).toBeVisible();
+  await expect(page.getByLabel('Model')).toBeEnabled();
+});
+
 test('a 10,000-line diff renders without freezing, drawn in steps, with the cut-short notes', async ({ page }) => {
   await openApp(page, 'large');
   await openDiff(page);

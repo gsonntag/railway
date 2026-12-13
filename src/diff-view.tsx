@@ -48,6 +48,10 @@ export function errorText(error: unknown, fallback = 'git failed.') {
   return line.length > 240 ? `${line.slice(0, 237)}...` : line;
 }
 
+// main checks every reply from a remote host; these guard the drawing code against the rest.
+const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isDiff = (value: unknown): value is GitDiff => isRecord(value) && Array.isArray(value.files) && Array.isArray(value.notes);
+
 function storedBase(sessionId: string) {
   try { return window.localStorage.getItem(baseKey(sessionId)) ?? ''; } catch { return ''; }
 }
@@ -125,6 +129,11 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
       return;
     }
     if (!mounted.current) return;
+    if (!isRecord(next) || typeof next.repo !== 'boolean') {
+      setStatus(null);
+      setStatusError('The repository could not be read.');
+      return;
+    }
     if (!next.repo) {
       setStatusError('');
       setStatus(next);
@@ -133,7 +142,7 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
     }
     const [loaded, branchList] = await Promise.all([
       Promise.all(VIEWS.map((view) => git.diff(sessionId, view, picked).then(
-        (data): ViewState => ({ data, error: '' }),
+        (data): ViewState => (isDiff(data) ? { data, error: '' } : { data: null, error: 'The diff could not be read.' }),
         (error: unknown): ViewState => ({ data: null, error: errorText(error, 'The diff could not be read.') })))),
       git.branches(sessionId).catch(() => null),
     ]);
@@ -141,7 +150,7 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
     setStatusError('');
     setStatus(next);
     setViews({ uncommitted: loaded[0], unpushed: loaded[1], branch: loaded[2] });
-    if (branchList) setBranches({ local: branchList.local, remote: branchList.remote });
+    if (isRecord(branchList) && Array.isArray(branchList.local) && Array.isArray(branchList.remote)) setBranches({ local: branchList.local, remote: branchList.remote });
   }
 
   /** Reads everything again. A request while one runs reads once more when it ends. */

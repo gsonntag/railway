@@ -60,12 +60,12 @@ function createGitHandlers({ store, server, gitOptions = {}, hosts }) {
     server,
     messages: { remote: 'The Diff tab for remote sessions is not available in this window.', none: 'Send a first message in this session to see its changes.' },
   });
-  // A remote session's git runs on its host; the reply (from an untrusted host) must be an object.
+  // A remote session's git runs on its host; its reply (from an untrusted host) is checked by `check`.
   const onHost = (sessionId) => {
     validateSessionId(sessionId);
     return Boolean(hosts?.panelHost(sessionId));
   };
-  const remote = async (sessionId, type, params = {}, timeout = 60_000) => checkReply(await hosts.panelRequest(sessionId, type, { sessionId, ...params }, timeout));
+  const remote = async (sessionId, type, params, check, timeout = 60_000) => check(await hosts.panelRequest(sessionId, type, { sessionId, ...params }, timeout));
   // One commit or push at a time per folder; reads may run alongside.
   const writing = new Set();
   async function exclusive(cwd, operation) {
@@ -77,30 +77,30 @@ function createGitHandlers({ store, server, gitOptions = {}, hosts }) {
   const handlers = {
     'git:status': async (sessionId, picked) => {
       const options = { ...gitOptions, base: base(picked) };
-      if (onHost(sessionId)) return remote(sessionId, 'git_status', options.base ? { base: options.base } : {});
+      if (onHost(sessionId)) return remote(sessionId, 'git_status', options.base ? { base: options.base } : {}, checkStatus);
       return git.status(await sessionFolder(sessionId), options);
     },
     'git:diff': async (sessionId, name, picked) => {
       const options = { ...gitOptions, base: base(picked) };
       const selected = view(name);
-      if (onHost(sessionId)) return remote(sessionId, 'git_diff', { view: selected, ...(options.base ? { base: options.base } : {}) });
+      if (onHost(sessionId)) return remote(sessionId, 'git_diff', { view: selected, ...(options.base ? { base: options.base } : {}) }, (reply) => checkDiff(reply, selected));
       return git.diff(await sessionFolder(sessionId), selected, options);
     },
     'git:branches': async (sessionId) => {
-      if (onHost(sessionId)) return remote(sessionId, 'git_branches');
+      if (onHost(sessionId)) return remote(sessionId, 'git_branches', {}, checkBranches);
       return git.listBranches(await sessionFolder(sessionId), gitOptions);
     },
     'git:commit': async (sessionId, text) => {
       const checked = message(text);
       if (onHost(sessionId)) {
         if (checked.length > MAX_COMMIT_MESSAGE || checked.includes('\0')) throw new Error('That commit message is too long for a remote session.');
-        return remote(sessionId, 'git_commit', { message: checked });
+        return remote(sessionId, 'git_commit', { message: checked }, checkCommit);
       }
       const cwd = await sessionFolder(sessionId);
       return exclusive(cwd, () => git.commit(cwd, checked, gitOptions));
     },
     'git:push': async (sessionId) => {
-      if (onHost(sessionId)) return remote(sessionId, 'git_push');
+      if (onHost(sessionId)) return remote(sessionId, 'git_push', {}, checkPush);
       const cwd = await sessionFolder(sessionId);
       return exclusive(cwd, () => git.push(cwd, gitOptions));
     },
@@ -114,9 +114,108 @@ function createGitHandlers({ store, server, gitOptions = {}, hosts }) {
   }]));
 }
 
-function checkReply(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new HostError('The host sent an invalid reply.', 'invalid_response');
-  return value;
+// ---- Replies from a host's relay ---------------------------------------------------
+// A host is not trusted (like the checks in ssh-host.cjs): each git reply is checked and copied
+// field by field, so a malformed one becomes a short error instead of reaching the window.
+const invalidReply = () => new HostError('The host sent an invalid git reply.', 'invalid_response');
+const isRecord = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isText = (value, max = 4096) => typeof value === 'string' && value.length <= max;
+const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+const isFlag = (value) => typeof value === 'boolean';
+const orNull = (check) => (value) => value === null || check(value);
+const FILE_STATUSES = new Set(['added', 'modified', 'deleted', 'renamed', 'copied', 'typechange', 'unmerged', 'unknown']);
+const LINE_TYPES = new Set(['add', 'del', 'context', 'note']);
+const MODE = /^[0-7]{6}$/u;
+
+/** Checks `value` against `fields` ({ name: check }); copies the checked fields only. */
+function record(value, fields, optional = {}) {
+  if (!isRecord(value)) throw invalidReply();
+  const result = {};
+  for (const [name, check] of Object.entries(fields)) {
+    if (!check(value[name])) throw invalidReply();
+    result[name] = value[name];
+  }
+  for (const [name, check] of Object.entries(optional)) {
+    if (value[name] === undefined) continue;
+    if (!check(value[name])) throw invalidReply();
+    result[name] = value[name];
+  }
+  return result;
+}
+
+const isTextList = (max) => (value) => Array.isArray(value) && value.length <= max && value.every((item) => isText(item, 1000));
+const baseRef = (value) => record(value, { name: (name) => isText(name, 300), source: (source) => isText(source, 64) });
+const optionalBase = (value) => (value === null ? null : baseRef(value));
+
+function checkStatus(value) {
+  if (isRecord(value) && value.repo === false) return { repo: false };
+  const result = record(value, {
+    repo: (repo) => repo === true, branch: orNull((v) => isText(v, 300)), detached: isFlag, empty: isFlag, head: orNull((v) => isText(v, 100)),
+    upstream: orNull((v) => isText(v, 600)), upstreamGone: isFlag, ahead: isCount, behind: isCount, changes: isCount, hasOrigin: isFlag,
+  }, { pushBlocked: orNull((v) => isText(v, 1000)) });
+  if (!('base' in value) || !('baseError' in value)) throw invalidReply();
+  result.base = optionalBase(value.base);
+  result.baseError = value.baseError === null ? null : record(value.baseError, { code: (v) => isText(v, 64), message: (v) => isText(v, 1000) });
+  return result;
+}
+
+function checkLine(value) {
+  return record(value, { type: (v) => LINE_TYPES.has(v), text: (v) => typeof v === 'string' }, { oldLine: isCount, newLine: isCount });
+}
+
+function checkHunk(value) {
+  const result = record(value, { header: (v) => typeof v === 'string', oldStart: isCount, oldLines: isCount, newStart: isCount, newLines: isCount });
+  if (!Array.isArray(value.lines)) throw invalidReply();
+  result.lines = value.lines.map(checkLine);
+  return result;
+}
+
+function checkFile(value) {
+  const result = record(value, {
+    status: (v) => FILE_STATUSES.has(v), path: (v) => isText(v) && v.length > 0, oldPath: orNull((v) => isText(v) && v.length > 0),
+    oldMode: (v) => v === undefined || MODE.test(v), newMode: (v) => v === undefined || MODE.test(v),
+    additions: isCount, deletions: isCount, binary: isFlag,
+  }, { truncated: isFlag, omitted: isFlag, kind: (v) => v === 'repository', note: (v) => isText(v, 1000) });
+  if (result.oldMode === undefined) delete result.oldMode;
+  if (result.newMode === undefined) delete result.newMode;
+  if (!Array.isArray(value.hunks)) throw invalidReply();
+  result.hunks = value.hunks.map(checkHunk);
+  result.truncated ??= false;
+  result.omitted ??= false;
+  return result;
+}
+
+function checkCommitSummary(value) {
+  return record(value, { sha: (v) => isText(v, 100), shortSha: (v) => isText(v, 100), subject: (v) => isText(v, 1000), author: (v) => isText(v, 1000), time: (v) => Number.isFinite(v) });
+}
+
+function checkDiff(value, view) {
+  const result = record(value, { view: (v) => v === view, truncated: isFlag, notes: isTextList(100) }, { upstream: orNull((v) => isText(v, 600)), mergeBase: (v) => isText(v, 100) });
+  if (!Array.isArray(value.files)) throw invalidReply();
+  result.files = value.files.map(checkFile);
+  result.notes = [...result.notes];
+  if (value.base !== undefined) result.base = optionalBase(value.base);
+  if (value.commits !== undefined) {
+    if (!Array.isArray(value.commits)) throw invalidReply();
+    result.commits = value.commits.map(checkCommitSummary);
+  }
+  return result;
+}
+
+function checkBranches(value) {
+  const result = record(value, { local: isTextList(100_000), remote: isTextList(100_000), truncated: isFlag });
+  return { local: [...result.local], remote: [...result.remote], truncated: result.truncated };
+}
+
+function checkCommit(value) {
+  if (isRecord(value) && value.result === 'nothing_to_commit') return { result: 'nothing_to_commit' };
+  return record(value, { result: (v) => v === 'committed' }, { commit: (v) => isText(v, 100), branch: orNull((v) => isText(v, 300)) });
+}
+
+function checkPush(value) {
+  return record(value, {
+    result: (v) => v === 'pushed', branch: (v) => isText(v, 300), remote: (v) => isText(v, 300), remoteBranch: (v) => isText(v, 300), setUpstream: isFlag, upToDate: isFlag,
+  });
 }
 
 // Errors that are already short and free of paths, diffs and replies pass through; anything
