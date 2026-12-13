@@ -321,3 +321,29 @@ Every commit passed `npm run typecheck`, `npm test` and `npm run test:browser`. 
 - The fake Pi gained streamed chunks, a session-file stand-in (only when `RAILYARD_FAKE_SESSION_FILES=1`), and protection so a stopped turn's output cannot leak into the next one.
 - R7 includes a fix to R5 code: the idle disconnect after a catch-up was scheduled while the catch-up still counted as running, so an auto-reconnected host never let go.
 - The `saved-sessions` review fixes announced during this work (Pi exit forgetting the session, `closedByRailyard`, the newer-index rule, `realpath` in `smoke.mjs`, fake Pi crash and accept delay) were not on the remote when checked. Only the session ID rule was matched here (`relay/protocol.cjs`), and `smoke-remote.mjs` uses `realpath`. The Pi-exit and `closedByRailyard` changes must be ported into `runner/pi-runner.cjs` when that branch is merged, since `LocalServer` now delegates to it.
+
+### Review fixes (on remote-hosts-integration)
+
+Each fix has a test that failed before it.
+
+| Item | Fix | Test |
+| --- | --- | --- |
+| 1 | Catch-up reloads the cached transcript whenever events were replayed, also for sessions started in this run | `smoke-remote.mjs`: SSH dropped mid-turn, host kept unreachable until the turn ends |
+| 2 | The relay lock counts as held only while `relay.sock` answers, or while young (a daemon starting) | `relay.test.cjs`: stale `relay.pid` naming a live unrelated process |
+| 3 | `disconnect()`/`remove()` during a connect cancel it, and a late connection is closed | `hosts.test.cjs` |
+| 4 | Event session IDs follow the ID rule; malformed events are skipped without throwing; inspect, check_auth, thinking_levels and list_directories responses are shape-checked | `hosts.test.cjs` |
+| 5 | `ForwardAgent=no`, `ForwardX11=no`, `ClearAllForwardings=yes`; the daemon starts with the `passEnv()` allowlist | `ssh-host.test.cjs`, `background.test.cjs`; container: with `ForwardAgent yes` in the config, no `SSH_*` variable reaches the relay or Pi (`tests/real-ssh/agent-check.cjs`) |
+| 6 | A relay log behind the saved cursor resets the cursor and rebuilds the transcript from seq 0 | `hosts.test.cjs` |
+| 7 | A subscribe's timeout restarts with each replayed event; a crashing daemon kills its Pi processes first | `relay.test.cjs` (two tests) |
+| 8 | The "Connecting…" notice clears when the host's Pi is ready; the message stays in the composer | `smoke-remote.mjs` |
+| Extra | The daemon's stdout and stderr move to the new `relay.log` after rotation | `background.test.cjs` |
+| Extra | A test fails if a file the packaged app loads is missing from `forge.config.cjs`'s allowlist | `forge-allowlist.test.cjs` |
+
+An independent review of these fixes confirmed four more problems, each fixed with a test: object-valued turn fields from a host could crash the renderer; daemons starting together against a stale lock could both run (four daemons, 25 trials); a non-object event stalled the cursor; and `SendEnv`/`SetEnv` in `ssh_config` could send local environment variables (including API keys) to a host. ssh now runs with a minimal environment and a pinned `SetEnv`.
+
+Open (plausible, not fixed):
+- **The daemon's environment allowlist also drops the host's own shell settings.** These include provider API keys exported in shell startup files, `HTTPS_PROXY`, `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE`. A host whose Pi relied on them now fails to sign in. This is the shell-environment case of the host-setup plan.
+- **`followLog` can lose output in rare cases.** A threadpool open racing the descriptor swap can leave fd 1 or 2 on another file. Two rotations between daemon log lines leave the streams on a deleted file.
+- **Pi's own subprocesses survive a crash.** `killAll()` kills Pi on a daemon crash, but not the tool subprocesses Pi started.
+- **A cancelled connect can leave an ssh child running.** `SshHost.cancel()` does not kill a check or upload ssh child that is already running. It ends at its own timeout.
+- **A gap during a relay-log reset sends `synced` twice.** If a live event arrives between the first subscribe response and the replay from 0, a second subscribe starts.
