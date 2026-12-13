@@ -247,3 +247,77 @@ When that work starts, it needs its own plan covering account and host enrollmen
 - Pi `docs/rpc.md`, `docs/rpc-commands.md`, `docs/sessions.md`, `docs/cli.md`
 - `ssh(1)` and `ssh_config(5)`: `BatchMode`, `ServerAliveInterval`
 - `loginctl(1)`: `enable-linger`; `logind.conf(5)`: `KillUserProcesses`
+
+## Execution record
+
+Implemented on branch `remote-hosts-impl`, based on `origin/remote-hosts` (89a02ff), December 2026. Client: Ubuntu 24.04.4 LTS arm64 (Oracle Cloud VM), Node 22.22.2, Electron 45.7.0, Xvfb. Local Pi was upgraded from 1.0.4 to 1.10.0 before work began. The baseline (`typecheck`, `test`, `test:browser`, `build`, `package`, `xvfb-run -a npm run test:app`) passed before any change.
+
+Every commit passed `npm run typecheck`, `npm test` and `npm run test:browser`. `npm run package && xvfb-run -a npm run test:app` passed before the R5, R6 and R7 commits, and again before the R8 commit.
+
+"Container" below means an Ubuntu 24.04.5 LTS aarch64 sshd container (`tests/real-ssh/Dockerfile`) running systemd and systemd-logind, with Node 22.22.2. It was reached with the system `ssh`, a throwaway key and a temporary `ssh_config`/`known_hosts`, over a private Docker network. Its `pi` is Railyard's fake Pi (reports 1.9.1), because no signed-in Pi was available on a test host. The user's SSH keys, `~/.ssh/config` and `known_hosts` were not touched.
+
+### Results
+
+| Criterion | Result | How |
+| --- | --- | --- |
+| R1.1 runner loads in plain Node | Passed | `runner/pi-runner.test.cjs` |
+| R1.2 local behavior unchanged | Passed | Existing `local-server` and `session-store` tests unedited; `test:browser` and the packaged smoke pass |
+| R2.1 start, prompt, gap-free events | Passed | `relay/relay.test.cjs` (local test transport) |
+| R2.2 catch-up from `afterSeq` | Passed | `relay/relay.test.cjs` |
+| R2.3 two clients, busy prompt rejected | Passed | `relay/relay.test.cjs` |
+| R2.4 killed daemon marks session interrupted | Passed | `relay/relay.test.cjs` |
+| R2.5 idle exit, not while working | Passed | `relay/relay.test.cjs` |
+| R2.6 insecure folder refused, no TCP port | Passed on Linux (`ss`) | `relay/relay.test.cjs`; the `lsof` path was not run (no macOS) |
+| R3.1 close SSH mid-turn, reconnect | Passed on container; **not run on macOS** (no macOS host available); **not run on a non-container Linux host** | `tests/real-ssh/background-check.cjs close`: daemon alive, 7 events replayed, last seq 12, session file complete. Detachment (new session, no tty, log fds) and log rotation also in `relay/background.test.cjs` |
+| R3.2 client sleep or network loss | Passed on container (network loss and a SIGSTOP'd client); not run on macOS | `background-check.cjs network` (Docker network disconnected mid-turn, 8 replayed, last seq 13) and `sleep` (client stopped 9 s, connection survived, last seq 12) |
+| R3.3 `KillUserProcesses=yes`, no linger | Passed on container | `hello` reports `killUserProcesses: true, linger: false`, Railyard shows the `loginctl enable-linger` message, and the daemon dies at logout as expected. With linger on, the relay starts as `systemd-run --user` unit and survives logout; the close scenario passes |
+| R4.1 fresh host installs and is ready | Passed | `electron/ssh-host.test.cjs` (fake ssh); container |
+| R4.2 reconnect uploads nothing | Passed | Fake ssh; container |
+| R4.3 corrupt upload deleted, `current` kept | Passed | Fake ssh; container |
+| R4.4 busy old relay not stopped | Passed | Fake ssh; container (same pid, still on the old version, `current` updated) |
+| R4.5 specific messages, no raw ssh output | Passed | Fake ssh for every listed failure; container for host key, refused key, unreachable and linger |
+| R4.6 metacharacter alias rejected before ssh | Passed | `electron/ssh-host.test.cjs` |
+| R5.1 no SSH at launch, no ssh child | Passed | `electron/hosts.test.cjs`; packaged remote smoke |
+| R5.2 opening connects only that host | Passed | `electron/hosts.test.cjs` |
+| R5.3 transcript hash matches relay log after a drop | Passed | `electron/hosts.test.cjs` (ssh killed mid-turn) |
+| R5.4 local sessions unchanged | Passed, with one edit | `electron/smoke.mjs` passes; its expected bridge key list gained `hosts` and `openSession` (see deviations) |
+| R6.1 add host, remote folder, streamed reply | Passed | `electron/smoke-remote.mjs` (fake ssh, fake Pi); container with the packaged app (`tests/real-ssh/app-check.mjs`); not run on macOS |
+| R6.2 quit mid-turn, last seen working, catch up | Passed | Same two checks; not run on macOS |
+| R6.3 unreachable host shows cache, error, Retry | Passed | `electron/smoke-remote.mjs` |
+| R6.4 Stop ends a remote turn, relay reports stopped | Passed | Same two checks; not run on macOS |
+| R6.5 850 × 560 layout | Passed | `electron/smoke-remote.mjs`, screenshots at 1280 × 800 and 850 × 560 (not committed) |
+| R7.1 setting off: no connection | Passed | `electron/smoke-remote.mjs` (host with a working session and the setting off is not contacted); R5.1 tests |
+| R7.2 setting on and working: connect that host only, catch up unopened | Passed | `electron/smoke-remote.mjs`; `electron/hosts.test.cjs` |
+| R7.3 setting on, nothing working: no connection | Passed | `electron/smoke-remote.mjs`; `electron/hosts.test.cjs` |
+| R8 README and platform table | Passed | Reviewed against this record |
+
+### Host matrix
+
+| Client | Host OS and architecture | Host Node | Host Pi | Criteria checked |
+| --- | --- | --- | --- | --- |
+| Ubuntu 24.04.4 arm64, packaged app (Electron 45.7.0) | Ubuntu 24.04.5 LTS aarch64, container, `KillUserProcesses=no` | 22.22.2 | Fake Pi (1.9.1) | R3.1, R3.2, R4.1–R4.5, R6.1, R6.2, R6.4 |
+| Ubuntu 24.04.4 arm64 (relay client scripts) | Ubuntu 24.04.5 LTS aarch64, container, `KillUserProcesses=yes`, with and without linger | 22.22.2 | Fake Pi (1.9.1) | R3.3, R4.5 (linger message) |
+
+### Checks not run
+
+- Every macOS host check (R2.6 with `lsof`, R3.1, R3.2, R4 real, R6 manual): no macOS machine was reachable.
+- A real, non-container Linux host: the container stood in, as the plan allows. A real Ubuntu host should repeat R3.1, R3.2 and R6 before release.
+- Real Pi on a remote host: the host Pi was the fake, so no real model request was made remotely. Locally, Pi 1.10.0 is installed, and the existing local checks use the fake Pi as before.
+- A real laptop sleep: R3.2 used a stopped ssh client process and a dropped network instead.
+
+### Deviations and decisions
+
+- Commit titles are descriptive, since the plan's commit section gives none.
+- `ssh` also gets `-o ConnectTimeout=20`, and `--` before the alias, so a slow or hostile name cannot hang or become an option. The alias pattern also refuses a leading `-`.
+- `KillUserProcesses` is read with `busctl` from logind, since `loginctl show-user` does not expose it; linger comes from `loginctl show-user`. With `KillUserProcesses=yes` and linger on, the daemon starts through `systemd-run --user`, because linger alone does not protect processes left in the login session's scope.
+- An idle relay of a different version restarts into the installed one when Railyard says hello; a busy one keeps running, as specified.
+- In the relay, Pi stopping after its 15-minute idle time is not a failure; the next prompt resumes the session with the same `--session-id`.
+- R6's smoke test is a second script, `electron/smoke-remote.mjs`, run by `npm run test:app` after `electron/smoke.mjs`, so the existing smoke stays unchanged for R5.4. The only edit to `smoke.mjs` is its expected list of bridge keys, which now includes `hosts` and `openSession`.
+- The sidebar heading reads "Sessions" (the navigation keeps its "Local sessions" accessible name), since it now lists remote sessions too.
+- `RAILYARD_SSH_CONFIG` (passed to `ssh -F`) was added for tests and advanced use.
+- The host check and the relay launcher add common user install folders (Pi's bin, `~/.local/bin`, Homebrew and others) to `PATH`, because non-interactive SSH often lacks them.
+- A host is disconnected after a short grace period once none of its sessions is open or working and the user has not connected it by hand.
+- Rotating `relay.log` leaves the running daemon's inherited standard streams on the rotated file; the relay's own log lines go to the new file.
+- The fake Pi gained streamed chunks, a session-file stand-in (only when `RAILYARD_FAKE_SESSION_FILES=1`), and protection so a stopped turn's output cannot leak into the next one.
+- R7 includes a fix to R5 code: the idle disconnect after a catch-up was scheduled while the catch-up still counted as running, so an auto-reconnected host never let go.
+- The `saved-sessions` review fixes announced during this work (Pi exit forgetting the session, `closedByRailyard`, the newer-index rule, `realpath` in `smoke.mjs`, fake Pi crash and accept delay) were not on the remote when checked. Only the session ID rule was matched here (`relay/protocol.cjs`), and `smoke-remote.mjs` uses `realpath`. The Pi-exit and `closedByRailyard` changes must be ported into `runner/pi-runner.cjs` when that branch is merged, since `LocalServer` now delegates to it.
