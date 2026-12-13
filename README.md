@@ -37,37 +37,77 @@ Railyard can also run Pi sessions on a Linux or macOS machine you reach over SSH
 
 **Requirements on the remote machine**
 
-- SSH access with a key or SSH agent. Railyard runs your system `ssh` in batch mode, so `ssh <host>` must already work in a terminal without a password or two-factor prompt. Railyard never copies SSH keys to the host, copies Pi credentials only when you start a copy (see [Copy a Pi setup](#copy-a-pi-setup)), and accepts the host's key only through your normal `known_hosts`.
-- Node.js 22.13 or newer.
-- Pi 1.9.1 or newer, installed **on that machine**. Pi on the host uses its own credentials there. Sign in there, or copy your Pi setup from this computer.
-- Linux or macOS. Windows hosts are not supported.
+- SSH access. Railyard runs your system `ssh` in batch mode, so in the end `ssh <host>` must work without a password or two-factor prompt. If it doesn't yet, host setup opens a terminal with `ssh-copy-id` for you (see [Host setup](#host-setup)).
+- Linux (glibc, x64 or arm64) or macOS. Windows hosts and musl-based Linux such as Alpine are not supported, unless the host already has Node.js 22.13 or newer.
+- Nothing else. Railyard uses a Node.js 22.13 or newer and a Pi 1.9.1 or newer that it finds on the host, and installs its own otherwise. Pi on the host uses its own sign-ins there. Sign in there, or copy your Pi setup from this computer.
 
-Add a host under **Hosts** in the sidebar with an SSH alias from `~/.ssh/config` or `user@host`. Railyard connects once to check the machine and install the relay. If something is missing, it says what to run. Railyard connects to a host only when you open one of its sessions, connect by hand, or turn on "Reconnect automatically when sessions were working" for that host. It disconnects again when none of the host's sessions are open or working.
+Add a host under **Hosts** in the sidebar with an SSH alias from `~/.ssh/config` or `user@host`. Railyard connects once, checks the machine step by step and sets it up (see [Host setup](#host-setup)). Railyard connects to a host only when you open one of its sessions, connect by hand, or turn on "Reconnect automatically when sessions were working" for that host. It disconnects again when none of the host's sessions are open or working.
 
 **What Railyard installs, and where**
 
-Everything is in `~/.railyard/relay/` on the host, which is readable only by your user:
+Everything is in `~/.railyard/` on the host, which is readable only by your user. The relay is in `~/.railyard/relay/`:
 
 - `<version>/railyard-relay.cjs` and its launcher, with `current` pointing at the version in use. Each upload is checked against its SHA-256 before it is used.
 - `relay.sock`, the Unix socket that Railyard's SSH connection talks to. The relay opens no network port.
 - `sessions/<id>/`, the event log and state of each remote session. These hold everything in the conversation: prompts, replies, tool arguments, command output and file contents. Pi's own session files are under `~/.pi/agent/sessions/` on the host, as for local sessions.
 - `relay.log`, which records starts, stops and errors but never prompts, replies or tool output. It is rotated at 5 MB.
 
+When the host needs them, Railyard also installs:
+
+- **Node.js** in `~/.railyard/node/<version>/`, for example `~/.railyard/node/v22.24.0/`. Only the newest two are kept.
+- **Pi** in `~/.railyard/pi/<version>/`, for example `~/.railyard/pi/1.10.0/`. The newest older one is kept too.
+
 The relay exits by itself after 30 minutes with no connected client, no working session and no open terminal. A newer Railyard installs its relay next to the old one. A relay that is still working finishes on its old version first.
 
-**Removing it.** Removing a host in Railyard only forgets it on this computer. Nothing on the remote machine is changed. To remove the relay and its saved remote sessions, run this on the host once no Railyard session is working there:
+**Removing it.** **Remove Railyard from this host…** in the host panel stops the relay there, with its terminals and any Pi work, and deletes `~/.railyard`: the relay, its saved remote sessions, and Railyard's Node.js and Pi. It leaves `~/.pi` (Pi's settings, sign-ins and sessions) alone and says so. The host stays in the list, so its transcripts stay readable here. **Connect** sets it up again from scratch. Removing a host from the list only forgets it on this computer and changes nothing on the host.
 
-```sh
-kill "$(cat ~/.railyard/relay/relay.pid)" 2>/dev/null; rm -rf ~/.railyard
-```
-
-**Linux hosts that stop processes at logout.** Some Linux systems set `KillUserProcesses=yes` in systemd-logind, which stops every process of yours when your last session ends, including the relay. Railyard detects this and asks you to run `loginctl enable-linger` on the host. It never changes the setting itself. With linger on, the relay starts as a systemd user unit (`systemd-run --user`) so it survives logout.
+**Linux hosts that stop processes at logout.** Some Linux systems set `KillUserProcesses=yes` in systemd-logind, which stops every process of yours when your last session ends, including the relay. Host setup offers **Keep work running after you log out of <host>**, which runs `loginctl enable-linger` without `sudo`. If the host refuses, it opens a terminal with `ssh -t <host> sudo loginctl enable-linger <user>` for you to run. With linger on, the relay starts as a systemd user unit (`systemd-run --user`) so it survives logout.
 
 **Remote work continues after you quit.** Quitting Railyard, closing the laptop, or losing the network does not stop a remote turn, and Railyard does not ask before quitting. The session shows "Last seen working" until Railyard reconnects and catches up. Use Stop while connected to end a turn.
 
 **The remote folder is not a sandbox.** As on this computer, Pi's tools run as your user on the host and can reach anything that user can reach. Choose remote folders you trust.
 
 To use a different SSH configuration file, for example in tests, set `RAILYARD_SSH_CONFIG` to its absolute path before launching Railyard. It is passed to `ssh -F`.
+
+### Host setup
+
+Adding or connecting a host shows a checklist in the host row. Each step shows ✓ when it passed, a spinner while it runs, ⚠ with a button when it needs you, or ✕ with a message. Passed steps fold into "N checks passed". The steps, in order:
+
+1. Reach the host
+2. Host key
+3. SSH sign-in
+4. Platform
+5. Node.js
+6. Pi
+7. Keep work running after logout
+8. Relay folder
+9. Install the relay
+10. Start the relay
+11. Pi sign-in
+
+Railyard fixes what it can, in this order:
+
+- **Automatic.** The fix stays in your own account, needs no `sudo` and no secret, and is checked. Railyard does it and says what it did:
+  - Finds a Node.js 22.13 or newer (nvm, fnm, Volta, asdf, mise, Homebrew, `/usr/local`), or installs its own. When the host can't download it, this computer downloads it, checks it and uploads it.
+  - Finds a Pi 1.9.1 or newer, updates an old one in place when it updates itself (an npm install, or Pi's own installer), or installs its own. It never updates Pi while a Pi turn runs on that host.
+  - Fixes the permissions of a relay folder you own, uploads a damaged relay again, and starts the relay a second time.
+  - Loads your shell's environment for Pi (below).
+- **One click.** The fix is safe but needs your consent. A button says what will happen:
+  - **Check and trust the host key…** for a host you haven't connected to before (below).
+  - **Keep work running after you log out of <host>** (linger).
+  - **Copy Pi setup from this computer…** when Pi on the host isn't signed in (see [Copy a Pi setup](#copy-a-pi-setup)).
+- **Assisted.** A person must type a secret: a password, an account sign-in or `sudo`. Railyard opens a terminal tab with the exact command, for example `ssh-copy-id dev`, `ssh -t dev sudo loginctl enable-linger me` or `ssh -t dev … pi auth login <provider>`. The command line is shown above the terminal with a copy button. Railyard never types into that terminal and never reads or stores what you type. When the command ends, Railyard checks the host again. Without terminals, the step shows the command with a copy button. Installing git on a host for the Diff tab works the same way (`sudo apt-get install git` and so on).
+- **Explained.** Nothing can fix it from here, for example an unreachable host, an unsupported platform, too little disk space, or a relay folder owned by another user. The step says what is wrong and what to do next.
+
+Railyard never runs `sudo` by itself, never edits your shell startup files (`.bashrc`, `.zshrc`, `.profile`) and never replaces system packages.
+
+**Pinned versions.** Railyard's Node.js is **v22.24.0**. Every archive's SHA-256 is pinned in Railyard's source and checked before it is unpacked. Railyard's Pi is **1.10.0**, installed the way Pi's own installer does it: `npm ci` with Pi's lockfile, so all 123 packages are checked against their integrity hashes. An old npm Pi is updated to the same pinned 1.10.0 package. An old Pi from Pi's own installer is updated with its own `pi update --self`, which goes to Pi's latest release and can't be pinned. Updating the pinned versions is a normal code change. The checklist's Node.js and Pi steps say which ones a host uses, and whether Railyard installed or updated them.
+
+**Host keys.** The first time, the host key step offers **Check and trust the host key…**. It shows the SHA256 fingerprint of each of the host's keys. Compare it with the host's own, for example `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the host. Nothing is trusted until you click **Trust and connect**. Then `ssh` itself adds the key to the `known_hosts` file it uses, and Railyard checks that it is the key you saw. If the host shows another key by then, nothing is trusted. A **changed** host key is never accepted by any button: it can mean an attack. Only if you know the host was reinstalled, run the `ssh-keygen -R <host>` command Railyard shows, then check the new key. Hosts reached through `ProxyJump` or `ProxyCommand` can't be checked this way. Connect once with `ssh <host>` in a terminal instead.
+
+**Shell environment.** Pi on a host often needs settings that live in your shell startup files, for example `AZURE_OPENAI_BASE_URL`, or tools added to `PATH`. Many `.bashrc` files stop early when the shell is not interactive, so a plain SSH command never sees them. The relay therefore reads your login shell's environment the way VS Code Remote does: it runs `$SHELL -ilc` with no input and a 10 second limit, and starts Pi, git and the commit-message helper with that environment. Railyard's Node.js stays first on `PATH`. The environment is never logged and never sent to Railyard. The host panel only says whether it was loaded, with which shell, and why not if it failed. Pi then uses the plain SSH environment. After you change a startup file, use **Reload environment** in the host panel. It restarts Pi processes that are idle; working sessions pick the change up when their Pi next starts. Terminals always start your own login shell and don't need it.
+
+**Test Pi.** **Test Pi** in the host panel sends Pi on the host a one-word prompt with its default model, without tools and without saving a session. It shows Pi's reply, or Pi's own error, for example "Azure OpenAI base URL is required". The result is shown only in the window, never logged or stored. A turn that fails in a session also shows Pi's own error under the turn and in the banner.
 
 ### Copy a Pi setup
 
@@ -112,8 +152,10 @@ Rewriting `models.json` drops its comments. The backup keeps them.
 | --- | --- | --- | --- | --- |
 | Ubuntu 24.04.4 arm64, packaged app (Electron 45.7.0) | Ubuntu 24.04.5 LTS aarch64, sshd test container with systemd-logind, `KillUserProcesses=no` | 22.22.2 | Railyard fake Pi (reports 1.9.1) | R3.1, R3.2, R4.1–R4.5, R6.1, R6.2, R6.4 |
 | Ubuntu 24.04.4 arm64 (relay client scripts) | Ubuntu 24.04.5 LTS aarch64, sshd test container, `KillUserProcesses=yes`, with and without linger | 22.22.2 | Railyard fake Pi (reports 1.9.1) | R3.3, R4.5 (linger message) |
+| Ubuntu 24.04.4 arm64 (Railyard's host code, `tests/real-ssh/host-setup-e2e.cjs`) | Ubuntu 24.04.5 LTS aarch64, fresh container with only sshd and curl, no systemd | none: Railyard installed v22.24.0 | none: Railyard installed real Pi 1.10.0 | H6.3 end to end, up to `pi auth check` ready (no real prompt) |
+| Ubuntu 24.04.4 arm64 (Railyard's host code) | Alpine 3.25 aarch64, sshd only | none | none | H6.1 musl message |
 
-No macOS host and no non-container Linux host have been tested, and real Pi has not been run on a remote host. See the execution record in [`docs/remote-hosts-plan.md`](docs/remote-hosts-plan.md).
+No macOS host and no non-container Linux host have been tested. Real Pi has been installed and started on a remote host, but no real prompt has been answered there, because no API key was available for testing. See the execution records in [`docs/remote-hosts-plan.md`](docs/remote-hosts-plan.md) and [`docs/host-setup-plan.md`](docs/host-setup-plan.md).
 
 ## Side panel: terminals and the Diff tab
 
@@ -171,4 +213,4 @@ npm run test:browser
 
 ## Scope and platform checks
 
-The local runner targets Pi on macOS and Ubuntu Linux. It uses a small, validated Electron IPC bridge and Pi's stdio JSONL RPC protocol; no local HTTP listener is opened. The packaged app passed its fake-Pi end-to-end smoke test, including saved sessions across relaunches, on macOS arm64 and Ubuntu 24.04 arm64. Ubuntu x64 has not been tested; run the packaged smoke test there before treating it as supported. Remote Linux and macOS hosts over SSH are described above. Other harnesses, Windows, in-app credential setup, and signed installers are not included. Browser-preview screenshots and implementation/verification notes are in [`review/`](review/) and [`docs/implementation-plan.md`](docs/implementation-plan.md).
+The local runner targets Pi on macOS and Ubuntu Linux. It uses a small, validated Electron IPC bridge and Pi's stdio JSONL RPC protocol; no local HTTP listener is opened. The packaged app passed its fake-Pi end-to-end smoke test, including saved sessions across relaunches, on macOS arm64 and Ubuntu 24.04 arm64. Ubuntu x64 has not been tested; run the packaged smoke test there before treating it as supported. Remote Linux and macOS hosts over SSH, and how Railyard sets them up, are described above. Other harnesses, Windows, in-app credential setup, and signed installers are not included. Browser-preview screenshots and implementation/verification notes are in [`review/`](review/) and [`docs/implementation-plan.md`](docs/implementation-plan.md).
