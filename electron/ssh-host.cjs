@@ -191,11 +191,16 @@ class SshHost extends EventEmitter {
 
   // Check, install if needed, then open the relay connection and say hello.
   async connect() {
+    // cancel() during a connect stops it at the next step instead of opening the relay anyway.
+    const stopIfClosed = () => { if (this.cancelled) throw new HostError(`Connecting to ${this.alias} was cancelled.`, 'cancelled'); };
     await this.check();
+    stopIfClosed();
     const installed = await this.install();
+    stopIfClosed();
     let hello;
     for (let attempt = 0; ; attempt++) {
       try {
+        stopIfClosed();
         hello = await this.open();
         break;
       } catch (error) {
@@ -284,6 +289,12 @@ class SshHost extends EventEmitter {
 
   get connected() {
     return Boolean(this.client && this.hello);
+  }
+
+  // Stops a connect in progress for good: it ends at its next step.
+  cancel() {
+    this.cancelled = true;
+    this.close();
   }
 
   close() {

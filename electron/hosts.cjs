@@ -70,6 +70,8 @@ class RemoteHost extends EventEmitter {
     this.code = '';
     this.runtime = null;
     this.connecting = null;
+    this.pending = null;
+    this.generation = 0;
     this.retryTimer = null;
     this.retryDelay = 0;
     this.facts = null;
@@ -100,8 +102,16 @@ class RemoteHost extends EventEmitter {
     clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.setStatus('connecting');
+    // disconnect() bumps the generation, so an attempt that finishes after it is closed, not kept.
+    const generation = ++this.generation;
+    const cancelled = () => new HostError(`Connecting to ${this.record.label} was cancelled.`, 'cancelled');
     const ssh = this.makeSsh({ id: this.id, alias: this.record.alias, relay: this.relay, env: this.env });
-    this.connecting = ssh.connect().then((result) => {
+    this.pending = ssh;
+    const attempt = ssh.connect().then((result) => {
+      if (generation !== this.generation) {
+        ssh.close();
+        throw cancelled();
+      }
       this.ssh = ssh;
       this.runtime = result.runtime;
       this.facts = result.facts;
@@ -117,17 +127,28 @@ class RemoteHost extends EventEmitter {
       this.emit('connected');
     }, (error) => {
       ssh.close();
+      if (generation !== this.generation) throw cancelled();
       const code = error?.code ?? 'closed';
       const message = error instanceof HostError ? error.message : `Railyard could not connect to ${this.record.label}. Retry to reconnect.`;
       this.setStatus(TRANSIENT.has(code) ? 'disconnected' : 'attention', message, code);
       throw new HostError(message, code);
-    }).finally(() => { this.connecting = null; });
-    return this.connecting;
+    }).finally(() => {
+      if (this.connecting === attempt) this.connecting = null;
+      if (this.pending === ssh) this.pending = null;
+    });
+    this.connecting = attempt;
+    return attempt;
   }
 
   disconnect() {
     clearTimeout(this.retryTimer);
     this.retryTimer = null;
+    this.generation++;
+    const pending = this.pending;
+    this.pending = null;
+    this.connecting = null;
+    pending?.cancel?.();
+    pending?.close();
     const ssh = this.ssh;
     this.ssh = null;
     ssh?.close();
@@ -145,7 +166,7 @@ class RemoteHost extends EventEmitter {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       if (!shouldRetry()) return;
-      this.connect().catch(() => this.scheduleRetry(base, max, shouldRetry));
+      this.connect().catch((error) => { if (error?.code !== 'cancelled') this.scheduleRetry(base, max, shouldRetry); });
     }, this.retryDelay);
     this.retryTimer.unref?.();
   }
@@ -379,7 +400,7 @@ class HostRegistry {
     if (host.connected) {
       if (this.store?.get(sessionId) && !this.live.has(sessionId)) this.subscribe(host, sessionId).catch(() => {});
     } else {
-      host.connect().catch(() => this.retry(host));
+      host.connect().catch((error) => { if (error?.code !== 'cancelled') this.retry(host); });
     }
     return { hostId: host.id, status: host.status };
   }

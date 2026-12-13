@@ -196,3 +196,26 @@ test('R7: launch reconnects only hosts with the setting on and a session last se
   assert.deepEqual([...aliases], ['dev@delta']);
   assert.deepEqual(sshChildren(), []);
 });
+
+test('disconnecting or removing a host while it connects leaves no connection behind', async (t) => {
+  const ctx = await setup(t);
+  const host = await ctx.registry.add('dev@hotel', 'Hotel');
+  ctx.registry.disconnect(host.id);
+  await waitFor(() => sshChildren().length === 0);
+
+  const connecting = ctx.registry.connect(host.id);
+  ctx.registry.disconnect(host.id);
+  await assert.rejects(connecting, (error) => error.code === 'cancelled');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(ctx.registry.hosts.get(host.id).connected, false);
+  assert.equal(ctx.registry.hosts.get(host.id).status, 'disconnected');
+  await waitFor(() => sshChildren().length === 0, 5_000, 'no ssh is left running after a cancelled connect');
+
+  const again = ctx.registry.connect(host.id);
+  const remote = ctx.registry.hosts.get(host.id);
+  ctx.registry.remove(host.id);
+  await assert.rejects(again, (error) => error.code === 'cancelled');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(remote.connected, false);
+  await waitFor(() => sshChildren().length === 0, 5_000, 'no ssh is left running after removing a connecting host');
+});
