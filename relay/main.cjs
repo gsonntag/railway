@@ -19,10 +19,12 @@ async function main(argv, script) {
     process.on('SIGTERM', () => daemon.shutdown('SIGTERM'));
     process.on('SIGINT', () => daemon.shutdown('SIGINT'));
     process.on('SIGHUP', () => {});
-    process.on('uncaughtException', (error) => {
-      daemon.log(`relay crashed: ${error?.code ?? error?.name ?? 'error'}`);
+    const crash = (error) => {
+      daemon.crash(error);
       process.exit(1);
-    });
+    };
+    process.on('uncaughtException', crash);
+    process.on('unhandledRejection', crash);
     if (!(await daemon.start())) process.exit(0); // Another daemon already runs for this user.
     return;
   }

@@ -285,3 +285,55 @@ test('an idle session’s Pi is stopped and resumed with the same --session-id o
   assert.deepEqual(starts().map((entry) => entry.args[entry.args.indexOf('--session-id') + 1]), ['sleepy', 'sleepy']);
   assert.equal(starts()[1].cwd, fs.realpathSync(fixture.project));
 });
+
+test('a crashing daemon kills its Pi processes before it exits', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const trigger = join(fixture.root, 'crash-now');
+  const preload = join(fixture.root, 'crash.cjs');
+  fs.writeFileSync(preload, `const fs = require('node:fs');
+setInterval(() => { if (fs.existsSync(${JSON.stringify(trigger)})) throw new Error('test crash'); }, 50).unref();\n`);
+  const piLog = join(fixture.root, 'pi-args.log');
+  const env = { RAILYARD_FAKE_DELAY_MS: '20000', RAILYARD_FAKE_ARGS_LOG: piLog };
+  fs.mkdirSync(join(fixture.home, '.railyard', 'relay'), { recursive: true, mode: 0o700 });
+  fs.chmodSync(join(fixture.home, '.railyard'), 0o700);
+  const daemon = spawn(process.execPath, ['--require', preload, fixture.script, 'daemon'], { env: fixture.env(env), stdio: 'ignore', detached: true });
+  fixture.track(daemon.pid);
+  await waitFor(() => fs.existsSync(join(fixture.home, '.railyard', 'relay', 'relay.sock')));
+  const connection = await connectLocal(fixture, { env });
+  t.after(connection.close);
+  assert.equal(connection.hello.pid, daemon.pid);
+  await startSession(connection.client, fixture, 'crash-pi');
+  await connection.client.request('prompt', { sessionId: 'crash-pi', turnId: 'turn-1', message: 'Long work', modelId: MODEL, thinkingLevel: 'low' });
+  const piPids = () => fs.readFileSync(piLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((record) => Array.isArray(record.args) && record.args[0] !== '--version').map((record) => record.pid);
+  const running = piPids().filter(alive);
+  assert.ok(running.length >= 1, 'a Pi worker is running');
+  for (const pid of running) fixture.track(pid);
+
+  fs.writeFileSync(trigger, '');
+  await waitFor(() => !alive(daemon.pid), { message: 'the daemon exits' });
+  await waitFor(() => running.every((pid) => !alive(pid)), { timeout: 2_000, message: 'Pi processes are killed with the daemon' });
+});
+
+test('a subscribe stays pending while its replay is still arriving', async () => {
+  const { RelayClient } = require('./client.cjs');
+  const { PassThrough } = require('node:stream');
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const client = new RelayClient(input, output);
+  const requests = [];
+  output.on('data', (chunk) => requests.push(...chunk.toString().trim().split('\n').map((line) => JSON.parse(line))));
+  // A long replay over a slow link: more than the timeout in total, but never silent for that long.
+  const subscribed = client.request('subscribe', { sessionId: 'slow', afterSeq: 0 }, 300);
+  for (let seq = 1; seq <= 8; seq++) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    input.write(`${JSON.stringify({ type: 'event', sessionId: 'slow', seq, event: { type: 'text', turnId: 't1', text: 'x' } })}\n`);
+  }
+  input.write(`${JSON.stringify({ type: 'response', id: requests[0].id, ok: true, data: { lastSeq: 8, replayed: 8 } })}\n`);
+  assert.deepEqual(await subscribed, { lastSeq: 8, replayed: 8 });
+  // Silence still times out. (The client's timers do not hold the process open.)
+  const keepAlive = setInterval(() => {}, 50);
+  try {
+    await assert.rejects(client.request('subscribe', { sessionId: 'slow', afterSeq: 8 }, 200), (error) => error.code === 'timeout');
+  } finally { clearInterval(keepAlive); }
+});

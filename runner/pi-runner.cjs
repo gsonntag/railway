@@ -565,6 +565,13 @@ class PiRunner {
     this.cancelledStarts.clear();
   }
 
+  // Last resort when the process is about to die: kill every Pi process at once, synchronously.
+  killAll() {
+    for (const worker of this.workers) {
+      try { worker.process.kill('SIGKILL'); } catch {}
+    }
+  }
+
   async close() {
     this.closing = true;
     await this.closeSessions();

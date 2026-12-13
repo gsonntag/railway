@@ -42,6 +42,9 @@ class RelayClient extends EventEmitter {
       else pending.reject(new RelayError(typeof message.error === 'string' ? message.error : 'The relay could not complete that request.', message.code, { restarting: message.restarting === true, relayVersion: message.relayVersion, protocol: message.protocol }));
     } else if (message?.type === 'event' && typeof message.sessionId === 'string' && ID_PATTERN.test(message.sessionId) && Number.isSafeInteger(message.seq) && message.seq >= 1
       && message.event && typeof message.event === 'object' && typeof message.event.type === 'string') {
+      // A replay can take longer than the timeout on a slow link: while events keep arriving,
+      // a pending subscribe is not timed out.
+      for (const pending of this.pending.values()) if (pending.type === 'subscribe') pending.arm();
       this.emit('event', message);
     } else if (message?.type === 'fatal') {
       this.close(new RelayError(typeof message.error === 'string' ? message.error : 'The relay could not start.', typeof message.code === 'string' ? message.code : 'fatal'));
@@ -52,12 +55,17 @@ class RelayClient extends EventEmitter {
     if (this.closed) return Promise.reject(this.closeError ?? new RelayError('The relay connection is closed.', 'closed'));
     const id = `r${++this.sequence}`;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new RelayError('The relay did not respond in time.', 'timeout'));
-      }, timeout);
-      timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      const entry = { resolve, reject, type, timer: null };
+      entry.arm = () => {
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new RelayError('The relay did not respond in time.', 'timeout'));
+        }, timeout);
+        entry.timer.unref?.();
+      };
+      entry.arm();
+      this.pending.set(id, entry);
       this.output.write(`${JSON.stringify({ id, type, ...params })}\n`);
     });
   }

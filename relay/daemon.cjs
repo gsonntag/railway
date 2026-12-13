@@ -388,6 +388,16 @@ class RelayDaemon {
     if (!client.socket.destroyed && client.socket.writable) client.socket.write(`${JSON.stringify(message)}\n`);
   }
 
+  // An unexpected error: nothing async can be trusted any more. Kill Pi so no orphan keeps
+  // working with nobody recording it, free the socket and lock, and exit.
+  crash(error) {
+    this.log(`relay crashed: ${error?.code ?? error?.name ?? 'error'}`);
+    try { this.runner.killAll(); } catch {}
+    try { this.server?.close(); } catch {}
+    try { fs.unlinkSync(this.paths.socket); } catch {}
+    try { this.releaseLock(); } catch {}
+  }
+
   async shutdown(reason) {
     if (this.stopping) return;
     this.stopping = true;
