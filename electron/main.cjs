@@ -1,11 +1,18 @@
-const { app, BrowserWindow, net, protocol, session } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, net, protocol, session } = require('electron');
 const { readdirSync } = require('node:fs');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 
+const { assertWorkspaceFrame } = require('./bridge-guard.cjs');
+const { LocalServer } = require('./local-server.cjs');
+
 const origin = 'railyard://workspace';
 const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 protocol.registerSchemesAsPrivileged([{ scheme: 'railyard', privileges: { standard: true, secure: true } }]);
+
+let mainWindow;
+let localServer;
+let closingServer = false;
 
 function serveBundle(browserSession) {
   const dist = join(app.getAppPath(), 'dist');
@@ -44,8 +51,10 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       webviewTag: false,
+      preload: join(__dirname, 'preload.cjs'),
     },
   });
+  mainWindow = window;
   const [width, height] = window.getSize();
   const [contentWidth, contentHeight] = window.getContentSize();
   window.setMinimumSize(850 + width - contentWidth, 560 + height - contentHeight);
@@ -56,13 +65,43 @@ function createWindow() {
   return window.loadURL(`${origin}/`);
 }
 
+function registerLocalHandlers() {
+  const handle = (channel, operation) => ipcMain.handle(channel, async (event, ...args) => {
+    assertWorkspaceFrame(event, mainWindow);
+    return operation(...args);
+  });
+  handle('local:inspect', () => localServer.inspect());
+  handle('local:check-auth', (modelId) => localServer.checkAuth(modelId));
+  handle('local:thinking-levels', (modelId) => localServer.thinkingLevels(modelId));
+  handle('local:choose-project', async () => {
+    const result = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory', 'createDirectory'] });
+    return result.canceled ? null : localServer.selectProject(result.filePaths[0]);
+  });
+  handle('local:start-session', (options) => localServer.startSession(options));
+  handle('local:prompt', (options) => localServer.prompt(options));
+  handle('local:stop-session', (sessionId) => localServer.stopSession(sessionId));
+}
+
 app.whenReady().then(async () => {
   serveBundle(session.fromPartition('railyard-preview'));
+  localServer = new LocalServer({
+    emit: (event) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('local:event', event);
+    },
+  });
+  registerLocalHandlers();
   await createWindow();
   app.on('activate', () => {
     if (!BrowserWindow.getAllWindows().length) createWindow().catch(fail);
   });
 }).catch(fail);
+
+app.on('before-quit', (event) => {
+  if (!localServer || closingServer) return;
+  event.preventDefault();
+  closingServer = true;
+  localServer.close().finally(() => app.quit());
+});
 
 function fail(error) {
   console.error('Could not launch Railyard:', error);
@@ -71,4 +110,5 @@ function fail(error) {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+  else localServer?.closeSessions().catch((error) => console.error('Could not stop closed local sessions:', error));
 });

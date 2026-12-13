@@ -8,11 +8,13 @@
   "engines": { "node": ">=22.13.0" },
   "scripts": {
     "dev": "vite --host 127.0.0.1",
+    "desktop": "npm run build && electron .",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/state.test.ts",
+    "test": "npm run test:server && tsx --test tests/state.test.ts",
+    "test:server": "node --test electron/local-server.test.cjs",
     "test:browser": "playwright test",
     "build": "vite build",
-    "package": "npm run build && electron-forge package --platform=darwin",
+    "package": "npm run build && electron-forge package",
     "test:app": "node electron/smoke.mjs"
   },
   "dependencies": {
