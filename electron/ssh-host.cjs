@@ -576,37 +576,40 @@ class SshHost extends EventEmitter {
     return { hostname: config.hostname, port: config.port, keys };
   }
 
-  // Trusts a host key the user accepted after seeing `scan`'s fingerprints. First, with a
-  // temporary known_hosts file holding exactly those keys, checks that the host still presents
-  // one of them; then connects once with StrictHostKeyChecking=accept-new, so ssh writes its
-  // own known_hosts file, and checks the key it accepted was one of them. Returns the accepted
-  // { type, fingerprint }.
+  // Trusts a host key the user accepted after seeing `scan`'s fingerprints. Connects once with
+  // StrictHostKeyChecking=yes and a private temporary known_hosts file holding exactly those
+  // keys, so ssh refuses any other key and writes no known_hosts file of the user's. Only when
+  // that connection verified one of them does Railyard append that one key to the known_hosts
+  // file ssh -G names (hashed if HashKnownHosts is on). Returns the accepted { type, fingerprint }.
   async acceptHostKey(scan) {
-    const shown = new Set(scan.keys.map((key) => key.fingerprint));
     const state = await this.hostKeyState();
     if (state === 'changed') throw hostKeyChanged(this.alias);
     if (state === 'trusted') return { already: true };
     const mismatch = () => new HostError(`${this.alias} now presents a host key that is not the one Railyard showed you, so nothing was trusted. This can mean someone is intercepting the connection. Check again to fetch and compare its key.`, 'host_key_mismatch');
+    const config = await this.sshConfig();
+    const file = hostFixes.userKnownHostsFile(config);
+    if (!file) throw new HostError(`Railyard can't tell which known_hosts file ssh uses for ${this.alias} (UserKnownHostsFile in your SSH config), so nothing was trusted. Run "ssh ${this.alias}" once in a terminal to check and accept the key, then retry.`, 'host_key_file');
     const check = hostFixes.checkKnownHosts(scan.keys);
+    let verified;
     try {
-      const { code, stderr } = await this.sshOnce(['-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${check.file}`, '-o', 'GlobalKnownHostsFile=/dev/null',
+      const { code, stderr } = await this.sshOnce(['-v', '-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${check.file}`, '-o', 'GlobalKnownHostsFile=/dev/null',
         '-o', `HostKeyAlias=${hostFixes.CHECK_ALIAS}`, '-o', 'CheckHostIP=no', '-o', 'UpdateHostKeys=no']);
       if (code === 255 && hostFixes.hostKeyProblem(stderr)) throw mismatch();
       if (code === 255 && sshFailure(this.alias, stderr).code !== 'auth') throw sshFailure(this.alias, stderr);
+      // ssh accepted the host's key against the temporary file, so it is one of the shown keys:
+      // -v names which one.
+      const used = hostFixes.serverKeyFingerprint(stderr);
+      verified = used && scan.keys.find((key) => key.fingerprint === used.fingerprint);
+      if (!verified) throw mismatch();
     } finally {
       check.remove();
     }
-    const { code, stderr } = await this.sshOnce(['-v', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UpdateHostKeys=no', '-o', 'CheckHostIP=no']);
-    const problem = code === 255 ? hostFixes.hostKeyProblem(stderr) : null;
-    if (problem === 'changed') throw hostKeyChanged(this.alias);
-    const accepted = hostFixes.serverKeyFingerprint(stderr);
-    if (!accepted) throw code === 255 ? sshFailure(this.alias, stderr) : mismatch();
-    if (!shown.has(accepted.fingerprint)) {
-      const command = await this.hostKeyRemoval();
-      throw new HostError(`The host key ${this.alias} presented did not match the fingerprint Railyard showed you. If ssh saved it, remove it${command ? ` with "${command}"` : ' with ssh-keygen -R'}, then check again.`, 'host_key_mismatch');
+    try {
+      hostFixes.appendKnownHost(file, hostFixes.knownHostsLine(hostFixes.knownHostsName(config), verified, config.hashKnownHosts));
+    } catch {
+      throw new HostError(`Railyard checked ${this.alias}'s host key but could not add it to ${file}. Check that file's permissions, then retry.`, 'host_key_file');
     }
-    if (code === 255 && (problem || sshFailure(this.alias, stderr).code !== 'auth')) throw sshFailure(this.alias, stderr);
-    return accepted;
+    return { type: verified.type, fingerprint: verified.fingerprint };
   }
 
   // The assisted command for a changed host key: ssh-keygen -R for the file ssh uses.

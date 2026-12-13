@@ -443,7 +443,8 @@ class HostRegistry {
     return { alias: host.record.alias, hostname: scan.hostname, port: scan.port, keys: scan.keys.map(({ type, name, fingerprint }) => ({ type, name, fingerprint })) };
   }
 
-  // Trusts the key last shown for this host (ssh writes its own known_hosts), then connects.
+  // Trusts the key last shown for this host (Railyard adds the key ssh verified to the known_hosts
+  // file ssh uses), then connects.
   async acceptHostKey(hostId) {
     const host = this.remote(hostId);
     const scan = this.hostKeyScans.get(hostId);

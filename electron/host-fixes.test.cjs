@@ -40,7 +40,7 @@ function keygenFingerprint(line) {
 
 test('H4 helpers: ssh -G parsing, known_hosts names, failure kinds and assisted commands', () => {
   const config = parseSshConfig('user me\nhostname 10.0.0.5\nport 2222\nuserknownhostsfile /tmp/kh /tmp/kh2\nproxycommand none\n');
-  assert.deepEqual(config, { hostname: '10.0.0.5', port: 2222, hostKeyAlias: null, knownHostsFiles: ['/tmp/kh', '/tmp/kh2'], proxy: false });
+  assert.deepEqual(config, { hostname: '10.0.0.5', port: 2222, hostKeyAlias: null, knownHostsFiles: ['/tmp/kh', '/tmp/kh2'], hashKnownHosts: false, proxy: false });
   assert.equal(knownHostsName(config), '[10.0.0.5]:2222');
   assert.equal(removeKeyCommand(config, '/home/me'), "ssh-keygen -f /tmp/kh -R '[10.0.0.5]:2222'");
   assert.equal(removeKeyCommand({ ...config, port: 22, knownHostsFiles: ['~/.ssh/known_hosts'] }, '/home/me'), 'ssh-keygen -R 10.0.0.5');
@@ -88,12 +88,12 @@ test('H4.1: an unknown host key shows the right fingerprint; accepting adds it t
   assert.equal(result.host.status, 'connected');
   assert.ok(result.host.steps.every((item) => item.status === 'ok'));
   const known = readText(fixture.knownHosts).toString('utf8');
-  assert.equal(known, `hostkey-new-one ${line.trim().split(' ').slice(1).join(' ')}\n`, 'ssh added exactly that key');
-  // ssh, not Railyard, wrote it: the accept ran ssh with accept-new, and the check before it
-  // used a temporary known_hosts file under the alias Railyard gives it.
-  const accepts = fixture.sshCalls().filter((args) => args.includes('StrictHostKeyChecking=accept-new'));
-  assert.equal(accepts.length, 1);
-  assert.ok(fixture.sshCalls().some((args) => args.includes('HostKeyAlias=railyard-host-key-check') && args.some((arg) => arg.startsWith('UserKnownHostsFile=') && !arg.includes(fixture.knownHosts))));
+  assert.equal(known, `hostkey-new-one ${line.trim().split(' ').slice(1).join(' ')}\n`, 'exactly that key was added');
+  // ssh never wrote it: no accept-new connection ran. The only verifying connection used a
+  // temporary known_hosts file holding the shown key, with strict checking; Railyard then
+  // appended the one key that connection verified to the file ssh -G names.
+  assert.ok(!fixture.sshCalls().some((args) => args.some((arg) => /accept-new|StrictHostKeyChecking=no/u.test(arg))), 'ssh was never allowed to write known_hosts');
+  assert.ok(fixture.sshCalls().some((args) => args.includes('StrictHostKeyChecking=yes') && args.includes('HostKeyAlias=railyard-host-key-check') && args.some((arg) => arg.startsWith('UserKnownHostsFile=') && !arg.includes(fixture.knownHosts))));
   // A second accept has nothing to accept.
   await assert.rejects(registry.acceptHostKey(added.id), (error) => error.code === 'host_key_expired');
 });
@@ -119,6 +119,79 @@ test('H4.1: declining leaves known_hosts byte-identical, and a key replaced afte
   const ssh = new SshHost({ id: added.id, alias: 'me@hostkey-new-two', relay: fixture.relay, env: fixture.env });
   await assert.rejects(ssh.acceptHostKey({ ...scan, keys: [{ type: 'ssh-ed25519', name: 'ED25519', key: 'AAAAC3NzaC1lZDI1NTE5AAAAIKrQPjO4PTSZrdyy2XxrEoBHoEOgjigOU5LfvvqX6ZCo', fingerprint: 'SHA256:x' }] }), (error) => error.code === 'host_key_mismatch');
   assert.deepEqual(readText(fixture.knownHosts), before);
+});
+
+test('Review fix: a host key swapped at any point during the accept is never written to known_hosts', async (t) => {
+  // An attacker in the middle presents the real key to ssh-keyscan and the first N ssh
+  // connections, then its own. Whatever N is, known_hosts never gets a key the user wasn't
+  // shown: either the shown key (it was the one verified) or nothing, with the mismatch error.
+  for (const after of [1, 2, 3, 4, 5]) {
+    const { fixture, registry } = await setup(t, { RAILYARD_FAKE_SSH_SWAP_AFTER: String(after) });
+    fs.writeFileSync(fixture.knownHosts, '# mine\n');
+    const alias = `me@hostkey-swap-${after}`;
+    const added = await registry.add(alias, 'Swap');
+    const name = `hostkey-swap-${after}`;
+    if (added.status === 'connected') continue; // the swap came after the host was trusted: nothing to accept
+    fs.rmSync(join(fixture.root, `swapcount-${name}`), { force: true });
+    const scan = await registry.scanHostKey(added.id);
+    assert.equal(scan.keys.length, 1);
+    const shownLine = execFileSync(join(fixture.bin, 'ssh-keyscan'), ['--', name], { env: fixture.env, encoding: 'utf8' }).trim().split(' ').slice(1).join(' ');
+    let accepted = null;
+    let failure = null;
+    try { accepted = await registry.acceptHostKey(added.id); } catch (error) { failure = error; }
+    const known = readText(fixture.knownHosts).toString('utf8');
+    const keys = known.split('\n').filter((line) => line && !line.startsWith('#')).map((line) => line.split(' ').slice(1).join(' '));
+    assert.ok(keys.every((key) => key === shownLine), `swap after ${after}: only the shown key may be written, got ${JSON.stringify(keys)}`);
+    if (failure) {
+      assert.equal(failure.code, 'host_key_mismatch', `swap after ${after}`);
+      assert.match(failure.message, /nothing was trusted/u);
+      assert.equal(known, '# mine\n', `swap after ${after}: nothing written`);
+    } else {
+      assert.equal(accepted.fingerprint, scan.keys[0].fingerprint);
+      assert.deepEqual(keys, [shownLine]);
+    }
+  }
+  // The swap right after the check that the key is still unknown: the verifying connection sees
+  // the attacker's key, refuses it, and nothing is written.
+  const { fixture, registry } = await setup(t, { RAILYARD_FAKE_SSH_SWAP_AFTER: '1' });
+  const added = await registry.add('me@hostkey-swap-x', 'Swap');
+  fs.rmSync(join(fixture.root, 'swapcount-hostkey-swap-x'), { force: true });
+  await registry.scanHostKey(added.id);
+  await assert.rejects(registry.acceptHostKey(added.id), (error) => error.code === 'host_key_mismatch');
+  assert.equal(readText(fixture.knownHosts).length, 0, 'nothing written');
+});
+
+test('Review fix: Railyard appends the verified key itself, hashed when HashKnownHosts is on, to the file ssh -G names', async (t) => {
+  const { fixture, registry } = await setup(t, { RAILYARD_FAKE_SSH_HASH_KNOWN_HOSTS: '1' });
+  // An existing file without a final newline keeps its content and its mode.
+  fs.writeFileSync(fixture.knownHosts, 'other ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKrQPjO4PTSZrdyy2XxrEoBHoEOgjigOU5LfvvqX6ZCo', { mode: 0o644 });
+  fs.chmodSync(fixture.knownHosts, 0o644);
+  const added = await registry.add('me@hostkey-new-hashed', 'Hashed');
+  await registry.scanHostKey(added.id);
+  const result = await registry.acceptHostKey(added.id);
+  assert.equal(result.host.status, 'connected', 'ssh trusts the hashed entry');
+  const lines = readText(fixture.knownHosts).toString('utf8').split('\n');
+  assert.equal(lines[0], 'other ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKrQPjO4PTSZrdyy2XxrEoBHoEOgjigOU5LfvvqX6ZCo');
+  assert.match(lines[1], /^\|1\|[A-Za-z0-9+/]{27}=\|[A-Za-z0-9+/]{27}= ssh-ed25519 [A-Za-z0-9+/=]+$/u);
+  assert.ok(!lines[1].includes('hostkey-new-hashed'), 'the host name is not readable');
+  assert.equal(lines[2], '');
+  assert.equal(lines.length, 3);
+  // ssh-keygen -F finds it, as ssh does.
+  assert.match(execFileSync('ssh-keygen', ['-F', 'hostkey-new-hashed', '-f', fixture.knownHosts], { encoding: 'utf8' }), /ssh-ed25519/u);
+  assert.equal(fs.statSync(fixture.knownHosts).mode & 0o777, 0o644, 'the mode is kept');
+
+  // A known_hosts file (and folder) that doesn't exist yet is created owner-only.
+  const dir = join(fixture.root, 'new-ssh-dir');
+  const file = join(dir, 'known_hosts');
+  const config = join(fixture.root, 'ssh_config');
+  fs.writeFileSync(config, `Host *\n  UserKnownHostsFile ${file}\n`);
+  const ssh = new SshHost({ id: 'x', alias: 'me@hostkey-new-fresh', relay: fixture.relay, env: fixture.env, configFile: config });
+  const scan = await ssh.scanHostKey();
+  const accepted = await ssh.acceptHostKey(scan);
+  assert.equal(accepted.fingerprint, scan.keys[0].fingerprint);
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(await ssh.hostKeyState(), 'trusted');
 });
 
 test('H4.2: a changed host key is never accepted; only the assisted ssh-keygen -R is offered, with the warning', async (t) => {

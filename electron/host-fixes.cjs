@@ -4,16 +4,18 @@
 //
 // Host keys. ssh's own output says whether a host's key is unknown or CHANGED. Only an
 // unknown key can be trusted here: Railyard fetches it with ssh-keyscan (host and port from
-// `ssh -G`), shows its SHA256 fingerprints, and on accept connects once with
-// StrictHostKeyChecking=accept-new, so ssh itself writes the known_hosts file it is configured
-// to use. Railyard never writes a known_hosts file of the user's. Before that, it checks with
-// a private, temporary known_hosts file holding exactly the keys it showed that the host still
-// presents one of them, and afterwards that the key ssh accepted is one of them. A changed key
-// is never accepted by Railyard: the window shows a warning and the ssh-keygen -R command.
-const { createHash } = require('node:crypto');
+// `ssh -G`) and shows its SHA256 fingerprints. On accept it connects once with
+// StrictHostKeyChecking=yes and a private, temporary known_hosts file holding exactly the keys
+// it showed, so ssh refuses any other key, and ssh never writes a known_hosts file of the
+// user's. Only after that connection verified one of the shown keys does Railyard append that
+// one key's line itself to the known_hosts file ssh is configured to use (ssh -G's first
+// UserKnownHostsFile), hashed when HashKnownHosts is on. A key the host presents on any other
+// connection is never written. A changed key is never accepted by Railyard: the window shows a
+// warning and the ssh-keygen -R command.
+const { createHash, createHmac, randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
-const { join } = require('node:path');
+const { dirname, isAbsolute, join } = require('node:path');
 
 const KEY_TYPES = new Set(['ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'ssh-rsa',
   'sk-ssh-ed25519@openssh.com', 'sk-ecdsa-sha2-nistp256@openssh.com']);
@@ -74,6 +76,7 @@ function parseSshConfig(text) {
     port: Number.isInteger(port) && port > 0 && port < 65_536 ? port : null,
     hostKeyAlias: values.hostkeyalias && values.hostkeyalias !== 'none' ? values.hostkeyalias : null,
     knownHostsFiles: files(values.userknownhostsfile),
+    hashKnownHosts: values.hashknownhosts === 'yes',
     proxy: Boolean((values.proxyjump && values.proxyjump !== 'none') || (values.proxycommand && values.proxycommand !== 'none')),
   };
 }
@@ -110,6 +113,46 @@ function removeKeyValues(config, home = os.homedir()) {
 // The command line for it, as shown, or null when a value is not valid.
 function removeKeyCommand(config, home = os.homedir()) {
   try { return require('./host-assist.cjs').assistedCommand('remove_host_key', removeKeyValues(config, home)).display; } catch { return null; }
+}
+
+// The known_hosts file ssh writes new keys to: ssh -G's first UserKnownHostsFile (ssh -G has
+// already expanded ~ and %-tokens; an older ssh's leading ~/ is the user's home folder, as ssh
+// expands it). null when there is none Railyard can write ("none", a relative path).
+function userKnownHostsFile(config, home = os.userInfo().homedir) {
+  let file = config.knownHostsFiles[0];
+  if (!file || file === 'none') return null;
+  if (file.startsWith('~/')) file = join(home, file.slice(2));
+  return isAbsolute(file) && !/[\0\n\r]/u.test(file) ? file : null;
+}
+
+// One known_hosts line for `name` and a checked key ({ type, key }), as ssh writes it: the
+// name as is, or hashed (|1|<salt>|<HMAC-SHA1 of the name keyed with the salt>, both base64)
+// when HashKnownHosts is on.
+function knownHostsLine(name, { type, key }, hash = false, salt = randomBytes(20)) {
+  if (!parseKey(type, key)) throw new Error('Invalid host key.');
+  const field = hash ? `|1|${salt.toString('base64')}|${createHmac('sha1', salt).update(name).digest('base64')}` : name;
+  return `${field} ${type} ${key}\n`;
+}
+
+// Appends `line` to the known_hosts file in one write (O_APPEND), after a newline if the file
+// doesn't end with one. A missing folder is created owner-only and a missing file 0600; an
+// existing file keeps its mode. Refuses anything but a regular file (following a link, as ssh does).
+function appendKnownHost(file, line) {
+  fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOCTTY ?? 0), 0o600);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error('The known_hosts file is not a regular file.');
+    let text = line;
+    if (stat.size > 0) {
+      const last = Buffer.alloc(1);
+      fs.readSync(fd, last, 0, 1, stat.size - 1);
+      if (last[0] !== 0x0a) text = `\n${line}`;
+    }
+    fs.writeSync(fd, text);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 // A private temporary known_hosts file listing `keys` under CHECK_ALIAS, for the check before
@@ -149,6 +192,6 @@ function sudoLingerCommand(values) {
 }
 
 module.exports = {
-  fingerprint, parseKey, parseKeyscan, parseSshConfig, knownHostsName, hostKeyProblem, serverKeyFingerprint, removeKeyValues, removeKeyCommand, checkKnownHosts,
+  fingerprint, parseKey, parseKeyscan, parseSshConfig, knownHostsName, userKnownHostsFile, knownHostsLine, appendKnownHost, hostKeyProblem, serverKeyFingerprint, removeKeyValues, removeKeyCommand, checkKnownHosts,
   LINGER_SCRIPT, sudoLingerCommand, lingerUser, USER_PATTERN, HOSTNAME_PATTERN, FINGERPRINT_PATTERN, CHECK_ALIAS, SCAN_TIMEOUT_S,
 };

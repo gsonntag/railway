@@ -6,7 +6,7 @@
 // ~/.ssh, which is hashed before and after), pointing at the host, so its key is unknown.
 //   1. The fingerprints shown match ssh-keygen -lf of the host's own key files (docker exec).
 //   2. Declining (not accepting) leaves known_hosts byte-identical.
-//   3. Accepting: ssh adds the key to that known_hosts, and the host's key is then trusted.
+//   3. Accepting: Railyard adds the verified key to that known_hosts, and the host's key is then trusted.
 //   4. A changed key (the temporary known_hosts edited to hold another key for the host): the
 //      host key step offers only the ssh-keygen -R command; scan and accept both refuse;
 //      known_hosts stays byte-identical. Running the command makes it merely unknown again.

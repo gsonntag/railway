@@ -338,7 +338,7 @@ declare global {
         cancelPiSetupCopy(token: string): Promise<{ cancelled: boolean }>;
         /** H4: fetches an unknown host key; a changed one is refused. Nothing is trusted yet. */
         scanHostKey?(hostId: string): Promise<HostKeyScan>;
-        /** Trusts the key last shown for this host (ssh writes known_hosts), then connects. */
+        /** Trusts the key last shown for this host (once a strict ssh connection verified it, Railyard adds it to the known_hosts file ssh uses), then connects. */
         acceptHostKey?(hostId: string): Promise<{ fingerprint?: string; host: RailyardHost }>;
         /** Declines the shown key: nothing is written. */
         cancelHostKey?(hostId: string): Promise<{ cancelled: boolean }>;

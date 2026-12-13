@@ -53,7 +53,7 @@ const STEPS = [
       ? { id: 'remove_host_key', kind: 'assisted', label: 'Remove the old host key', available: true, ...(error.command ? { command: error.command } : {}),
         description: `Only if you know ${alias} was reinstalled or its key was replaced: run this command in a terminal to remove the old key from this computer's known_hosts, then check again. Railyard then shows the new key's fingerprint for you to compare.` }
       : { id: 'accept_host_key', kind: 'one-click', label: 'Check and trust the host key…', available: true,
-        description: `Railyard fetches ${alias}'s host key and shows its fingerprint. Nothing is trusted until you compare it with the host's and accept it; then ssh adds it to your known_hosts file.` },
+        description: `Railyard fetches ${alias}'s host key and shows its fingerprint. Nothing is trusted until you compare it with the host's and accept it; then Railyard adds that key to the known_hosts file ssh uses.` },
     async check(ctx) {
       const error = await probeError(ctx);
       if (error?.code === 'host_key') throw error;

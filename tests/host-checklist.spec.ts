@@ -36,7 +36,7 @@ async function openApp(page: Page, scenario: Scenario) {
       connected: { host: { status: 'connected', steps: view(11, 'ok') } },
       'hostkey-new': { host: { status: 'attention', code: 'host_key', message: 'dev-box\'s host key is not trusted on this computer yet.',
         steps: view(1, 'action', { code: 'host_key', message: 'dev-box\'s host key is not trusted on this computer yet.', action: { id: 'accept_host_key', kind: 'one-click', label: 'Check and trust the host key…', available: true,
-          description: 'Railyard fetches dev-box\'s host key and shows its fingerprint. Nothing is trusted until you compare it with the host\'s and accept it; then ssh adds it to your known_hosts file.' } }) } },
+          description: 'Railyard fetches dev-box\'s host key and shows its fingerprint. Nothing is trusted until you compare it with the host\'s and accept it; then Railyard adds that key to the known_hosts file ssh uses.' } }) } },
       'hostkey-changed': { host: { status: 'attention', code: 'host_key_changed', message: changed,
         steps: view(1, 'action', { code: 'host_key_changed', message: changed, action: { id: 'remove_host_key', kind: 'assisted', label: 'Remove the old host key', available: true, command: 'ssh-keygen -R dev-box',
           description: 'Only if you know dev-box was reinstalled or its key was replaced: run this command in a terminal to remove the old key from this computer\'s known_hosts, then check again.' } }) } },

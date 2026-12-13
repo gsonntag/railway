@@ -14,7 +14,7 @@
 //   linger-refused* the same, and "loginctl enable-linger" is refused (Access denied)
 // Host keys (H4). The host's key is checked against the known_hosts file ssh would use:
 // -o UserKnownHostsFile, else the -F config's UserKnownHostsFile, else
-// $RAILYARD_FAKE_SSH_ROOT/known_hosts. StrictHostKeyChecking=accept-new adds an unknown key
+// $RAILYARD_FAKE_SSH_ROOT/known_hosts. StrictHostKeyChecking=accept-new adds an unknown key (Railyard no longer asks it to)
 // there, as ssh does; -v prints "Server host key:"; -G prints the config; run as ssh-keyscan
 // (a copy named so) it prints the host's key.
 //   hostkey-new*  a key this computer doesn't know yet
@@ -22,6 +22,11 @@
 //                 the default known_hosts with that old key (once)
 //   A file $RAILYARD_FAKE_SSH_ROOT/rekey-<name> gives the host yet another key (a key
 //   replaced between ssh-keyscan and the accept).
+//   hostkey-swap* an attacker in the middle: ssh-keyscan and the first
+//                 $RAILYARD_FAKE_SSH_SWAP_AFTER ssh connections (default 1) get the host's key,
+//                 every later connection gets the attacker's
+//   Hashed known_hosts entries (|1|salt|hash) are matched as ssh does, and ssh -G prints
+//   "hashknownhosts yes" when RAILYARD_FAKE_SSH_HASH_KNOWN_HOSTS=1.
 //   insecure*     ~/.railyard/relay exists and others can read it (mode 0755)
 //   nvmnode*      the `dev` case: a Node.js v18 first on PATH, nvm's v20.11.0 and v22.22.2 and
 //                 fnm's v22.14.0 in the home folder
@@ -119,6 +124,21 @@ const keyFor = (seed) => Buffer.concat([wireString(Buffer.from('ssh-ed25519')), 
 const fingerprintOf = (key) => `SHA256:${createHash('sha256').update(Buffer.from(key, 'base64')).digest('base64').replace(/=+$/u, '')}`;
 const hostKeyOf = (host) => keyFor(fs.existsSync(join(root, `rekey-${host}`)) ? `${host}:rekeyed` : host.startsWith('hostkey-changed') ? `${host}:new` : host);
 
+// hostkey-swap*: counts this host's ssh connections, and swaps in the attacker's key after
+// RAILYARD_FAKE_SSH_SWAP_AFTER of them.
+const swappedKeyOf = (host) => {
+  const counter = join(root, `swapcount-${host}`);
+  let count = 0;
+  try { count = Number(fs.readFileSync(counter, 'utf8')) || 0; } catch {}
+  fs.writeFileSync(counter, String(count + 1));
+  return count + 1 > Number(process.env.RAILYARD_FAKE_SSH_SWAP_AFTER ?? 1) ? keyFor(`${host}:attacker`) : hostKeyOf(host);
+};
+// A known_hosts host field: names separated by commas, or ssh's hashed form |1|salt|hmac-sha1.
+const { createHmac } = require('node:crypto');
+const hostMatches = (field, lookup) => field.startsWith('|1|')
+  ? (() => { const [, , salt, hash] = field.split('|'); return createHmac('sha1', Buffer.from(salt ?? '', 'base64')).update(lookup).digest('base64') === hash; })()
+  : field.split(',').includes(lookup);
+
 if (keyscan) {
   // ssh-keyscan [-T s] [-p port] [--] host
   const host = args.filter((arg, i) => !arg.startsWith('-') && !['-T', '-p', '-t'].includes(args[i - 1])).at(-1) ?? '';
@@ -151,7 +171,7 @@ const defaultKnownHosts = join(root, 'known_hosts');
 const configKnownHosts = (() => { try { return /^\s*UserKnownHostsFile\s+(\S+)/imu.exec(fs.readFileSync(configFile, 'utf8'))?.[1] ?? null; } catch { return null; } })();
 const knownHostsFile = options.userknownhostsfile || configKnownHosts || defaultKnownHosts;
 if (printConfig && alias) {
-  process.stdout.write(`user me\nhostname ${name}\nport 22\n${options.hostkeyalias ? `hostkeyalias ${options.hostkeyalias}\n` : ''}userknownhostsfile ${knownHostsFile}\nproxycommand none\nidentityfile ${join(root, 'keys', 'id_ed25519')}\n`);
+  process.stdout.write(`user me\nhostname ${name}\nport 22\n${options.hostkeyalias ? `hostkeyalias ${options.hostkeyalias}\n` : ''}userknownhostsfile ${knownHostsFile}\n${process.env.RAILYARD_FAKE_SSH_HASH_KNOWN_HOSTS === '1' ? 'hashknownhosts yes\n' : 'hashknownhosts no\n'}proxycommand none\nidentityfile ${join(root, 'keys', 'id_ed25519')}\n`);
   process.exit(0);
 }
 if (!alias || !command) { process.stderr.write('fake ssh: a host and a remote command are required\n'); process.exit(255); }
@@ -167,8 +187,8 @@ if (name.startsWith('hostkey')) {
     fs.appendFileSync(defaultKnownHosts, `${name} ssh-ed25519 ${keyFor(name)}\n`);
   }
   const lookup = options.hostkeyalias || name;
-  const current = hostKeyOf(name);
-  const entries = known().split('\n').map((line) => line.trim().split(/\s+/u)).filter((fields) => fields.length >= 3 && fields[0].split(',').includes(lookup));
+  const current = name.startsWith('hostkey-swap') ? swappedKeyOf(name) : hostKeyOf(name);
+  const entries = known().split('\n').map((line) => line.trim().split(/\s+/u)).filter((fields) => fields.length >= 3 && hostMatches(fields[0], lookup));
   if (verbose) process.stderr.write(`debug1: Server host key: ssh-ed25519 ${fingerprintOf(current)}\r\n`);
   if (entries.some((fields) => fields[2] === current)) {
     // Known: carry on as any host.
