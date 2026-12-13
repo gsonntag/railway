@@ -294,7 +294,8 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
   const branchDiff = views.branch.data;
   const commits = unpushed?.commits ?? [];
   const tracking = Boolean(status.upstream) && !status.upstreamGone;
-  const canPush = Boolean(status.branch) && !status.empty && (tracking ? status.ahead > 0 : commits.length > 0 && (Boolean(status.upstream) || status.hasOrigin));
+  const pushBlocked = status.pushBlocked ?? '';
+  const canPush = !pushBlocked && Boolean(status.branch) && !status.empty && (tracking ? status.ahead > 0 : commits.length > 0 && (Boolean(status.upstream) || status.hasOrigin));
   const pushLabel = status.upstream ? `Push to ${status.upstream}` : `Publish ${status.branch} to origin`;
   const baseName = branchDiff?.base?.name ?? (base || status.base?.name || 'base');
   const hasChanges = (uncommitted?.files.length ?? 0) > 0;
@@ -351,6 +352,7 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
       onToggle={() => setCollapsed((current) => ({ ...current, unpushed: !current.unpushed }))}
       actions={canPush ? <button type="button" className="diff-action is-primary" data-push disabled={pushing} onClick={() => void push()}>
         <Upload /><span>{pushing ? 'Pushing…' : pushLabel}</span></button> : null}>
+      {pushBlocked && <p className="diff-cut" role="note">{pushBlocked}</p>}
       {commits.length > 0 && <ol className="diff-commits" aria-label="Unpushed commits">
         {commits.map((entry) => <li key={entry.sha}><code>{entry.shortSha}</code><span title={entry.subject}>{entry.subject}</span></li>)}
       </ol>}

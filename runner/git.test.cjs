@@ -547,3 +547,21 @@ test('external diff programs and textconv from the user config never run', async
   await git.diff(work, 'unpushed', f.options);
   assert.equal(fs.existsSync(marker), false);
 });
+
+test('push: a branch whose upstream has another name is refused, never pushed', async (t) => {
+  const f = fixture(t);
+  const { work, origin } = f.clone();
+  const remoteHead = f.run(origin, 'rev-parse', 'main').trim();
+  f.run(work, 'checkout', '-q', '-b', 'my-feature', 'origin/main');
+  f.write(work, 'a.txt', 'feature work\n');
+  await git.commit(work, 'WIP feature', f.options);
+  const info = await git.status(work, f.options);
+  assert.equal(info.upstream, 'origin/main');
+  assert.equal(info.pushBlocked, 'This branch tracks origin/main, a branch with another name. Push it from a terminal.');
+  await rejectsWith(git.push(work, f.options), 'upstream_mismatch');
+  assert.equal(f.run(origin, 'rev-parse', 'main').trim(), remoteHead);
+  assert.equal(f.run(origin, 'for-each-ref', '--format=%(refname)', 'refs/heads').trim(), 'refs/heads/main');
+  // A branch tracking its namesake can push.
+  f.run(work, 'checkout', '-q', 'main');
+  assert.equal((await git.status(work, f.options)).pushBlocked, null);
+});

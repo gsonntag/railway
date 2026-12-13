@@ -265,6 +265,17 @@ async function mergeBase(repo, a, b) {
   throw failure(result);
 }
 
+/**
+ * Why the branch can't be pushed from the panel: its upstream is a remote branch with another
+ * name (as after `git checkout -b feature origin/main`), which plain `git push` refuses too.
+ * Null when it can be pushed.
+ */
+function upstreamMismatch(branch, remote, merge) {
+  if (!branch || !remote || !merge || remote === '.' || merge === `refs/heads/${branch}`) return null;
+  const name = `${remote}/${merge.replace(/^refs\/heads\//u, '')}`;
+  return `This branch tracks ${name}, a branch with another name. Push it from a terminal.`;
+}
+
 /** The upstream of the current branch, if it is set and its ref exists. */
 async function upstreamOf(repo, branch) {
   if (!branch) return null;
@@ -282,7 +293,8 @@ async function upstreamOf(repo, branch) {
 /**
  * { repo: false } outside a repository. Otherwise the branch (null when detached), whether the
  * repository has no commits yet, the upstream with ahead/behind, the number of changed files,
- * whether an `origin` remote exists, and the chosen base (or baseError when a picked base is gone).
+ * whether an `origin` remote exists, why the panel can't push it (pushBlocked: a message, or
+ * null), and the chosen base (or baseError when a picked base is gone).
  */
 async function status(cwd, options = {}) {
   if (options.base !== undefined && options.base !== null && options.base !== '') checkBranchName(options.base);
@@ -290,7 +302,7 @@ async function status(cwd, options = {}) {
   if (!repo) return { repo: false };
   const result = await repo.git(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal']);
   if (result.code !== 0) throw failure(result);
-  const info = { repo: true, branch: null, detached: false, empty: false, head: null, upstream: null, upstreamGone: false, ahead: 0, behind: 0, changes: 0, hasOrigin: false, base: null, baseError: null };
+  const info = { repo: true, branch: null, detached: false, empty: false, head: null, upstream: null, upstreamGone: false, ahead: 0, behind: 0, changes: 0, hasOrigin: false, pushBlocked: null, base: null, baseError: null };
   const tokens = text(result.stdout).split('\0');
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
@@ -311,6 +323,9 @@ async function status(cwd, options = {}) {
       info.changes += 1;
       if (token.startsWith('2 ')) index += 1; // a rename's original path follows
     }
+  }
+  if (info.branch && info.upstream) {
+    info.pushBlocked = upstreamMismatch(info.branch, await configValue(repo, `branch.${info.branch}.remote`), await configValue(repo, `branch.${info.branch}.merge`));
   }
   const remotes = await repo.git(['remote']);
   info.hasOrigin = remotes.code === 0 && text(remotes.stdout).split('\n').includes('origin');
@@ -656,7 +671,8 @@ async function configValue(repo, key) {
 /**
  * Pushes the current branch to its upstream, or with -u to origin under the same name when it
  * has none. Never forces (explicit refspec without "+", no --force), never pushes a detached
- * HEAD. Failures are GitErrors with codes: detached_head, no_commits, no_remote, rejected,
+ * HEAD, never pushes to an upstream with another name. Failures are GitErrors with codes:
+ * detached_head, no_commits, upstream_mismatch, no_remote, rejected,
  * remote_rejected, auth_needed, unreachable, timeout, push_failed.
  */
 async function push(cwd, options = {}) {
@@ -666,6 +682,8 @@ async function push(cwd, options = {}) {
   if (!await headCommit(repo)) throw new GitError('no_commits', 'There are no commits to push yet.');
   const remote = await configValue(repo, `branch.${branch}.remote`);
   const merge = await configValue(repo, `branch.${branch}.merge`);
+  const mismatch = upstreamMismatch(branch, remote, merge);
+  if (mismatch) throw new GitError('upstream_mismatch', mismatch);
   let target;
   if (remote && merge && remote !== '.') {
     target = { remote, ref: merge, setUpstream: false };

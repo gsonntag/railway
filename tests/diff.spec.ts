@@ -269,6 +269,13 @@ test('commit with a typed message, then publish and push with their own labels',
   });
   await diffPanel(page).getByRole('button', { name: 'Refresh diff' }).click();
   await expect(unpushed.getByRole('button', { name: 'Push to origin/feature' })).toBeVisible();
+
+  // An upstream with another name: no Push button, the reason instead.
+  const blocked = 'This branch tracks origin/main, a branch with another name. Push it from a terminal.';
+  await setGit(page, { status: { ...(await git(page)).status, upstream: 'origin/main', pushBlocked: blocked } as GitStatus });
+  await diffPanel(page).getByRole('button', { name: 'Refresh diff' }).click();
+  await expect(unpushed.getByRole('note').filter({ hasText: blocked })).toBeVisible();
+  await expect(unpushed.getByRole('button', { name: /^(Push|Publish)/u })).toHaveCount(0);
 });
 
 test('git errors show as one short line in the tab', async ({ page }) => {

@@ -179,6 +179,8 @@ declare global {
       behind: number;
       changes: number;
       hasOrigin: boolean;
+      /** Why the panel won't push this branch (its upstream has another name); null when it can. */
+      pushBlocked?: string | null;
       base: { name: string; source: string } | null;
       /** Set when a picked base branch no longer exists. */
       baseError: { code: string; message: string } | null;
