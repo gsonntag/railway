@@ -118,6 +118,18 @@ function entryFor(tabId: string, attachTo?: string, fix?: FixTarget): Entry {
   return entry;
 }
 
+/**
+ * Moves focus into a shown tab's terminal. The side panel calls it when the tab is activated
+ * (a click, Enter or Space on it) or newly opened, never when arrow keys, Home or End only
+ * select it, so those keys stay with the tab list. False when there is no terminal to focus.
+ */
+export function focusTerminal(tabId: string) {
+  const entry = entries.get(tabId);
+  if (!entry || !entry.opened || entry.closed || !entry.visible || !entry.element.isConnected) return false;
+  entry.term.focus();
+  return true;
+}
+
 /** True when a tab in this window already shows the terminal. */
 export function terminalShown(terminalId: string) {
   return byTerminal.has(terminalId) || [...entries.values()].some((entry) => entry.attachTo === terminalId);
@@ -258,7 +270,6 @@ export function TerminalView({ tabId, sessionId, title, visible, remote, ready, 
     if (visible) {
       try { entry.fit.fit(); } catch {}
       if (entry.unseen) { entry.unseen = false; notify(); }
-      entry.term.focus();
     }
     if (entry.state === 'idle') void start(entry, sessionId);
   }, [show, visible, tabId, sessionId]);

@@ -240,3 +240,56 @@ test('T6: a remote session gets its running terminals back with recent output, o
   await expect.poll(async () => (await fake(page)).hostClosed).toEqual([REMOTE_TERMINAL]);
   await expect(list).toContainText('No terminals are open on Dev box.');
 });
+
+test('arrow keys, Home and End select a terminal tab without moving focus into the shell; a click, Enter or Space on the tab, or a new terminal, does', async ({ page }) => {
+  await openApp(page);
+  await openSession(page, 'Local project');
+  await header(page).getByRole('button', { name: 'Terminal' }).click();
+  await page.keyboard.press('Control+j');
+  await expect.poll(async () => (await fake(page)).opened.length).toBe(2);
+  await expect(visibleScreen(page)).toContainText('$');
+  const textarea = (name: string) => page.getByRole('tabpanel', { name }).locator('.xterm-helper-textarea');
+  // Every element that gets focus from here on, even for a moment.
+  await page.evaluate(() => {
+    const seen: string[] = [];
+    (window as unknown as { __focused: string[] }).__focused = seen;
+    document.addEventListener('focusin', (event) => seen.push((event.target as HTMLElement).className || (event.target as HTMLElement).tagName));
+  });
+  const focused = () => page.evaluate(() => (window as unknown as { __focused: string[] }).__focused.splice(0));
+  // Settles: two animation frames after the terminal shows.
+  const settle = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  await page.getByRole('tab', { name: 'Terminal 2' }).focus();
+  await focused();
+  for (const [key, name] of [['ArrowLeft', 'Terminal 1'], ['End', 'Terminal 2'], ['Home', 'Terminal 1'], ['ArrowRight', 'Terminal 2']] as const) {
+    await page.keyboard.press(key);
+    await expect(page.getByRole('tab', { name })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByRole('tabpanel', { name }).locator('.xterm-rows')).toContainText('$');
+    await settle();
+    await expect(page.getByRole('tab', { name }), key).toBeFocused();
+    expect((await focused()).filter((target) => target.includes('xterm')), `${key}: the shell never got focus`).toEqual([]);
+  }
+  // The keys stay with the tab: F2 renames it, and nothing reached the shell.
+  await page.keyboard.press('F2');
+  await expect(page.getByRole('textbox', { name: 'Rename Terminal 2' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('tab', { name: 'Terminal 2' })).toBeFocused();
+  expect((await fake(page)).inputs).toEqual([]);
+
+  // Enter or Space on the tab, or a click on it, goes into the shell.
+  await page.keyboard.press('ArrowLeft');
+  await settle();
+  await page.keyboard.press('Enter');
+  await expect(textarea('Terminal 1')).toBeFocused();
+  await page.getByRole('tab', { name: 'Terminal 2' }).focus();
+  await page.keyboard.press(' ');
+  await expect(textarea('Terminal 2')).toBeFocused();
+  await page.getByRole('tab', { name: 'Terminal 1' }).click();
+  await expect(textarea('Terminal 1')).toBeFocused();
+  // So does a new terminal, from + or the shortcut.
+  await page.getByRole('button', { name: 'New terminal' }).click();
+  await expect(textarea('Terminal 3')).toBeFocused();
+  await page.keyboard.press('Control+j');
+  await expect(textarea('Terminal 4')).toBeFocused();
+  expect((await fake(page)).inputs).toEqual([]);
+});

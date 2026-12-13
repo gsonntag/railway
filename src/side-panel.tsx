@@ -3,7 +3,7 @@
 import { FileDiff, PanelRightClose, Plus, SquareTerminal, X } from 'lucide-react';
 import { Component, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react';
-import { TerminalView, closeTerminal, terminalBusy, useUnseenOutput } from './terminal-view';
+import { TerminalView, closeTerminal, focusTerminal, terminalBusy, useUnseenOutput } from './terminal-view';
 import { DiffTab, bridgeMessageWriter } from './diff-view';
 
 /** An assisted host fix (H5) run in a terminal tab: main builds the command from the host and fix IDs. */
@@ -149,16 +149,23 @@ export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settl
   const unseen = useUnseenOutput();
   const active = state.tabs.find(({ id }) => id === state.activeId) ?? state.tabs[0];
 
-  const focusTab = (id: string | undefined) => requestAnimationFrame(() => {
-    if (id) root.current?.querySelector<HTMLElement>(`[data-tab-id="${id}"]`)?.focus();
+  // Focus goes to the tab, or with `terminal` into the tab's terminal when it shows one: only for
+  // a tab activated (click, Enter, Space) or newly opened. Arrow keys, Home and End only select.
+  const focusTab = (id: string | undefined, terminal = false) => requestAnimationFrame(() => {
+    if (!id || terminal && focusTerminal(id)) return;
+    root.current?.querySelector<HTMLElement>(`[data-tab-id="${id}"]`)?.focus();
   });
-  // Only a new request moves focus: remounting for another session does not.
+  // Only a new request moves focus: remounting for another session does not. A terminal tab
+  // the request opened gets focus in its terminal.
   const seenFocusRequest = useRef(focusRequest);
+  const seenTabs = useRef(new Set(state.tabs.map(({ id }) => id)));
   useEffect(() => {
     if (focusRequest === seenFocusRequest.current) return;
     seenFocusRequest.current = focusRequest;
-    focusTab(state.activeId ?? undefined);
+    const opened = state.tabs.find(({ id }) => id === state.activeId);
+    focusTab(state.activeId ?? undefined, opened?.kind === 'terminal' && !seenTabs.current.has(opened.id));
   }, [focusRequest]);
+  useEffect(() => { seenTabs.current = new Set(state.tabs.map(({ id }) => id)); });
 
   if (!state.open || !active) return null;
 
@@ -251,7 +258,7 @@ export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settl
               : <button type="button" role="tab" id={`panel-tab-${tab.id}`} data-tab-id={tab.id} aria-selected={selected} aria-controls={`panel-tabpanel-${tab.id}`}
                 tabIndex={selected ? 0 : -1} title={tab.kind === 'terminal' ? `${tab.title} (double-click or F2 to rename)` : tab.title}
                 aria-keyshortcuts={tab.kind === 'terminal' ? 'Delete F2' : 'Delete'}
-                onClick={() => select(tab.id, false)} onKeyDown={(event) => onTabKeyDown(event, tab, index)}
+                onClick={() => { select(tab.id, false); if (tab.kind === 'terminal') focusTab(tab.id, true); }} onKeyDown={(event) => onTabKeyDown(event, tab, index)}
                 onDoubleClick={() => { if (tab.kind === 'terminal') setRenaming({ id: tab.id, value: tab.title }); }}>
                 <Icon /><span>{tab.title}</span>
                 {!selected && unseen(tab.id) && <span className="side-panel-tab-dot" role="img" aria-label="New output" />}</button>}
@@ -261,7 +268,7 @@ export function SidePanel({ state, sessionId, sessionTitle, remote, ready, settl
         })}
       </div>
       <button type="button" className="side-panel-icon" aria-label="New terminal" title="New terminal (⌘/Ctrl+J)" aria-keyshortcuts="Control+J Meta+J"
-        onClick={() => { const next = panel.addTerminal(state); onChange(() => next); focusTab(next.activeId ?? undefined); }}><Plus /></button>
+        onClick={() => { const next = panel.addTerminal(state); onChange(() => next); focusTab(next.activeId ?? undefined, true); }}><Plus /></button>
       <button type="button" className="side-panel-icon side-panel-hide" aria-label="Close panel" title={layout.sheet ? 'Close panel (Esc)' : 'Hide panel (⌘/Ctrl+\\)'}
         onClick={onHide}>{layout.sheet ? <X /> : <PanelRightClose />}</button>
     </div>

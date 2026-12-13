@@ -166,6 +166,7 @@ Each session has a panel on the right of the chat, with a **Diff** tab and any n
 - The **Terminal** and **Diff** buttons in the chat header show those tabs. **Terminal** shows the last terminal tab you used, and opens one only if there is none.
 - <kbd>⌘/Ctrl</kbd>+<kbd>J</kbd> opens a new terminal tab. The **+** button in the tab bar does the same.
 - <kbd>⌘/Ctrl</kbd>+<kbd>\\</kbd> shows or hides the panel.
+- The arrow keys, <kbd>Home</kbd> and <kbd>End</kbd> move between tabs and keep the keyboard on the tab bar. A click, <kbd>Enter</kbd> or <kbd>Space</kbd> on a terminal tab, or a new terminal tab, puts the keyboard in its terminal.
 - In a tab, <kbd>F2</kbd> or a double-click renames it, and <kbd>Delete</kbd> closes it. Closing the last tab hides the panel.
 - Drag the panel's edge to resize it. The width is remembered. When the window is too narrow for the chat and the panel side by side, the panel opens over the chat. <kbd>Esc</kbd> closes it.
 
