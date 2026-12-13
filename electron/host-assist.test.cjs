@@ -29,6 +29,9 @@ async function setup(t, env = {}) {
   return { fixture, registry, events };
 }
 
+// Railyard's ssh options for a terminal: no agent, X11 or port forwarding (as for its own ssh),
+// but interactive (no -T, no BatchMode), since a human types a password there.
+const T = 'ssh -t -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=20 -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o SetEnv=RAILYARD=1';
 const blocking = (info) => info.steps.find((step) => step.status === 'action' || step.status === 'failed');
 // What a POSIX shell makes of the displayed command line: its words, as an argument array.
 const shellWords = (line) => execFileSync('sh', ['-c', `eval "set -- $1"; for a; do printf '%s\\0' "$a"; done`, 'sh', line], { encoding: 'utf8' }).split('\0').slice(0, -1);
@@ -51,15 +54,15 @@ test('H5.2: every assisted command is built from validated values and shown exac
     ['create_ssh_key', {}, 'ssh-keygen -t ed25519'],
     ['remove_host_key', { knownHostsName: 'dev-box', knownHostsFile: null }, 'ssh-keygen -R dev-box'],
     ['remove_host_key', { knownHostsName: '[10.0.0.5]:2222', knownHostsFile: "/tmp/it's/known_hosts" }, "ssh-keygen -f '/tmp/it'\\''s/known_hosts' -R '[10.0.0.5]:2222'"],
-    ['sudo_linger', { user: 'me' }, 'ssh -t me@dev-box sudo loginctl enable-linger me'],
-    ['sudo_linger', { user: '1000', configFile: '/tmp/cfg' }, 'ssh -t -F /tmp/cfg me@dev-box sudo loginctl enable-linger 1000'],
-    ['pi_login', { provider: 'openai-codex' }, 'ssh -t me@dev-box pi auth login openai-codex'],
+    ['sudo_linger', { user: 'me' }, `${T} me@dev-box sudo loginctl enable-linger me`],
+    ['sudo_linger', { user: '1000', configFile: '/tmp/cfg' }, `${T} -F /tmp/cfg me@dev-box sudo loginctl enable-linger 1000`],
+    ['pi_login', { provider: 'openai-codex' }, `${T} me@dev-box pi auth login openai-codex`],
     ['pi_login', { provider: 'anthropic', piPath: '/home/me/.railyard/pi/1.10.0/node_modules/.bin/pi', nodePath: '/home/me/.railyard/node/v22.24.0/bin/node' },
-      'ssh -t me@dev-box env PATH=/home/me/.railyard/node/v22.24.0/bin:/usr/local/bin:/usr/bin:/bin /home/me/.railyard/pi/1.10.0/node_modules/.bin/pi auth login anthropic'],
-    ['install_git', { os: 'Linux', osVersion: 'Ubuntu 24.04.1 LTS' }, 'ssh -t me@dev-box sudo apt-get install git'],
-    ['install_git', { os: 'Linux', osVersion: 'Fedora Linux 40 (Workstation Edition)' }, 'ssh -t me@dev-box sudo dnf install git'],
-    ['install_git', { os: 'Linux', osVersion: 'Arch Linux' }, 'ssh -t me@dev-box sudo pacman -S git'],
-    ['install_git', { os: 'Darwin', osVersion: 'macOS 15.1' }, 'ssh -t me@dev-box xcode-select --install'],
+      `${T} me@dev-box env PATH=/home/me/.railyard/node/v22.24.0/bin:/usr/local/bin:/usr/bin:/bin /home/me/.railyard/pi/1.10.0/node_modules/.bin/pi auth login anthropic`],
+    ['install_git', { os: 'Linux', osVersion: 'Ubuntu 24.04.1 LTS' }, `${T} me@dev-box sudo apt-get install git`],
+    ['install_git', { os: 'Linux', osVersion: 'Fedora Linux 40 (Workstation Edition)' }, `${T} me@dev-box sudo dnf install git`],
+    ['install_git', { os: 'Linux', osVersion: 'Arch Linux' }, `${T} me@dev-box sudo pacman -S git`],
+    ['install_git', { os: 'Darwin', osVersion: 'macOS 15.1' }, `${T} me@dev-box xcode-select --install`],
   ];
   const kinds = new Set();
   for (const [fix, values, display] of cases) {
@@ -72,6 +75,21 @@ test('H5.2: every assisted command is built from validated values and shown exac
     assert.ok(!['sh', 'bash', 'zsh'].includes(command.file) && !command.args.includes('-c'), fix);
   }
   assert.deepEqual([...kinds].sort(), [...ASSIST_FIXES].sort(), 'every kind is covered');
+});
+
+test('Review fix: assisted ssh -t commands forward nothing of this computer, like Railyard\'s own ssh', () => {
+  const { SSH_OPTIONS } = require('./ssh-host.cjs');
+  const values = { alias: 'me@dev-box', configFile: '/tmp/cfg', platform: 'linux', user: 'me', provider: 'openai', os: 'Linux', osVersion: 'Ubuntu 24.04.1 LTS' };
+  for (const fix of ['sudo_linger', 'pi_login', 'install_git']) {
+    const { file, args } = assistedCommand(fix, values);
+    assert.equal(file, 'ssh');
+    const options = args.slice(0, args.indexOf('me@dev-box'));
+    for (const option of ['ForwardAgent=no', 'ForwardX11=no', 'ClearAllForwardings=yes']) assert.ok(options.includes(option), `${fix} ${option}`);
+    // Every Railyard option but the ones a terminal can't have.
+    assert.deepEqual(options.filter((word) => word !== '-t' && word !== '-F' && word !== '/tmp/cfg'),
+      SSH_OPTIONS.filter((word, i) => word !== '-T' && word !== 'BatchMode=yes' && SSH_OPTIONS[i + 1] !== 'BatchMode=yes'), fix);
+    assert.ok(!args.includes('BatchMode=yes') && !args.includes('-T'), `${fix} stays interactive`);
+  }
 });
 
 test('H5.2: hostile values are refused, never quoted into a command', () => {
@@ -221,7 +239,7 @@ test('H5: Pi account sign-in and git are assisted with the recorded Pi and the h
   assert.equal(login.id, 'pi_login');
   const record = JSON.parse(fs.readFileSync(join(registry.dir, 'hosts.json'), 'utf8')).hosts.find((host) => host.id === added.id);
   const nodeDir = record.node.path.replace(/\/node$/u, '');
-  assert.equal(login.command, `ssh -t me@nosignin-h5 env PATH=${nodeDir}:/usr/local/bin:/usr/bin:/bin ${record.pi.path} auth login test`);
+  assert.equal(login.command, `${T} me@nosignin-h5 env PATH=${nodeDir}:/usr/local/bin:/usr/bin:/bin ${record.pi.path} auth login test`);
   assert.equal((await registry.assistedCommand(added.id, 'pi_login')).display, login.command);
   // git: only for a host Railyard has connected to (it knows its OS).
   await assert.rejects(registry.assistedCommand(added.id, 'install_git'), /doesn't need this fix/u);
@@ -229,7 +247,7 @@ test('H5: Pi account sign-in and git are assisted with the recorded Pi and the h
   assert.equal(plain.status, 'connected');
   const release = fs.readFileSync('/etc/os-release', 'utf8');
   if (/^ID(?:_LIKE)?=.*(?:ubuntu|debian)/mu.test(release)) {
-    assert.equal((await registry.assistedCommand(plain.id, 'install_git')).display, 'ssh -t me@plain-h5 sudo apt-get install git');
+    assert.equal((await registry.assistedCommand(plain.id, 'install_git')).display, `${T} me@plain-h5 sudo apt-get install git`);
   }
   await assert.rejects(registry.assistedCommand(plain.id, 'copy_ssh_key'), /doesn't need this fix/u);
 });

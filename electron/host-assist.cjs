@@ -13,7 +13,7 @@
 // Railyard never types into these terminals and never reads what is typed or printed there:
 // the terminal's output goes only to the window, and Railyard is told only its exit code.
 const { isAbsolute } = require('node:path');
-const { validateAlias, HostError } = require('./ssh-host.cjs');
+const { validateAlias, HostError, SSH_OPTIONS } = require('./ssh-host.cjs');
 
 // The fixes a window can ask for, by ID. Each is one command below.
 const ASSIST_FIXES = new Set(['copy_ssh_key', 'add_ssh_key', 'create_ssh_key', 'remove_host_key', 'sudo_linger', 'pi_login', 'install_git']);
@@ -56,10 +56,15 @@ function remoteWord(value, pattern, what) {
   return value;
 }
 
-// `ssh -t [-F <config>] <alias> <words...>`: a terminal on the host for a command that asks for a
-// secret there (sudo's password, Pi's sign-in).
+// Railyard's own ssh options (no agent, X11 or port forwarding, whatever ~/.ssh/config says),
+// minus the two a terminal can't have: -T (no terminal) and BatchMode=yes (no prompts), since a
+// human may type a password or passphrase here.
+const TERMINAL_SSH_OPTIONS = SSH_OPTIONS.filter((word, index) => word !== '-T' && word !== 'BatchMode=yes' && SSH_OPTIONS[index + 1] !== 'BatchMode=yes');
+
+// `ssh -t <Railyard's options> [-F <config>] <alias> <words...>`: a terminal on the host for a
+// command that asks for a secret there (sudo's password, Pi's sign-in).
 function onHost({ alias, configFile }, words) {
-  return ['-t', ...(configFile ? ['-F', localPath(configFile, 'SSH configuration file')] : []), validateAlias(alias), ...words];
+  return ['-t', ...TERMINAL_SSH_OPTIONS, ...(configFile ? ['-F', localPath(configFile, 'SSH configuration file')] : []), validateAlias(alias), ...words];
 }
 
 // The package manager command that installs git on a host, from its OS and the PRETTY_NAME in
