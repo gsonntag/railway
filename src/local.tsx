@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, CircleCheck, Clock3, FileDiff, Folder, FolderUp, Laptop, MessageSquare, Pencil, Play, Plus, Radio, RotateCw, Server, Square, SquareTerminal, X } from 'lucide-react';
+import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, CircleCheck, Clock3, FileDiff, Folder, FolderUp, Laptop, LoaderCircle, MessageSquare, Pencil, Play, Plus, Radio, RotateCw, Server, Square, SquareTerminal, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { SidePanel, emptyPanel, panel, usePanelLayout } from './side-panel';
@@ -94,6 +94,7 @@ export function LocalApp() {
   const runtimeNotices = useRef(new Map<string, string>()); // session ID → the not-ready notice it shows
   const [hosts, setHosts] = useState<RailyardHost[]>([]);
   const hostsRef = useRef(hosts);
+  const addingAlias = useRef(''); // the alias being added, so its row opens to show its checklist
   const [hostPanel, setHostPanel] = useState<string | null>(null);
   const [adding, setAdding] = useState<{ alias: string; label: string; busy: boolean; error: string } | null>(null);
   const [copySetup, setCopySetup] = useState<{ hostId: string; direction: PiSetupDirection } | null>(null);
@@ -145,6 +146,8 @@ export function LocalApp() {
 
   function updateHost(host: RailyardHost) {
     const known = hostsRef.current.some(({ id }) => id === host.id);
+    // A host being added shows its checklist while Railyard checks and sets it up.
+    if (!known && host.alias === addingAlias.current) setHostPanel(host.id);
     hostsRef.current = known ? hostsRef.current.map((entry) => entry.id === host.id ? host : entry) : [...hostsRef.current, host];
     setHosts(hostsRef.current);
     if (host.status === 'connected') {
@@ -634,6 +637,7 @@ export function LocalApp() {
     const alias = adding.alias.trim();
     if (!alias) { setAdding({ ...adding, error: 'Enter an SSH host alias or user@host.' }); return; }
     setAdding({ ...adding, busy: true, error: '' });
+    addingAlias.current = alias;
     try {
       const host = await api.hosts.add(alias, adding.label.trim() || undefined);
       updateHost(host);
@@ -641,6 +645,8 @@ export function LocalApp() {
       setHostPanel(host.status === 'connected' ? null : host.id);
     } catch (error) {
       setAdding((current) => current && { ...current, busy: false, error: errorMessage(error) });
+    } finally {
+      addingAlias.current = '';
     }
   }
 
@@ -700,8 +706,11 @@ export function LocalApp() {
             </button>
             {hostPanel === host.id && <div className="host-panel">
               <p className="host-alias">{host.alias}</p>
-              {host.message && <p className={host.status === 'attention' ? 'host-error' : 'host-message'}>{host.message}</p>}
-              {offersCopy(host) && window.railyard?.hosts.planPiSetupCopy && <div className="host-actions">
+              {host.steps && <HostChecklist host={host} steps={host.steps}
+                onCopyPiSetup={window.railyard?.hosts.planPiSetupCopy ? () => setCopySetup({ hostId: host.id, direction: 'to_host' }) : undefined}
+                onRetry={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})} />}
+              {host.message && !blockingStep(host) && <p className={host.status === 'attention' ? 'host-error' : 'host-message'}>{host.message}</p>}
+              {offersCopy(host) && !blockingStep(host) && window.railyard?.hosts.planPiSetupCopy && <div className="host-actions">
                 <button type="button" className="primary" onClick={() => setCopySetup({ hostId: host.id, direction: 'to_host' })}>Copy Pi setup from this computer…</button>
               </div>}
               <label className="host-setting"><input type="checkbox" checked={host.autoReconnect}
@@ -893,6 +902,55 @@ export function LocalApp() {
 }
 
 // Pi on the host can't be used yet, and a copy of this computer's setup may fix that.
+// The step a setup run stopped at, shown with its message and fix. Only while not connected:
+// a connected host's last run passed.
+const blockingStep = (host: RailyardHost) => host.status === 'connected' ? undefined
+  : host.steps?.find((step) => step.status === 'action' || step.status === 'failed');
+
+const stepMarks: Record<HostSetupStepStatus, string> = { pending: 'Not checked yet', running: 'Checking', ok: 'Done', action: 'Needs your action', failed: 'Failed', unchecked: 'Checked when Railyard connects' };
+function StepIcon({ status }: { status: HostSetupStepStatus }) {
+  const icon = status === 'ok' ? <Check /> : status === 'running' ? <LoaderCircle className="is-spinning" /> : status === 'action' ? <TriangleAlert />
+    : status === 'failed' ? <X /> : <span className="setup-step-dot" />;
+  return <span className="setup-step-icon" role="img" aria-label={stepMarks[status]} title={stepMarks[status]}>{icon}</span>;
+}
+
+/** The host's setup checklist: ✓ done, a spinner while checking, ⚠ with its fix, ✕ with its message. */
+function HostChecklist({ host, steps, onCopyPiSetup, onRetry }: { host: RailyardHost; steps: HostSetupStep[]; onCopyPiSetup?: () => void; onRetry: () => void }) {
+  const blocking = blockingStep(host);
+  const done = steps.filter((step) => step.status === 'ok').length;
+  const list = (shown: HostSetupStep[], name = 'Setup checks') => <ol className="setup-steps" aria-label={name}>
+    {shown.map((step) => <li key={step.id} className={`setup-step is-${step.status}`}>
+      <div className="setup-step-row"><StepIcon status={step.status} /><span>{step.label}</span></div>
+      {step === blocking && <div className="setup-step-detail">
+        {step.message && <p className={step.status === 'failed' ? 'host-error' : 'host-message'}>{step.message}</p>}
+        <div className="host-actions">
+          {step.action?.id === 'copy_pi_setup' && step.action.available && onCopyPiSetup
+            ? <button type="button" className="primary" onClick={onCopyPiSetup}>{step.action.label}</button>
+            : <button type="button" className={step.status === 'action' ? 'primary' : undefined} onClick={onRetry}><RotateCw /> Check again</button>}
+        </div>
+      </div>}
+    </li>)}
+  </ol>;
+  // A connected host, or one closed without a failure: its checks are folded away.
+  if (host.status !== 'connecting' && !blocking) {
+    return <details className="setup-summary"><summary>{done === steps.length ? `Setup: all ${steps.length} checks passed` : `Setup: ${done} of ${steps.length} checks passed`}</summary>{list(steps)}</details>;
+  }
+  if (!blocking) return <>{list(steps)}<p className="sr-only" role="status">{steps.find((step) => step.status === 'running')?.label ?? ''}</p></>;
+  // After a failure, the steps that passed fold into one line that opens, and the steps not
+  // reached yet take one line, so the failing step and its fix fit at 850×560.
+  const index = steps.indexOf(blocking);
+  const passed = steps.slice(0, index);
+  const later = steps.slice(index + 1).filter((step) => step.status === 'pending');
+  return <>
+    {passed.length > 0 && <details className="setup-summary setup-passed">
+      <summary><StepIcon status="ok" /> {passed.length === 1 ? '1 check passed' : `${passed.length} checks passed`}</summary>
+      {list(passed, 'Checks passed')}
+    </details>}
+    {list([blocking])}
+    {later.length > 0 && <p className="setup-later">Not checked yet: {later.map((step) => step.label).join(', ')}</p>}
+  </>;
+}
+
 const offersCopy = (host: RailyardHost) => host.status === 'attention' && (host.code === 'pi_signin' || host.code === 'pi_no_models');
 
 /** The host panel's list of terminals still open on a host, so forgotten ones can be closed. */

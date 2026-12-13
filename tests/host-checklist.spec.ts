@@ -1,0 +1,219 @@
+// Browser tests for the host setup checklist (H1). The page gets a minimal stand-in for the
+// Electron bridge; host events with each step's progress are pushed in as main would send them.
+import { expect, test } from '@playwright/test';
+import type { Page } from '@playwright/test';
+
+const HOST_ID = '11111111-1111-4111-8111-111111111111';
+const NEW_ID = '22222222-2222-4222-8222-222222222222';
+const STEPS: [string, string][] = [
+  ['reach', 'Reach the host'], ['host_key', 'Host key'], ['sign_in', 'SSH sign-in'], ['platform', 'Platform'], ['node', 'Node.js'], ['pi', 'Pi'],
+  ['linger', 'Keep work running after logout'], ['relay_files', 'Relay folder'], ['relay_install', 'Install the relay'], ['relay_start', 'Start the relay'], ['pi_signin', 'Pi sign-in'],
+];
+const PI_SIGNIN = 'Pi on dev-box is not signed in. Run "ssh dev-box", start pi and sign in with /login (or add an API key), then retry.';
+
+type Scenario = 'signin' | 'hostkey' | 'unreachable' | 'connected';
+
+async function openApp(page: Page, scenario: Scenario) {
+  await page.addInitScript(({ hostId, newId, steps, scenario, piSignin }) => {
+    const calls: unknown[][] = [];
+    const win = window as unknown as { __calls: unknown[][]; __emit: (event: unknown) => void; __next: (() => void) | null; railyard: unknown };
+    win.__calls = calls;
+    let listener: (event: unknown) => void = () => {};
+    win.__emit = (event) => listener(event);
+    const view = (stop: number, status: string, extra: Record<string, unknown> = {}) => steps.map(([id, label], index) => ({
+      id, label, status: index < stop ? 'ok' : index === stop ? status : 'pending', ...(index === stop ? extra : {}),
+    }));
+    const failures: Record<string, { host: Record<string, unknown> }> = {
+      signin: { host: { status: 'attention', code: 'pi_signin', message: piSignin,
+        steps: view(10, 'action', { code: 'pi_signin', message: piSignin, action: { id: 'copy_pi_setup', kind: 'one-click', label: 'Copy Pi setup from this computer…', available: true } }) } },
+      hostkey: { host: { status: 'attention', code: 'host_key', message: 'dev-box\'s host key is not trusted on this computer yet. Run "ssh dev-box" once in a terminal to check and accept it, then retry.',
+        steps: view(1, 'action', { code: 'host_key', message: 'dev-box\'s host key is not trusted on this computer yet. Run "ssh dev-box" once in a terminal to check and accept it, then retry.', action: { id: 'accept_host_key', kind: 'one-click', label: 'Check and trust the host key…', available: false } }) } },
+      unreachable: { host: { status: 'disconnected', code: 'unreachable', message: 'Railyard could not reach dev-box. Check the host name and your network, and that "ssh dev-box" works in a terminal, then retry.',
+        steps: view(0, 'failed', { code: 'unreachable', message: 'Railyard could not reach dev-box. Check the host name and your network, and that "ssh dev-box" works in a terminal, then retry.' }) } },
+      connected: { host: { status: 'connected', steps: view(11, 'ok') } },
+    };
+    const host = { id: hostId, kind: 'ssh', label: 'Dev box', alias: 'dev-box', autoReconnect: false, ...failures[scenario].host };
+    const fresh = (extra: Record<string, unknown>) => ({ id: newId, kind: 'ssh', label: 'Fresh box', alias: 'me@fresh-box', autoReconnect: false, ...extra });
+    // Adding a host ticks through every step, as main reports it, then ends connected. The
+    // test moves it on one report at a time with __next().
+    win.__next = null;
+    const tick = () => new Promise<void>((resolve) => { win.__next = () => { win.__next = null; resolve(); }; });
+    const add = async () => {
+      calls.push(['add']);
+      for (let index = 0; index < steps.length; index++) {
+        listener({ type: 'host', host: fresh({ status: 'connecting', steps: view(index, 'running') }) });
+        await tick();
+        listener({ type: 'host', host: fresh({ status: 'connecting', steps: view(index + 1, 'running').map((step, i) => i === index + 1 ? { ...step, status: 'pending' } : step) }) });
+        await tick();
+      }
+      const done = fresh({ status: 'connected', steps: view(11, 'ok') });
+      listener({ type: 'host', host: done });
+      return done;
+    };
+    win.railyard = {
+      inspect: async () => ({ status: 'ready', version: '1.9.1', models: [{ id: 'test/test-model', name: 'Test Model', provider: 'test' }] }),
+      checkAuth: async () => ({ status: 'ready', provider: 'test', source: 'api-key' }),
+      thinkingLevels: async () => ['low', 'medium', 'high'],
+      chooseProject: async () => null,
+      startSession: async ({ sessionId }: { sessionId: string }) => ({ sessionId }),
+      prompt: async () => ({ accepted: true }),
+      stopSession: async () => ({ stopped: true }),
+      listSessions: async () => [],
+      loadSession: async () => ({ turns: [] }),
+      openSession: async (_sessionId: string, id?: string) => ({ hostId: id ?? 'local' }),
+      onEvent: (callback: (event: unknown) => void) => { listener = callback; return () => {}; },
+      hosts: {
+        list: async () => [host],
+        add,
+        remove: async () => ({ removed: true }),
+        connect: async (id: string) => { calls.push(['connect', id]); return host; },
+        disconnect: async () => host,
+        listDirectories: async () => ({ path: '/home/me', parent: '/home', home: '/home/me', entries: [] }),
+        setAutoReconnect: async () => host,
+        planPiSetupCopy: async (id: string, direction: string) => {
+          calls.push(['plan', id, direction]);
+          return {
+            token: 'T'.repeat(32), direction, hostId: id, hostLabel: 'Dev box', expiresAt: Date.now() + 600_000,
+            source: { status: 'ok', files: { auth: 'ok', models: 'ok', settings: 'ok' }, skippedProviders: 0 },
+            destination: { status: 'ok', files: { auth: 'ok', models: 'ok', settings: 'ok' } },
+            providers: [{ id: 'azure', kind: 'api_key', status: 'will_add', label: 'API key and 7 models', models: 7, checkable: true, checked: true }],
+            selection: { status: 'same', models: 7, missingModels: 0, defaultDecision: 'skip' },
+          };
+        },
+        cancelPiSetupCopy: async () => ({ cancelled: true }),
+      },
+    };
+  }, { hostId: HOST_ID, newId: NEW_ID, steps: STEPS, scenario, piSignin: PI_SIGNIN });
+  await page.goto('/');
+  await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
+}
+
+const hostsRegion = (page: Page) => page.getByRole('region', { name: 'Hosts' });
+const checklist = (page: Page) => hostsRegion(page).getByRole('list', { name: 'Setup checks' });
+const calls = (page: Page) => page.evaluate(() => (window as unknown as { __calls: unknown[][] }).__calls);
+const step = (page: Page, label: string) => checklist(page).getByRole('listitem').filter({ hasText: label });
+const mark = (page: Page, label: string) => step(page, label).getByRole('img').first();
+
+test('a new host shows its steps ticking in order, ending at Connected, using only the keyboard', async ({ page }) => {
+  await page.setViewportSize({ width: 850, height: 560 });
+  await openApp(page, 'connected');
+  await hostsRegion(page).getByRole('button', { name: 'Add host' }).focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('me@fresh-box');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('Fresh box');
+  await page.keyboard.press('Enter');
+
+  // The new host's row opens by itself and its checklist fills in, one step after another.
+  const next = async () => {
+    await page.waitForFunction(() => Boolean((window as unknown as { __next: unknown }).__next));
+    await page.evaluate(() => (window as unknown as { __next: () => void }).__next());
+  };
+  const marks = () => checklist(page).getByRole('img').evaluateAll((items) => items.map((item) => item.getAttribute('aria-label')));
+  const seen: string[][] = [];
+  for (let report = 0; report < STEPS.length * 2; report++) {
+    await page.waitForFunction(() => Boolean((window as unknown as { __next: unknown }).__next));
+    const running = Math.floor(report / 2);
+    const expected = STEPS.map((_, index) => index < running || (index === running && report % 2) ? 'Done' : index === running ? 'Checking' : 'Not checked yet');
+    await expect.poll(marks).toEqual(expected);
+    seen.push(expected);
+    await next();
+  }
+  expect(seen.length).toBe(22);
+  const fresh = hostsRegion(page).getByRole('button', { name: /Fresh box/u });
+  await expect(fresh.getByRole('img', { name: 'Connected' })).toBeVisible();
+  expect(await calls(page)).toEqual([['add']]);
+
+  // A connected host folds its checklist into one line that opens from the keyboard.
+  await fresh.focus();
+  await page.keyboard.press('Enter');
+  const summary = hostsRegion(page).getByText('Setup: all 11 checks passed');
+  await expect(summary).toBeVisible();
+  await expect(checklist(page)).toBeHidden();
+  await summary.focus();
+  await page.keyboard.press('Enter');
+  await expect(checklist(page).getByRole('listitem')).toHaveCount(11);
+  await expect(checklist(page).getByRole('img', { name: 'Done' })).toHaveCount(11);
+});
+
+test('a step with a one-click fix shows ⚠ and its button, reachable by keyboard; it fits at 850×560', async ({ page }) => {
+  await page.setViewportSize({ width: 850, height: 560 });
+  await openApp(page, 'signin');
+  const row = hostsRegion(page).getByRole('button', { name: /Dev box/u });
+  await row.focus();
+  await page.keyboard.press('Enter');
+  await expect(mark(page, 'Pi sign-in')).toHaveAccessibleName('Needs your action');
+  // The ten steps that passed fold into one line, which opens to list them.
+  await expect(checklist(page).getByRole('listitem')).toHaveCount(1);
+  const passed = hostsRegion(page).getByText('10 checks passed');
+  await expect(passed).toBeVisible();
+  // The message appears once, on its step, with the step's own fix.
+  await expect(hostsRegion(page).getByText(PI_SIGNIN)).toHaveCount(1);
+  await expect(step(page, 'Pi sign-in').getByText(PI_SIGNIN)).toBeVisible();
+  const offer = hostsRegion(page).getByRole('button', { name: 'Copy Pi setup from this computer…' });
+  await expect(offer).toHaveCount(1);
+
+  // Tab from the host row reaches the passed checks, then the fix.
+  await page.keyboard.press('Tab');
+  await expect(passed).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(offer).toBeFocused();
+
+  // Fits: nothing overflows sideways, and the step and its button are on screen.
+  const region = hostsRegion(page);
+  expect(await region.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  const top = (await region.boundingBox())!.y;
+  for (const target of [row, passed, offer, step(page, 'Pi sign-in').getByText(PI_SIGNIN)]) {
+    const box = await target.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.y).toBeGreaterThanOrEqual(top);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(850);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(560);
+  }
+  await page.screenshot({ path: 'review/host-checklist-850x560-linux.png', caret: 'hide' });
+
+  // The passed checks open from the keyboard too.
+  await passed.focus();
+  await page.keyboard.press('Enter');
+  const passedList = hostsRegion(page).getByRole('list', { name: 'Checks passed' });
+  await expect(passedList.getByRole('img', { name: 'Done' })).toHaveCount(10);
+  await expect(passedList.getByRole('listitem').first()).toHaveText('Reach the host');
+  await page.keyboard.press('Enter');
+  await expect(passedList).toBeHidden();
+
+  await offer.focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Copy Pi setup to Dev box' });
+  await expect(dialog.getByRole('list', { name: 'What to copy' })).toBeVisible();
+  expect(await calls(page)).toEqual([['plan', HOST_ID, 'to_host']]);
+});
+
+test('a fix a later version adds offers Check again; an explain-only failure shows ✕ and its message', async ({ page }) => {
+  await page.setViewportSize({ width: 850, height: 560 });
+  await openApp(page, 'hostkey');
+  const row = hostsRegion(page).getByRole('button', { name: /Dev box/u });
+  await row.focus();
+  await page.keyboard.press('Enter');
+  await expect(mark(page, 'Host key')).toHaveAccessibleName('Needs your action');
+  await expect(checklist(page).getByRole('listitem')).toHaveCount(1);
+  await expect(hostsRegion(page).getByText('1 check passed')).toBeVisible();
+  await expect(hostsRegion(page).getByText('Not checked yet: SSH sign-in, Platform, Node.js, Pi,', { exact: false })).toBeVisible();
+  await expect(step(page, 'Host key').getByText('host key is not trusted on this computer yet', { exact: false })).toBeVisible();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  const again = step(page, 'Host key').getByRole('button', { name: 'Check again' });
+  await expect(again).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => calls(page)).toEqual([['connect', HOST_ID]]);
+});
+
+test('an unreachable host shows ✕ on the reach step with its message', async ({ page }) => {
+  await page.setViewportSize({ width: 850, height: 560 });
+  await openApp(page, 'unreachable');
+  await hostsRegion(page).getByRole('button', { name: /Dev box/u }).click();
+  await expect(mark(page, 'Reach the host')).toHaveAccessibleName('Failed');
+  await expect(step(page, 'Reach the host').getByText('Railyard could not reach dev-box.', { exact: false })).toBeVisible();
+  await expect(hostsRegion(page).getByText('Railyard could not reach dev-box.', { exact: false })).toHaveCount(1);
+  await expect(step(page, 'Reach the host').getByRole('button', { name: 'Check again' })).toBeVisible();
+});

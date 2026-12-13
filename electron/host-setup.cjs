@@ -1,0 +1,173 @@
+// A host's setup as an ordered list of steps (docs/host-setup-plan.md, H1). Each step has:
+//   check(ctx)  read-only. Resolves when the step is fine, throws a HostError (with its code
+//               and the message the window shows) when it is not, or returns NEEDS_FIX when an
+//               automatic fix exists and has not run yet.
+//   fix(ctx)    automatic only. Runs only in a full run, after which the check runs again.
+//   action      for one-click and assisted fixes: what the window offers. `available: false`
+//               marks the ones a later goal adds; until then the window offers Retry.
+// The runner reports each step's progress, so the host row can show a checklist.
+//
+// Everything a step runs on the host is one of SshHost's fixed scripts or commands, sent over
+// stdin with validated values only. The probe (the R4 host check) runs once per run and is
+// shared by every step that reads from it, so a full run makes the same ssh calls as before.
+const { HostError, checkPlatform, checkNode, checkPi, checkLinger, checkRelayFolder } = require('./ssh-host.cjs');
+
+const NEEDS_FIX = Symbol('needs fix');
+// What a check that needs a running relay reports in a checks-only run, which starts nothing.
+const NEEDS_RELAY = Symbol('needs relay');
+
+// Probe failures that belong to the host key and sign-in steps; any other (unreachable,
+// timeout, no ssh) is the reach step's.
+const LATER_PROBE_CODES = new Set(['host_key', 'auth']);
+
+// ctx.probe() runs the host check once per run; its failure is kept so each of the first
+// three steps can tell whether the failure is its own.
+async function probeError(ctx) {
+  try {
+    await ctx.probe();
+    return null;
+  } catch (error) {
+    if (error instanceof HostError) return error;
+    throw error;
+  }
+}
+
+const STEPS = [
+  {
+    id: 'reach', label: 'Reach the host', resolution: 'explain',
+    async check(ctx) {
+      const error = await probeError(ctx);
+      // A host-key or sign-in failure means ssh did reach the host: those are the next steps.
+      if (error && !LATER_PROBE_CODES.has(error.code)) throw error;
+    },
+  },
+  {
+    id: 'host_key', label: 'Host key', resolution: 'one-click',
+    action: { id: 'accept_host_key', kind: 'one-click', label: 'Check and trust the host key…', available: false },
+    async check(ctx) {
+      const error = await probeError(ctx);
+      if (error?.code === 'host_key') throw error;
+    },
+  },
+  {
+    id: 'sign_in', label: 'SSH sign-in', resolution: 'assisted',
+    action: { id: 'copy_ssh_key', kind: 'assisted', label: 'Set up key sign-in…', available: false },
+    async check(ctx) {
+      const error = await probeError(ctx);
+      if (error?.code === 'auth') throw error;
+    },
+  },
+  {
+    id: 'platform', label: 'Platform', resolution: 'explain',
+    async check(ctx) { checkPlatform(ctx.alias, await ctx.probe()); },
+  },
+  {
+    // H2 adds the automatic fix: search for a usable Node.js, else install Railyard's own.
+    id: 'node', label: 'Node.js', resolution: 'automatic',
+    async check(ctx) { checkNode(ctx.alias, await ctx.probe()); },
+  },
+  {
+    // H3 adds the automatic fix: update Pi in place, else install Railyard's own.
+    id: 'pi', label: 'Pi', resolution: 'automatic',
+    async check(ctx) { checkPi(ctx.alias, await ctx.probe()); },
+  },
+  {
+    id: 'linger', label: 'Keep work running after logout', resolution: 'one-click',
+    action: { id: 'enable_linger', kind: 'one-click', label: 'Keep work running after logout', available: false },
+    async check(ctx) { checkLinger(ctx.alias, await ctx.probe()); },
+  },
+  {
+    // H6 adds the automatic chmod for a folder the user owns.
+    id: 'relay_files', label: 'Relay folder', resolution: 'explain',
+    async check(ctx) { checkRelayFolder(ctx.alias, await ctx.probe()); },
+  },
+  {
+    id: 'relay_install', label: 'Install the relay', resolution: 'automatic',
+    async check(ctx) {
+      await ctx.probe();
+      return ctx.ssh.facts?.relay === ctx.ssh.relay?.version ? undefined : NEEDS_FIX;
+    },
+    async fix(ctx) {
+      const { uploaded } = await ctx.ssh.install();
+      ctx.uploaded = uploaded;
+    },
+  },
+  {
+    id: 'relay_start', label: 'Start the relay', resolution: 'automatic',
+    async check(ctx) {
+      if (ctx.ssh.connected) return undefined;
+      return ctx.checksOnly ? NEEDS_RELAY : NEEDS_FIX;
+    },
+    async fix(ctx) { ctx.hello = await ctx.ssh.openRelay(ctx.stopIfCancelled); },
+  },
+  {
+    // Needs the relay connection: Pi is asked over it which models it has and whether it is
+    // signed in. That is why it runs after the relay starts.
+    id: 'pi_signin', label: 'Pi sign-in', resolution: 'one-click',
+    action: { id: 'copy_pi_setup', kind: 'one-click', label: 'Copy Pi setup from this computer…', available: true },
+    async check(ctx) {
+      if (!ctx.ssh.connected) return NEEDS_RELAY;
+      ctx.runtime = await ctx.ssh.verifyPi();
+      return undefined;
+    },
+  },
+];
+
+const STEP_IDS = STEPS.map(({ id }) => id);
+
+// The window's view of a step. Messages are the HostErrors' own, which never hold raw ssh output.
+function stepView(step, status, error) {
+  const view = { id: step.id, label: step.label, status };
+  if (error) {
+    view.code = error.code ?? 'failed';
+    view.message = error.message;
+  }
+  if (status === 'action' && step.action) view.action = { ...step.action };
+  return view;
+}
+
+// Runs the steps in order. A full run (the default) applies automatic fixes and checks again
+// after each; it throws the first failure, after reporting it on its step. A checks-only run
+// changes nothing on the host: it never fixes, never starts the relay, and returns the steps
+// instead of throwing.
+async function runSetup(ssh, { checksOnly = false, onProgress = () => {}, stopIfCancelled = () => {} } = {}) {
+  let probed = null;
+  const ctx = {
+    ssh, alias: ssh.alias, checksOnly, stopIfCancelled, uploaded: false, hello: null, runtime: null,
+    probe: () => (probed ??= ssh.probe()),
+  };
+  const views = STEPS.map((step) => stepView(step, 'pending'));
+  const report = () => onProgress(views.map((view) => ({ ...view, ...(view.action ? { action: { ...view.action } } : {}) })));
+  report();
+  for (const [index, step] of STEPS.entries()) {
+    stopIfCancelled();
+    views[index] = stepView(step, 'running');
+    report();
+    let outcome;
+    try {
+      outcome = await step.check(ctx);
+      if (outcome === NEEDS_FIX && !checksOnly && step.fix) {
+        await step.fix(ctx);
+        stopIfCancelled();
+        outcome = await step.check(ctx);
+      }
+    } catch (error) {
+      if (error?.code === 'cancelled') throw error;
+      const failure = error instanceof HostError ? error : new HostError(`Railyard could not check ${step.label.toLowerCase()} on ${ssh.alias}. Retry to check again.`, 'failed');
+      views[index] = stepView(step, step.action ? 'action' : 'failed', failure);
+      report();
+      if (checksOnly) return { ok: false, steps: views.map((view) => ({ ...view })) };
+      throw failure;
+    }
+    if (outcome === NEEDS_FIX || outcome === NEEDS_RELAY) {
+      // Only a checks-only run gets here: the fix would run in a full run.
+      views[index] = { ...stepView(step, 'unchecked'), note: outcome === NEEDS_FIX ? 'Railyard will do this when it connects.' : 'Checked when Railyard connects.' };
+    } else {
+      views[index] = stepView(step, 'ok');
+    }
+    report();
+  }
+  return { ok: true, steps: views.map((view) => ({ ...view })), uploaded: ctx.uploaded, hello: ctx.hello, runtime: ctx.runtime };
+}
+
+module.exports = { runSetup, STEPS, STEP_IDS };

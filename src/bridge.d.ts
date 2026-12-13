@@ -35,6 +35,27 @@ declare global {
     message?: string;
     /** Why the host needs attention, e.g. 'pi_signin' or 'pi_no_models'. */
     code?: string;
+    /** The last setup run's checklist, in order. Absent until the host was first checked. */
+    steps?: HostSetupStep[];
+  }
+
+  /** ✓ ok, a spinner while running, ⚠ action (a fix the user can start), ✕ failed (explain only). */
+  type HostSetupStepStatus = 'pending' | 'running' | 'ok' | 'action' | 'failed' | 'unchecked';
+  /** A one-click or assisted fix. `available: false` until a later goal adds it; the window offers Retry. */
+  interface HostSetupAction {
+    id: 'accept_host_key' | 'copy_ssh_key' | 'enable_linger' | 'copy_pi_setup';
+    kind: 'one-click' | 'assisted';
+    label: string;
+    available: boolean;
+  }
+  interface HostSetupStep {
+    id: 'reach' | 'host_key' | 'sign_in' | 'platform' | 'node' | 'pi' | 'linger' | 'relay_files' | 'relay_install' | 'relay_start' | 'pi_signin';
+    label: string;
+    status: HostSetupStepStatus;
+    code?: string;
+    message?: string;
+    action?: HostSetupAction;
+    note?: string;
   }
 
   type PiSetupDirection = 'to_host' | 'from_host';

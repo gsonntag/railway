@@ -57,6 +57,13 @@ elif [ -r /etc/os-release ]; then echo "osVersion=$(. /etc/os-release && echo "$
 if command -v node >/dev/null 2>&1; then echo "node=$(node --version 2>/dev/null | head -n 1)"; else echo "node="; fi
 if command -v pi >/dev/null 2>&1; then echo "pi=$(pi --version 2>/dev/null | head -n 1)"; else echo "pi="; fi
 echo "relay=$(cat "$HOME/.railyard/relay/current/VERSION" 2>/dev/null | head -n 1)"
+echo "home=$HOME"
+echo "uid=$(id -u 2>/dev/null)"
+d="$HOME/.railyard/relay"
+if [ -L "$d" ]; then echo "relayDir=link"
+elif [ -d "$d" ]; then set -f; set -- $(ls -ldn "$d" 2>/dev/null); echo "relayDir=$1"; echo "relayOwner=$3"
+elif [ -e "$d" ]; then echo "relayDir=other"
+else echo "relayDir=missing"; fi
 if [ "$os" = Linux ]; then
   echo "killUserProcesses=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)"
   echo "linger=$(loginctl show-user "$(id -u)" --property=Linger --value 2>/dev/null)"
@@ -132,22 +139,56 @@ function atLeast(version, minimum) {
   return true;
 }
 
-// Interprets the host check. Returns the facts to show, or throws a HostError naming the fix.
-function checkFacts(alias, values) {
-  const facts = { os: values.os, osVersion: values.osVersion, arch: values.arch, node: values.node, pi: values.pi, relay: values.relay };
+// The host check, read step by step (electron/host-setup.cjs). Each throws a HostError naming
+// the fix; the messages are R4.5's.
+function checkPlatform(alias, values) {
   if (values.os !== 'Linux' && values.os !== 'Darwin') {
     throw new HostError(`${alias} is not a Linux or macOS machine. Railyard's relay supports only those.`, 'unsupported_os');
   }
+}
+
+function checkNode(alias, values) {
   const node = nodeVersion(values.node);
   if (!node) throw new HostError(`Node.js was not found on ${alias} in a non-interactive SSH session. Install Node.js 22.13 or newer there, and check that "ssh ${alias} node --version" prints it.`, 'node_missing');
   if (!atLeast(node, MIN_NODE)) throw new HostError(`${alias} has Node.js ${values.node}, and Railyard's relay needs 22.13 or newer. Update Node.js there, and check that "ssh ${alias} node --version" prints the new version.`, 'node_old');
+}
+
+function checkPi(alias, values) {
   if (!values.pi) throw new HostError(`Pi was not found on ${alias}. Install Pi there, and check that "ssh ${alias} pi --version" works.`, 'pi_missing');
   if (!isSupportedVersion(values.pi)) throw new HostError(`${alias} has Pi ${values.pi}, and Railyard needs Pi 1.9.1 or newer. Update Pi there, then retry.`, 'pi_old');
+}
+
+function checkLinger(alias, values) {
   if (values.killUserProcesses === 'b true' && values.linger !== 'yes') {
     throw new HostError(`${alias} stops your processes when you log out, so remote work would stop whenever Railyard disconnects. Run "loginctl enable-linger" on ${alias}, then retry.`, 'linger');
   }
-  return facts;
 }
+
+// The relay refuses a relay folder that is not a plain folder of the user's, or that others
+// can access (relay/files.cjs secureFolder). This reads the same facts before anything is
+// installed, and words the failure exactly as a refusing relay would.
+function checkRelayFolder(alias, values) {
+  const state = values.relayDir;
+  if (!state || state === 'missing') return;
+  const home = values.home && values.home.startsWith('/') && values.home.length < 200 ? values.home.replace(/\/+$/u, '') : '~';
+  const dir = `${home}/.railyard/relay`;
+  let reason = '';
+  if (state === 'link' || state === 'other' || !state.startsWith('d')) reason = `${dir} is not a folder.`;
+  else if (values.uid && values.relayOwner && values.uid !== values.relayOwner) reason = `${dir} is owned by another user.`;
+  else if (/[^-]/u.test(state.slice(4, 10))) reason = `${dir} can be accessed by other users. Run "chmod 700 ${dir}" and retry.`;
+  if (reason) throw new HostError(`The relay folder on ${alias} can be read by other users, so the relay will not start. ${reason}`, 'insecure_folder');
+}
+
+// Interprets the host check. Returns the facts to show, or throws a HostError naming the fix.
+function checkFacts(alias, values) {
+  checkPlatform(alias, values);
+  checkNode(alias, values);
+  checkPi(alias, values);
+  checkLinger(alias, values);
+  return factsOf(values);
+}
+
+const factsOf = (values) => ({ os: values.os, osVersion: values.osVersion, arch: values.arch, node: values.node, pi: values.pi, relay: values.relay });
 
 class SshHost extends EventEmitter {
   // relay: { source, version, sha256 } of the bundled relay.
@@ -192,10 +233,18 @@ class SshHost extends EventEmitter {
     });
   }
 
-  // The short check: OS, architecture, Node, Pi and the installed relay version.
-  async check() {
+  // The short check, read-only: OS, architecture, Node, Pi, the installed relay version and
+  // the relay folder's owner and mode. Returns the raw values; the setup steps judge them.
+  async probe() {
     const { stdout } = await this.run('sh -s', CHECK_SCRIPT);
-    this.facts = checkFacts(this.alias, parseKeyValues(stdout));
+    const values = parseKeyValues(stdout);
+    this.facts = factsOf(values);
+    return values;
+  }
+
+  // The short check, judged: throws the first failure, as before the setup steps existed.
+  async check() {
+    this.facts = checkFacts(this.alias, await this.probe());
     return this.facts;
   }
 
@@ -254,20 +303,29 @@ class SshHost extends EventEmitter {
     return reply.data;
   }
 
-  // Check, install if needed, then open the relay connection and say hello.
+  // Runs the setup steps (electron/host-setup.cjs): check, install the relay if needed, open
+  // the relay connection, say hello and check Pi. Each step's progress is emitted as 'setup'.
   async connect() {
     // cancel() during a connect stops it at the next step instead of opening the relay anyway.
-    const stopIfClosed = () => { if (this.cancelled) throw new HostError(`Connecting to ${this.alias} was cancelled.`, 'cancelled'); };
-    await this.check();
-    stopIfClosed();
-    const installed = await this.install();
-    stopIfClosed();
-    let hello;
+    const stopIfCancelled = () => { if (this.cancelled) throw new HostError(`Connecting to ${this.alias} was cancelled.`, 'cancelled'); };
+    const { runSetup } = require('./host-setup.cjs');
+    const result = await runSetup(this, { stopIfCancelled, onProgress: (steps) => this.emit('setup', steps) });
+    return { uploaded: result.uploaded, hello: result.hello, facts: this.facts, runtime: result.runtime, steps: result.steps };
+  }
+
+  // Runs only the setup steps' checks, which change nothing on the host. Never throws a step's
+  // failure: it is in the returned steps.
+  checkSetup(onProgress) {
+    const { runSetup } = require('./host-setup.cjs');
+    return runSetup(this, { checksOnly: true, onProgress });
+  }
+
+  // Opens the relay connection (starting the relay if it isn't running) and says hello.
+  async openRelay(stopIfCancelled = () => {}) {
     for (let attempt = 0; ; attempt++) {
       try {
-        stopIfClosed();
-        hello = await this.open();
-        break;
+        stopIfCancelled();
+        return await this.open();
       } catch (error) {
         // An idle relay of another version exits so the installed one starts. Try once more.
         if (error instanceof RelayError && error.restarting && attempt < 2) {
@@ -277,8 +335,6 @@ class SshHost extends EventEmitter {
         throw error;
       }
     }
-    const runtime = await this.verifyPi();
-    return { ...installed, hello, facts: this.facts, runtime };
   }
 
   // Pi on the host must have models in scope and be signed in for at least the first of them.
@@ -431,4 +487,4 @@ function checkListing(value) {
   return { path: value.path, parent: value.parent, home: value.home, entries: [...value.entries] };
 }
 
-module.exports = { checkRuntime, checkAuthInfo, checkLevels, checkListing, SshHost, HostError, validateAlias, sshArgs, sshFailure, checkFacts, parseKeyValues, SSH_OPTIONS, CONNECT_COMMAND, PI_SETUP_COMMAND };
+module.exports = { checkPlatform, checkNode, checkPi, checkLinger, checkRelayFolder, checkRuntime, checkAuthInfo, checkLevels, checkListing, SshHost, HostError, validateAlias, sshArgs, sshFailure, checkFacts, parseKeyValues, SSH_OPTIONS, CONNECT_COMMAND, PI_SETUP_COMMAND };

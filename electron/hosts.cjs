@@ -83,6 +83,7 @@ class RemoteHost extends EventEmitter {
     this.retryTimer = null;
     this.retryDelay = 0;
     this.facts = null;
+    this.steps = null; // the last setup run's checklist (electron/host-setup.cjs)
   }
 
   get id() { return this.record.id; }
@@ -91,7 +92,8 @@ class RemoteHost extends EventEmitter {
   info() {
     const { id, label, alias, autoReconnect } = this.record;
     // The code lets the window offer a fix, e.g. copying a Pi setup when Pi isn't signed in.
-    return { id, kind: 'ssh', label, alias, autoReconnect, status: this.status, ...(this.message ? { message: this.message } : {}), ...(this.code && this.status !== 'connected' ? { code: this.code } : {}) };
+    return { id, kind: 'ssh', label, alias, autoReconnect, status: this.status, ...(this.message ? { message: this.message } : {}), ...(this.code && this.status !== 'connected' ? { code: this.code } : {}),
+      ...(this.steps ? { steps: this.steps.map((step) => ({ ...step, ...(step.action ? { action: { ...step.action } } : {}) })) } : {}) };
   }
 
   setStatus(status, message = '', code = '') {
@@ -116,6 +118,12 @@ class RemoteHost extends EventEmitter {
     const cancelled = () => new HostError(`Connecting to ${this.record.label} was cancelled.`, 'cancelled');
     const ssh = this.makeSsh({ id: this.id, alias: this.record.alias, relay: this.relay, env: this.env });
     this.pending = ssh;
+    // Each step's progress updates the host row's checklist. A cancelled attempt's are dropped.
+    ssh.on('setup', (steps) => {
+      if (generation !== this.generation) return;
+      this.steps = steps;
+      this.emit('status', this.info());
+    });
     const attempt = ssh.connect().then((result) => {
       if (generation !== this.generation) {
         ssh.close();

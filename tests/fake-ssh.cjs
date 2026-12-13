@@ -9,6 +9,7 @@
 //   oldnode*      Node.js 20                      nopi*      no Pi on PATH
 //   oldpi*        Pi 1.8.0                        nosignin*  Pi not signed in
 //   linger*       logind KillUserProcesses=yes and no linger
+//   insecure*     ~/.railyard/relay exists and others can read it (mode 0755)
 // RAILYARD_FAKE_SSH_DOWN=<name,...> makes those hosts unreachable, as does a file $RAILYARD_FAKE_SSH_ROOT/down-<name> while it exists. RAILYARD_FAKE_SSH_CORRUPT=1 damages uploads; RAILYARD_FAKE_SSH_STDIN_LOG=1 records stdin. RAILYARD_FAKE_SSH_PI is the Pi to install.
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -43,6 +44,10 @@ const home = join(hostDir, 'home');
 const bin = join(hostDir, 'bin');
 fs.mkdirSync(home, { recursive: true, mode: 0o700 });
 fs.mkdirSync(bin, { recursive: true });
+if (name.startsWith('insecure') && !fs.existsSync(join(home, '.railyard'))) {
+  fs.mkdirSync(join(home, '.railyard', 'relay'), { recursive: true });
+  fs.chmodSync(join(home, '.railyard', 'relay'), 0o755);
+}
 const link = (target, file) => { try { fs.symlinkSync(target, join(bin, file)); } catch {} };
 // Basic tools only, so a host without Node really has none (this machine has /usr/bin/node).
 // A linger host is Linux (logind is checked only there), even when the tests run on macOS.
