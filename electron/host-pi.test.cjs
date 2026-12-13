@@ -389,6 +389,46 @@ test('H3.4: a supported Pi anywhere in the search list is used as is', async (t)
   }
 });
 
+test('Final fix: on a Linux host whose home folder is a symlink, Railyard\'s Pi and Pi\'s managed install are recognized', async (t) => {
+  const fixture = await makeSshFixture();
+  t.after(() => fixture.cleanup());
+  const { registry } = await makeRegistry(t, fixture);
+  const realHome = (name) => join(fixture.root, 'hosts', name, 'disk2', 'home');
+
+  // Railyard's own Pi, found through its real path (under the real home), is Railyard's.
+  {
+    const name = 'farpi-railyard-linkhome';
+    const ssh = sshHost(fixture, `dev@${name}`);
+    const result = await ssh.connect().catch((error) => assert.fail(error.message));
+    ssh.close();
+    assert.equal(fs.readlinkSync(fixture.home(name)), realHome(name), 'the host\'s $HOME is a symlink');
+    assert.equal(result.pi.path, join(fixture.home(name), '.railyard', 'pi', '1.9.5', 'node_modules', '.bin', 'pi'));
+    assert.equal(result.steps.find((step) => step.id === 'pi').note, 'Using Pi 1.9.5 that Railyard installed.');
+  }
+  // Railyard installs its Pi on such a host, and a reconnect says Railyard installed it.
+  {
+    const info = await registry.add('dev@nopi-linkhome', 'Linked home');
+    assert.equal(info.status, 'connected', info.message);
+    assert.equal(info.steps.find((step) => step.id === 'pi').note, `Installed Pi ${FIXTURE_PI} in ~/.railyard/pi.`);
+    assert.equal(fs.readdirSync(join(realHome('nopi-linkhome'), '.railyard', 'pi')).join(), FIXTURE_PI);
+    registry.disconnect(info.id);
+    const again = await registry.connect(info.id);
+    assert.equal(again.status, 'connected', again.message);
+    assert.equal(again.steps.find((step) => step.id === 'pi').note, `Using Pi ${FIXTURE_PI} that Railyard installed.`);
+  }
+  // Pi's managed install is updated in place (`pi update --self`), not replaced by Railyard's Pi.
+  {
+    const fixtureCalls = fixture.sshCalls().length;
+    const info = await registry.add('dev@oldpi-managed-linkhome', 'Managed, linked home');
+    assert.equal(info.status, 'connected', info.message);
+    assert.equal(info.steps.find((step) => step.id === 'pi').note, `Updated Pi on dev@oldpi-managed-linkhome from 1.5.0 to ${FIXTURE_PI}.`);
+    assert.deepEqual(piOps(remoteCommands(fixture, fixtureCalls)), ['busy', 'update-managed']);
+    assert.equal(fs.readFileSync(join(realHome('oldpi-managed-linkhome'), '.pi', 'agent', 'install', 'current-version'), 'utf8').trim(), FIXTURE_PI);
+    const railyardPis = join(realHome('oldpi-managed-linkhome'), '.railyard', 'pi');
+    assert.ok(!fs.existsSync(railyardPis) || fs.readdirSync(railyardPis).length === 0, 'no Railyard Pi installed');
+  }
+});
+
 test('H3.5: ~/.pi is never deleted or rewritten by any of this', async (t) => {
   const fixture = await makeSshFixture();
   t.after(() => fixture.cleanup());

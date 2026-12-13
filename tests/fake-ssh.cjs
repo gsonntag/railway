@@ -60,6 +60,7 @@
 //                 Node.js in look like another user's
 //   relaystuck*   the relay daemon can't start: ~/.railyard/relay/relay.sock is a folder
 //   nopi-nospace* Node.js but no Pi, and 10 MB free     nonode-riscv*  a riscv64 CPU, no Node.js
+//   *-linkhome*   (with any prefix above) $HOME is a symlink to the real folder <host>/disk2/home
 //   darwin*       a macOS host (uname -s says Darwin, BSD `script` refuses a pipe): terminals
 //                 need the node-pty Railyard uploads with the relay there
 // Sign-in (H5):
@@ -220,6 +221,11 @@ if (name.startsWith('twofactor')) fail(`${alias}: Permission denied (keyboard-in
 const hostDir = join(root, 'hosts', name.replace(/[^\w.-]/gu, '_'));
 const home = join(hostDir, 'home');
 const bin = join(hostDir, 'bin');
+// *-linkhome*: $HOME is a symlink to the real folder <host>/disk2/home (as /home on another disk).
+if (name.includes('-linkhome') && !fs.existsSync(home)) {
+  fs.mkdirSync(join(hostDir, 'disk2', 'home'), { recursive: true, mode: 0o700 });
+  fs.symlinkSync(join(hostDir, 'disk2', 'home'), home);
+}
 fs.mkdirSync(home, { recursive: true, mode: 0o700 });
 fs.mkdirSync(bin, { recursive: true });
 if (name.startsWith('insecure') && !fs.existsSync(join(home, '.railyard'))) {
