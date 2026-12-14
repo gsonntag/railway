@@ -12,7 +12,7 @@ const { createGitHandlers, registerGitHandlers, createCommitMessageHandlers, reg
 const { TerminalService } = require('../runner/terminal.cjs');
 const { RemoteTerminals } = require('./remote-terminals.cjs');
 const { createAssistHandlers } = require('./host-assist.cjs');
-const { APP_URL, guardNavigation } = require('./navigation-guard.cjs');
+const { APP_URL, guardNavigation, onPageGone } = require('./navigation-guard.cjs');
 const { PRODUCT_NAME } = require('../product.cjs');
 
 // xterm.js sets its theme and cell sizes in <style> elements, hence style-src-elem. default-src
@@ -81,15 +81,11 @@ function createWindow() {
   const [contentWidth, contentHeight] = window.getContentSize();
   window.setMinimumSize(850 + width - contentWidth, 560 + height - contentHeight);
   guardNavigation(window.webContents);
-  // A window's terminals end with it, and when its page loads again (they could not be reached).
+  // A window's terminals end with it, and when its page is replaced or its renderer dies (they
+  // could not be reached). A window's remote terminals keep running on their hosts; the window
+  // only lets go of them. A refused navigation leaves the page, and its terminals, in place.
   const contents = window.webContents;
-  // A window's remote terminals keep running on their hosts; the window only lets go of them.
-  contents.on('did-start-loading', () => {
-    terminals?.closeOwner(contents).catch(() => {});
-    remoteTerminals?.closeOwner(contents);
-    commitMessages?.cancelOwner(contents);
-  });
-  contents.once('destroyed', () => {
+  onPageGone(contents, () => {
     terminals?.closeOwner(contents).catch(() => {});
     remoteTerminals?.closeOwner(contents);
     commitMessages?.cancelOwner(contents);
