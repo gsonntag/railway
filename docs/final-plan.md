@@ -43,6 +43,19 @@ Each item was one commit (or the commits listed), with a test that failed first 
 | L Test runs leaving fake-host terminals | Passed | `edda04f`, `61d300b`, `0a3de3c` | `tests/fixture-cleanup.test.cjs` (a child test that fails with a busy terminal open, three ways); the watchdog now also survives a TERM sent to the test's whole process group. |
 | N The window stays on the app page | Passed | `264c476`, follow-up `22ddc3e` | Packaged smoke tries eleven navigation vectors and checks the window a second later; `navigation-guard.test.cjs` (terminals end only when the page is really gone). |
 
+## Final review
+
+A last review reported four findings. Each was checked against the code and fixed with a test that failed first.
+
+| Finding | Outcome | Commit | Test (failed before the fix) |
+| --- | --- | --- | --- |
+| 1 (confirmed) A shell that exits before the `terminal_open` reply leaves its tab open forever: main hands the early output and exit to the window before the reply, and the window kept the output but dropped the exit. | Fixed: the window's early buffer (`src/terminal-early.ts`) keeps the exit too, and the tab applies it once it claims the terminal (exit 0 closes the tab, non-zero keeps it with its code). | `66d283c` | `tests/terminal.spec.ts` *C1: a shell that exits before its open() reply still ends its tab*; `tests/terminal-early.test.ts` (exit kept and handed over once). |
+| 2 (confirmed) Toggling "Load Pi extensions" while a host is connecting is undone: the connect was built with the old setting and sends it on `openRelay`, and the change was only sent to a connected host. | Fixed: the connection on its way takes the new setting, and once connected its relay is sent the new one if it differs from what was current when the connect began (the relay ignores an unchanged value). | `83af33a` | `electron/hosts.test.cjs` *K3: "Load Pi extensions" changed while a host is connecting is the one the relay keeps* (changed before `openRelay` sends it, and just after). |
+| 3 (plausible) `/compact` checked the session was free, then awaited the catalog and a Pi start before marking it busy, and cleared busy unconditionally. | Real: with the session's Pi stopped, a prompt sent right after `/compact` passed the relay's busy check (it then failed in the runner with "Pi is compacting" instead of the relay's `busy`). Fixed: `/compact` claims the session right after the check and clears only its own claim (no other request can take busy while it holds it). | `c19ee9b` | `relay/relay.test.cjs` *K2: /compact claims the session before it starts a stopped Pi, so a prompt meanwhile is told Pi is busy*. |
+| 4 (plausible) A slash command and a prompt that both start a stopped Pi: the second failed with "This Pi session is already starting." | Real (reproduced with the fake Pi). Fixed: the relay keeps one start in flight per session (`ensurePi`), shared by `start_session`, `prompt` and `session_command`. | `d1344b9` | `relay/relay.test.cjs` *K2: a slash command and a prompt that both start a stopped Pi share one start*. |
+
+Full gate on Linux arm64 after these four: `typecheck` passed, `npm test` 341 and 19 passed, 0 failed, `test:browser` 106 passed, `package` and `test:app` (local and remote smoke) passed. Not run on a Mac.
+
 ## Not run
 
 - **A5, Linux x64:** the development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root.
