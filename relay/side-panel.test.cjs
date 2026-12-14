@@ -282,6 +282,21 @@ test('T6.6: two clients on one terminal both see its output, and input from eith
   assert.ok(!two.text(terminalId).includes('only-one'), 'a detached client gets nothing');
 });
 
+test('T6.6: a terminal closed by one client ends for the other as closed, not as a failed shell', async (t) => {
+  const { fixture, open } = await setup(t);
+  const one = await open();
+  const two = await open();
+  await session(fixture, one, 'term-close');
+  const { terminalId } = await one.client.request('terminal_open', { sessionId: 'term-close', cols: 80, rows: 24 });
+  await two.client.request('terminal_attach', { sessionId: 'term-close', terminalId });
+  await waitFor(() => one.text(terminalId).includes('$'));
+  assert.deepEqual(await one.client.request('terminal_close', { sessionId: 'term-close', terminalId }), { closed: true });
+  await waitFor(() => two.exits.has(terminalId));
+  // Railyard keeps a tab whose shell ended with a non-zero code (C1): the other window's tab
+  // must close, as the closing window's does.
+  assert.deepEqual({ exitCode: two.exits.get(terminalId).exitCode, signal: two.exits.get(terminalId).signal }, { exitCode: null, signal: 'SIGHUP' });
+});
+
 test('T6.4 and T6.5: git status, diff, commit and push run in the session folder; nothing is logged', async (t) => {
   const { fixture, open } = await setup(t);
   const one = await open();

@@ -42,6 +42,8 @@ const MAX_TERMINALS = 32;
 const HOME_OWNER = ':home';
 // How an owner is named in messages and lists: { sessionId } or { home: true }.
 const ownerFields = (owner) => owner === HOME_OWNER ? { home: true } : { sessionId: owner };
+// How a terminal closed by a client (or by the relay shutting down) ends for every client.
+const CLOSED = Object.freeze({ exitCode: null, signal: 'SIGHUP' });
 const ownerText = (owner) => owner === HOME_OWNER ? 'the home folder' : `session ${owner}`;
 
 class RelayTerminals {
@@ -56,7 +58,7 @@ class RelayTerminals {
     this.onChange = onChange;
     this.log = log;
     this.ringLimit = ringLimit;
-    // terminalId → { id, sessionId (the owner: a session ID or HOME_OWNER), ring: string[], ringSize, clients: Map<client, unacked>, createdAt, number }
+    // terminalId → { id, sessionId (the owner: a session ID or HOME_OWNER), ring: string[], ringSize, clients: Map<client, unacked>, createdAt, number, closing }
     this.records = new Map();
     this.counter = 0;
     // Output a shell printed (its first prompt) before open() had recorded the terminal.
@@ -143,8 +145,11 @@ class RelayTerminals {
 
   async close(sessionId, terminalId) {
     const record = this.record(sessionId, terminalId);
+    // The shell's own exit (129 after the hang-up) arrives while it closes: every client is told
+    // it was closed instead, so another window's tab closes too rather than showing a failure.
+    record.closing = true;
     await this.service.close(sessionId, terminalId);
-    this.ended(record, { exitCode: null, signal: 'SIGHUP' });
+    this.ended(record, CLOSED);
     return { closed: true };
   }
 
@@ -179,7 +184,7 @@ class RelayTerminals {
       }
       this.settle(record);
     } else if (event.type === 'exit') {
-      this.ended(record, event);
+      this.ended(record, record.closing ? CLOSED : event);
     }
   }
 
@@ -217,8 +222,9 @@ class RelayTerminals {
   }
 
   async closeAll() {
+    for (const record of this.records.values()) record.closing = true;
     await this.service.closeAll();
-    for (const record of [...this.records.values()]) this.ended(record, { signal: 'SIGHUP' });
+    for (const record of [...this.records.values()]) this.ended(record, CLOSED);
   }
 
   killAllSync() {
