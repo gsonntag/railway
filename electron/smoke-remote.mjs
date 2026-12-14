@@ -150,7 +150,8 @@ try {
   await chooser.getByRole('button', { name: 'Use this folder' }).click();
   await expect(page.locator('.local-folder')).toContainText('work');
   await expect(page.getByText('Pi is ready to work in', { exact: false })).toContainText('Remote one');
-  await expect(page.getByText('test · API key')).toBeVisible();
+  await expect(page.getByLabel('Model')).toBeEnabled({ timeout: 20_000 });
+  await expect(page.locator('.credential-status')).toHaveCount(0);
 
   const message = page.getByRole('textbox', { name: 'Message', exact: true });
   await message.fill('Hello from Railyard');
@@ -268,7 +269,8 @@ try {
   const banner2 = page.locator('.local-banner');
   await expect(banner2).toHaveText('Connecting…');
   await expect(hostRow(page).getByRole('img', { name: 'Connected' })).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText('test · API key')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByLabel('Model')).toBeEnabled({ timeout: 20_000 });
+  await expect(page.locator('.credential-status')).toHaveCount(0);
   await expect(banner2).toHaveCount(0);
   await expect(composer).toHaveValue('Sent while connecting');
   await page.keyboard.press('Enter');
@@ -556,7 +558,8 @@ try {
   const errorChooser = page.getByRole('dialog', { name: 'Choose a folder on Remote one' });
   await errorChooser.getByRole('button', { name: 'work' }).click();
   await errorChooser.getByRole('button', { name: 'Use this folder' }).click();
-  await expect(page.getByText('test · API key')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByLabel('Model')).toBeEnabled({ timeout: 20_000 });
+  await expect(page.locator('.credential-status')).toHaveCount(0);
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('simulate provider error');
   await page.keyboard.press('Enter');
   const failedTurn = page.locator('.turn', { hasText: 'simulate provider error' });

@@ -132,7 +132,7 @@ export function LocalApp() {
   const [adding, setAdding] = useState<{ alias: string; label: string; busy: boolean; error: string } | null>(null);
   const [copySetup, setCopySetup] = useState<{ hostId: string; direction: PiSetupDirection } | null>(null);
   const [folderChooser, setFolderChooser] = useState<{ sessionId: string; hostId: string; path: string; listing: RemoteFolderListing | null; error: string; loading: boolean } | null>(null);
-  const [auth, setAuth] = useState<{ key: string; status: 'checking' | PiAuthInfo['status']; provider?: string; source?: PiAuthInfo['source'] }>({ key: '', status: 'checking' });
+  const [auth, setAuth] = useState<{ key: string; status: 'checking' | PiAuthInfo['status']; provider?: string; source?: PiAuthInfo['source']; recheck?: boolean }>({ key: '', status: 'checking' });
   const sending = useRef(new Set<string>());
   // The side panel's tabs, per session ID. A session without an entry has no tabs.
   const [panels, setPanels] = useState<Record<string, PanelState>>({});
@@ -906,7 +906,7 @@ export function LocalApp() {
     const api = window.railyard;
     if (!api || !selected) return;
     const key = `${runtimeKey(selected)}:${modelId}`;
-    setAuth({ key, status: 'checking' });
+    setAuth({ key, status: 'checking', recheck: true });
     api.checkAuth(modelId, selected.hostId ?? undefined).then((result) => setAuth({ key, status: result.status, provider: result.provider, source: result.source }))
       .catch(() => setAuth({ key, status: 'invalid' }));
   }
@@ -1051,6 +1051,11 @@ export function LocalApp() {
   const archived = Boolean(selected.archivedAt);
   const isBusy = busyPhases.has(selected.phase);
   const currentAuth = auth.key === `${runtimeKey(selected)}:${selected.modelId}` ? auth : null;
+  // F1: the credential chip shows only when something is wrong (not signed in, a missing or
+  // rejected key, a failed check), and while a click on it checks again. Nothing when ready.
+  const authProblem = runtime.status !== 'ready' || !selected.modelId || !currentAuth ? null
+    : currentAuth.status === 'checking' ? (currentAuth.recheck ? 'checking' : null)
+      : currentAuth.status === 'ready' ? null : currentAuth.status;
   const selectedHost = hostOf(selected);
   const remote = Boolean(selected.hostId);
   const hostDown = remote && selectedHost?.status !== 'connected';
@@ -1259,12 +1264,11 @@ export function LocalApp() {
             {selected.levels.map((level) => <option key={level}>{level}</option>)}
             {!selected.levels.length && <option>{selected.effort}</option>}
           </select><ChevronDown /></label>
-          <button type="button" className="credential-status" title="Refresh Pi credential status" aria-label="Refresh Pi credential status" disabled={!selected.modelId || currentAuth?.status === 'checking' || runtime.status !== 'ready'} onClick={() => refreshAuth(selected.modelId)}>
-            {runtime.status !== 'ready' && remote ? <span>{hostConnecting ? 'Connecting…' : 'Not connected'}</span>
-              : currentAuth?.status === 'ready' ? <><Check /> <span>{currentAuth.provider} · {currentAuth.source === 'api-key' ? 'API key' : 'Account sign-in'}</span></>
-                : currentAuth?.status === 'checking' || !currentAuth ? <span>Checking sign-in…</span>
-                  : <span>{currentAuth.status === 'not_ready' ? 'Sign in to Pi' : 'Check Pi sign-in'}</span>}
-          </button>
+          {authProblem && <button type="button" className="credential-status" disabled={authProblem === 'checking'} onClick={() => refreshAuth(selected.modelId)}
+            title={authProblem === 'not_ready' ? `Pi has no sign-in or API key for ${currentAuth?.provider ?? 'this model'}${remote ? ` on ${machineName}` : ''}. Sign in with Pi's /login or add a key, then click to check again.`
+              : authProblem === 'invalid' ? 'Pi could not confirm a working sign-in or key for this model. Click to check again.' : undefined}>
+            <TriangleAlert /><span>{authProblem === 'checking' ? 'Checking sign-in…' : authProblem === 'not_ready' ? 'Sign in to Pi' : 'Check Pi sign-in'}</span>
+          </button>}
           {isBusy ? <button type="button" className="send stop" onClick={() => void stop()} disabled={hostDown}
             title={hostDown ? `Stop is unavailable while ${PRODUCT_NAME} is disconnected from ${machineName}. Pi keeps working there.` : 'Stop Pi'}><Square /><span>{selected.phase === 'stopping' ? 'Stopping' : 'Stop'}</span></button>
             : <button type="submit" className="send" disabled={!selected.draft.trim()} title="Send to Pi (Enter)"><span>Send</span><ArrowDown /></button>}

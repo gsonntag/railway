@@ -62,3 +62,46 @@ test('I: the sidebar header is the product name from package.json, without an ic
   await expect(brand.locator('svg')).toHaveCount(0);
   await expect(page).toHaveTitle(productName);
 });
+
+const chip = (page: Page) => page.locator('.composer-footer button.credential-status');
+const checks = (page: Page) => page.evaluate(() => (window as unknown as { __fake: Fake }).__fake.checks);
+const setAuth = (page: Page, auth: PiAuthInfo | 'fail') => page.evaluate((value) => { (window as unknown as { __fake: Fake }).__fake.auth = value; }, auth);
+
+test('F1: no credential chip when Pi is signed in and ready', async ({ page }) => {
+  await openApp(page);
+  await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
+  await expect.poll(() => checks(page)).toBe(1);
+  await expect(chip(page)).toHaveCount(0);
+  await expect(page.getByText('azure · API key')).toHaveCount(0);
+});
+
+test('F1: not signed in shows the chip, and a click checks again until it goes away', async ({ page }) => {
+  await openApp(page, { auth: { status: 'not_ready', provider: 'azure' } });
+  await expect(chip(page)).toHaveText('Sign in to Pi');
+  await expect(chip(page)).toBeEnabled();
+  await chip(page).click();
+  await expect.poll(() => checks(page)).toBe(2);
+  await expect(chip(page)).toHaveText('Sign in to Pi');
+  await setAuth(page, { status: 'ready', provider: 'azure', source: 'sign-in' });
+  await chip(page).click();
+  await expect(chip(page)).toHaveCount(0);
+  expect(await checks(page)).toBe(3);
+});
+
+test('F1: a rejected key or a failed check shows the chip with a recheck', async ({ page }) => {
+  await openApp(page, { auth: { status: 'invalid', provider: 'azure', source: 'api-key' } });
+  await expect(chip(page)).toHaveText('Check Pi sign-in');
+  await setAuth(page, 'fail');
+  await chip(page).click();
+  await expect.poll(() => checks(page)).toBe(2);
+  await expect(chip(page)).toHaveText('Check Pi sign-in');
+  await setAuth(page, { status: 'ready', provider: 'azure', source: 'api-key' });
+  await chip(page).click();
+  await expect(chip(page)).toHaveCount(0);
+});
+
+test('F1: a failed first check shows the chip', async ({ page }) => {
+  await openApp(page, { auth: 'fail' });
+  await expect(chip(page)).toHaveText('Check Pi sign-in');
+  await expect(chip(page)).toBeEnabled();
+});

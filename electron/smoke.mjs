@@ -278,7 +278,9 @@ try {
   await expect(sessionRows(page)).toHaveCount(1);
   await expect(sessionRows(page)).toHaveText(['New session']);
   await expect(page.locator('.local-banner')).toHaveCount(0);
-  await expect(page.getByText('test · API key')).toBeVisible();
+  // F1: Pi is signed in, so the composer shows no credential chip.
+  await expect(page.getByLabel('Model')).toBeEnabled();
+  await expect(page.locator('.credential-status')).toHaveCount(0);
 
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
   assert.deepEqual(bridgeKeys, ['archiveSession', 'checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'renameSession', 'startSession', 'stopSession', 'terminals', 'thinkingLevels', 'unarchiveSession']);

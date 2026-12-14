@@ -4,7 +4,7 @@ A desktop workspace for running local Pi coding sessions on macOS and Ubuntu Lin
 
 ## Local Pi sessions
 
-Install and sign in to [Pi](https://github.com/earendil-works/pi) separately; Railyard uses the Pi CLI and its existing provider credentials. Railyard requires Pi 1.9.1 or newer. Select a project folder, choose one of the models enabled in Pi's current scope and a supported thinking level, then send a task. The desktop app shows whether Pi is signed in with an account or using an API key; it never asks for or displays the credential itself. Use Pi's `/login` command or `pi auth login <provider>` to manage sign-in.
+Install and sign in to [Pi](https://github.com/earendil-works/pi) separately; Railyard uses the Pi CLI and its existing provider credentials. Railyard requires Pi 1.9.1 or newer. Select a project folder, choose one of the models enabled in Pi's current scope and a supported thinking level, then send a task. When Pi has no working sign-in or API key for the chosen model (not signed in, a missing or rejected key, or a failed check), the composer shows a warning; click it to check again. Nothing shows when Pi is ready. The app never asks for or displays the credential itself. Use Pi's `/login` command or `pi auth login <provider>` to manage sign-in.
 
 Railyard starts one Pi session per project conversation. The selected folder is Pi's working directory, **not a security sandbox**: Pi's built-in file and shell tools run as your operating-system user and can access anything that user can access. Only select project folders you trust before sending a task. Railyard disables Pi extensions, MCP servers, skills, and prompt templates for these sessions.
 
