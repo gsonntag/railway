@@ -266,7 +266,7 @@ Implemented on branch `side-panel-impl`, based on `remote-hosts-integration`, De
 | T6.3 idle shutdown held while open; released after; host panel list | Passed | Fake ssh, packaged smoke and real SSH |
 | T6.4 T3 criteria on the host; push with the host's credentials | Passed | Fake ssh, packaged smoke and real SSH (push over ssh with the host's own key) |
 | T6.5 no terminal data or diff in `relay.log`, event log or cache | Passed | Fake ssh, packaged smoke and real SSH (marker scans) |
-| T6.6 two windows on one terminal both see output and type | Passed, except in the packaged app | Unit tests and real SSH (two Railyard registries on one terminal). **Not run in the packaged app**, which opens one window |
+| T6.6 two windows on one terminal both see output and type | Passed | Unit tests, real SSH (two Railyard registries on one terminal) and packaged smoke. Railyard opens one window and has no single-instance lock, so the smoke runs two packaged instances at once, each with its own `--user-data-dir`, both clients of the same fake-ssh host's relay: A opens the session's terminal, B opens the session and reattaches it from `terminal_list`; text typed in either shows in both; closing it in A closes B's tab. That step found a bug, fixed: a closed terminal reached the other window as exit code 129 (the hung-up shell's own exit), so its tab stayed with "Exited with code 129". The relay now reports a terminal it closes as closed (no code, SIGHUP) to every client |
 | T6 on a macOS host | Not run | No macOS host was reachable |
 | T7 README, `remote-hosts-plan.md` Security, this record | Passed | README "Side panel: terminals and the Diff tab"; the changed rule in `remote-hosts-plan.md` Security; this section. `npm run typecheck` passed after the docs change. `npm test` passed three times after one run with a single unidentified failure (see Open problems) |
 
@@ -432,7 +432,6 @@ Two more found during this work:
 - **A macOS host**, and with it the BSD form of `script`. No macOS host was reachable.
 - **`top` in a local terminal.** `vi` was checked instead. `top` was run in a remote terminal on `railyard-host3`.
 - **T2 on macOS.** Local terminals were checked on Linux only (unit tests and packaged smoke).
-- **T6.6 in the packaged app.** It opens one window. Two windows were checked in unit tests and with two Railyard registries on the real host.
 - **Real Pi on a host** for the commit message. The host's Pi is not signed in, so the fake Pi was used.
 - **The final end-to-end check with real Pi** is pending and done separately.
 
