@@ -3,6 +3,7 @@
 // Pi's own session files are. No Electron or React imports, so Node can test it.
 const fs = require('node:fs');
 const { join } = require('node:path');
+const { cleanSessionName } = require('../relay/protocol.cjs');
 
 const VERSION = 1;
 const INDEX = 'index.json';
@@ -95,6 +96,10 @@ class SessionStore {
     for (const entry of sessions) {
       if (validEntry(entry) && !this.entries.has(entry.id)) {
         if (entry.archivedAt !== undefined && !validArchivedAt(entry.archivedAt)) delete entry.archivedAt;
+        // J: titleSource 'manual' marks a name given by hand; titlePending, one not yet on a remote
+        // session's relay. Both are additive: any other value is dropped.
+        if (entry.titleSource !== undefined && entry.titleSource !== 'manual') delete entry.titleSource;
+        if (entry.titlePending !== undefined && entry.titlePending !== true) delete entry.titlePending;
         this.entries.set(entry.id, entry);
       }
       else this.retained.push(entry); // Kept as-is so a rewrite does not drop it.
@@ -191,6 +196,34 @@ class SessionStore {
       throw new Error('Railyard could not save this change to its session list.');
     }
     return entry.archivedAt ?? null;
+  }
+
+  // J: a name given by hand. It replaces the title and is marked manual, so the automatic title
+  // from a first message never replaces it. pending: a remote session's relay does not have it
+  // yet. updatedAt is kept: a rename is not activity. A failed write keeps the old name.
+  renameSession(id, name, { pending = false } = {}) {
+    validateSessionId(id);
+    const title = cleanSessionName(name);
+    if (title === undefined) throw new Error('Enter a session name.');
+    const entry = this.entries.get(id);
+    if (!entry) throw new Error('This session is not saved.');
+    if (this.closed) throw new Error('The session cache cannot be saved.');
+    const previous = { title: entry.title, titleSource: entry.titleSource, titlePending: entry.titlePending };
+    entry.title = title;
+    entry.titleSource = 'manual';
+    if (pending) entry.titlePending = true;
+    else delete entry.titlePending;
+    try {
+      this.writeIndex({ strict: true });
+    } catch (error) {
+      for (const [field, value] of Object.entries(previous)) {
+        if (value === undefined) delete entry[field];
+        else entry[field] = value;
+      }
+      this.onError(error);
+      throw new Error('Railyard could not save this change to its session list.');
+    }
+    return { title };
   }
 
   isArchived(id) {

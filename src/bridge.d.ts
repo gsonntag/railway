@@ -166,6 +166,10 @@ declare global {
     state: SavedSessionState;
     /** A1: when the session was archived. Absent for a session in the list. */
     archivedAt?: string;
+    /** J: 'manual' when the user named the session by hand. */
+    titleSource?: 'manual';
+    /** J: a remote session's name is kept on this computer only, until its host's relay can take it. */
+    titlePending?: boolean;
   }
 
   interface SavedTurn {
@@ -192,7 +196,13 @@ declare global {
     | { type: 'host'; host: RailyardHost }
     /** An assisted fix's command exited (its exit code only). Setup fixes check the host again. */
     | { type: 'host-fix'; hostId: string; fix: AssistFix; exitCode: number | null }
-    | { type: 'synced'; sessionId: string; hostId: string; state: SavedSessionState; activeTurnId: string | null; replayed: number };
+    | { type: 'synced'; sessionId: string; hostId: string; state: SavedSessionState; activeTurnId: string | null; replayed: number }
+    /** J: a remote session was renamed (here or by another client of its host). */
+    | { type: 'renamed'; sessionId: string; title: string };
+
+  /** J: the result of a rename. synced is false when a remote session's name is kept on this
+   *  computer only, because its host is disconnected or its relay is older. */
+  type RenameResult = { title: string; synced?: boolean; reason?: 'disconnected' | 'relay_outdated' | 'failed' };
 
   type TerminalEvent =
     | { type: 'data'; terminalId: string; data: string }
@@ -343,6 +353,9 @@ declare global {
       archiveSession?(sessionId: string): Promise<{ archivedAt: string }>;
       /** A1: puts an archived session back in the list. */
       unarchiveSession?(sessionId: string): Promise<{ archivedAt: null; reconnecting?: boolean }>;
+      /** J: names a session by hand. Main cleans the name (one line, at most 200 characters),
+       *  saves it, and gives it to Pi. A session must be saved or running. */
+      renameSession?(sessionId: string, name: string): Promise<RenameResult>;
       hosts: {
         list(): Promise<RailyardHost[]>;
         add(alias: string, label?: string): Promise<RailyardHost>;

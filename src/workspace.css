@@ -67,6 +67,14 @@ kbd { font: inherit; }
 .session-heading, .context, .machine { display: flex; align-items: center; min-width: 0; gap: 8px; }
 .session-heading svg, .context svg { color: var(--quiet); }
 .session-heading h1 { font-size: 13px; font-weight: 645; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-heading h1 { min-width: 0; }
+/* J: the title is a button that turns into a field in place. */
+.session-title { display: block; max-width: 100%; padding: 2px 4px; margin: -2px -4px; border: 0; border-radius: 4px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: text; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-title:hover { background: #24262c; }
+.session-name-input { flex: 1 1 auto; min-width: 0; height: 24px; padding: 2px 6px; border: 1px solid var(--accent); border-radius: 4px; background: #17181c; color: var(--text); font: inherit; font-size: 13px; font-weight: 645; }
+.session-row .session-name-input { height: 21px; font-size: 12px; font-weight: 520; }
+.session-row.is-renaming { cursor: default; }
+.title-note { flex: 0 1 auto; min-width: 0; color: var(--quiet); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .context { justify-content: flex-end; max-width: 65%; color: var(--muted); font-size: 12px; gap: 10px; }
 /* The title takes the room the context leaves, keeping at least 96px, and truncates with an
    ellipsis. The context gives up room by shortening the folder name, never by overlapping. */

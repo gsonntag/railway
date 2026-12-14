@@ -280,7 +280,7 @@ test('the bridge exposes no path-taking method and resumes only sessions in the 
   const { handlers } = fixture;
   assert.deepEqual(Object.keys(handlers).sort(), [
     'local:archive-session', 'local:check-auth', 'local:choose-project', 'local:inspect', 'local:list-sessions', 'local:load-session',
-    'local:prompt', 'local:start-session', 'local:stop-session', 'local:thinking-levels', 'local:unarchive-session',
+    'local:prompt', 'local:rename-session', 'local:start-session', 'local:stop-session', 'local:thinking-levels', 'local:unarchive-session',
   ]);
   const workers = async () => (await readLog(log)).filter((entry) => entry.args?.includes('--session-id')).length;
   // A folder named by the renderer is ignored: without a projectId only a cached ID can start.
@@ -526,4 +526,90 @@ test('A1: the archive channels answer only the workspace top frame', async () =>
   assert.deepEqual(calls, [], 'nothing changed for an untrusted frame');
   assert.deepEqual(await registered.get('local:archive-session')({ sender: webContents, senderFrame: topFrame }, 'keep-1'), { archivedAt: '2026-12-13T00:00:00.000Z' });
   assert.deepEqual(calls, [['keep-1', true]]);
+});
+
+// Fake Pi's stand-in for its session file: the session_info names, in order, as Pi writes them.
+async function piNames(home, sessionId) {
+  try {
+    return (await readFile(join(home, '.pi', 'agent', 'sessions', 'railyard-fake', `${sessionId}.jsonl`), 'utf8')).trim().split('\n')
+      .map((line) => JSON.parse(line)).filter((entry) => entry.type === 'session_info').map((entry) => entry.name);
+  } catch { return []; }
+}
+
+test('J: a session named before its first message keeps the name; Pi gets it, never the first message', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'railyard-rename-home-'));
+  const log = join(home, 'args.log');
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const fixture = await recorded(t, { HOME: home, RAILYARD_FAKE_SESSION_FILES: '1', RAILYARD_FAKE_ARGS_LOG: log });
+  const { handlers } = fixture;
+  // Nothing to rename yet: the session is neither saved nor running.
+  await assert.rejects(() => handlers['local:rename-session']('draft-1', 'Release notes'), /not saved/u);
+  await handlers['local:start-session']({ sessionId: 'draft-1', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  assert.deepEqual(await handlers['local:rename-session']('draft-1', ' Release\nnotes '), { title: 'Release notes' });
+  await handlers['local:prompt']({ sessionId: 'draft-1', turnId: 'turn-1', message: 'Write the first fixture', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled');
+  assert.equal(fixture.store.get('draft-1').title, 'Release notes');
+  assert.equal(fixture.store.get('draft-1').titleSource, 'manual');
+  const listed = (await handlers['local:list-sessions']()).find((entry) => entry.id === 'draft-1');
+  assert.equal(listed.title, 'Release notes');
+  assert.equal(listed.titleSource, 'manual');
+  const names = (await readLog(log)).filter((entry) => entry.sessionName).map((entry) => entry.sessionName);
+  assert.deepEqual(names, ['Release notes']);
+  assert.deepEqual(await piNames(home, 'draft-1'), ['Release notes'], 'in Pi\'s session file, where pi --resume reads it');
+});
+
+test('J: renaming a saved session reaches Pi now if it runs, else the next time Pi starts for it, and survives a relaunch', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'railyard-rename-home-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const fixture = await recorded(t, { HOME: home, RAILYARD_FAKE_SESSION_FILES: '1' });
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'saved-2', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'saved-2', turnId: 'turn-1', message: 'Fix the greeting', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-1');
+  assert.equal(fixture.store.get('saved-2').title, 'Fix the greeting');
+  assert.deepEqual(await piNames(home, 'saved-2'), ['Fix the greeting']);
+  // Pi is running: it gets the name at once.
+  await handlers['local:rename-session']('saved-2', 'Greeting work');
+  assert.deepEqual(await piNames(home, 'saved-2'), ['Fix the greeting', 'Greeting work']);
+  // Pi is not running: only the cache changes now.
+  await fixture.server.closeSessions();
+  await handlers['local:rename-session']('saved-2', 'Greeting work, part 2');
+  assert.deepEqual(await piNames(home, 'saved-2'), ['Fix the greeting', 'Greeting work']);
+  // Input is checked before anything changes.
+  for (const [id, name] of [['../x', 'n'], [7, 'n'], ['saved-2', ''], ['saved-2', ' \n '], ['saved-2', 42], ['saved-2', { name: 'x' }], ['saved-2', 'x'.repeat(10_001)]]) {
+    await assert.rejects(() => handlers['local:rename-session'](id, name), /identifier|session name/u);
+  }
+  assert.equal(fixture.store.get('saved-2').title, 'Greeting work, part 2');
+
+  // A relaunch: the name is in the cache, and Pi gets it when it starts; a new message keeps it.
+  const store = new SessionStore({ dir: fixture.dir });
+  assert.equal(store.load().find((entry) => entry.id === 'saved-2').title, 'Greeting work, part 2');
+  const events = [];
+  const server = new LocalServer({ executablePath: fixture.executable, env: { ...process.env, HOME: home, RAILYARD_FAKE_SESSION_FILES: '1' }, platform: process.platform, store, emit: (event) => events.push(event) });
+  t.after(() => server.close());
+  await server.inspect();
+  await server.startSession({ sessionId: 'saved-2', modelId, thinkingLevel: 'low' });
+  assert.deepEqual(await piNames(home, 'saved-2'), ['Fix the greeting', 'Greeting work', 'Greeting work, part 2']);
+  await server.prompt({ sessionId: 'saved-2', turnId: 'turn-2', message: 'Another message', modelId, thinkingLevel: 'low' });
+  await waitFor(events, (event) => event.type === 'settled');
+  assert.equal(store.get('saved-2').title, 'Greeting work, part 2');
+  assert.deepEqual(await piNames(home, 'saved-2'), ['Fix the greeting', 'Greeting work', 'Greeting work, part 2'], 'Pi already had the name: it is not sent twice');
+});
+
+test('J: the rename channel answers only the workspace top frame', async () => {
+  const { registerLocalHandlers } = require('./ipc-handlers.cjs');
+  const calls = [];
+  const server = { renameSession: async (id, name) => { calls.push([id, name]); return { title: name }; } };
+  const registered = new Map();
+  const ipcMain = { handle: (channel, listener) => registered.set(channel, listener) };
+  const topFrame = { url: 'railyard://workspace/' };
+  const webContents = { mainFrame: topFrame };
+  registerLocalHandlers(ipcMain, createLocalHandlers({ server, store: null, chooseFolder: async () => null }), () => ({ webContents }));
+  const rename = registered.get('local:rename-session');
+  await assert.rejects(() => rename({ sender: webContents, senderFrame: { url: 'https://evil.example/' } }, 'keep-1', 'Name'), /not available/u);
+  await assert.rejects(() => rename({ sender: {}, senderFrame: topFrame }, 'keep-1', 'Name'), /not available/u);
+  await assert.rejects(() => rename({ sender: webContents, senderFrame: topFrame }, 'keep-1', '\u0000'), /session name/u);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await rename({ sender: webContents, senderFrame: topFrame }, 'keep-1', ' Name\t'), { title: 'Name' });
+  assert.deepEqual(calls, [['keep-1', 'Name']]);
 });

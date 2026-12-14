@@ -8,6 +8,8 @@ const api = Object.freeze({
   startSession: (options) => ipcRenderer.invoke('local:start-session', options),
   prompt: (options) => ipcRenderer.invoke('local:prompt', options),
   stopSession: (sessionId) => ipcRenderer.invoke('local:stop-session', sessionId),
+  // J: a name given by hand, by session ID. Main cleans and saves it, and tells Pi (or the relay).
+  renameSession: (sessionId, name) => ipcRenderer.invoke('local:rename-session', sessionId, name),
   listSessions: () => ipcRenderer.invoke('local:list-sessions'),
   loadSession: (sessionId) => ipcRenderer.invoke('local:load-session', sessionId),
   openSession: (sessionId, hostId) => ipcRenderer.invoke('local:open-session', sessionId, hostId),

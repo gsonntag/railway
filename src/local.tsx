@@ -1,9 +1,11 @@
 import { Archive, ArchiveRestore, ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, CircleCheck, Clock3, FileDiff, Folder, FolderUp, Laptop, LoaderCircle, MessageSquare, Pencil, Play, Plus, Radio, RotateCw, Server, Square, SquareTerminal, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { SidePanel, emptyPanel, panel, usePanelLayout } from './side-panel';
 import type { PanelState } from './side-panel';
 import { closeTerminal, onTerminalEnded, terminalBusy, terminalShown } from './terminal-view';
+import { MAX_SESSION_NAME, cleanSessionName } from './session-name';
 
 type TurnStatus = 'active' | 'done' | 'error' | 'stopped';
 type LocalTurn = {
@@ -22,6 +24,12 @@ type LocalTurn = {
 type LocalSession = {
   id: string;
   title: string;
+  /** J: named by hand. The automatic title from the first message never replaces it. */
+  titleManual: boolean;
+  /** J: a name given before main knew the session (a draft): sent once its Pi starts. */
+  titleUnsent: boolean;
+  /** J: why a remote session's name is kept on this computer only for now, or ''. */
+  titleNote: string;
   /** null for this computer, otherwise a saved SSH host's ID. */
   hostId: string | null;
   projectId: string | null;
@@ -50,7 +58,7 @@ const LOCAL = 'local';
 const busyPhases = new Set<LocalSession['phase']>(['starting', 'running', 'stopping']);
 const newId = () => crypto.randomUUID();
 const newSession = (modelId = '', hostId: string | null = null): LocalSession => ({
-  id: newId(), title: 'New session', hostId, projectId: null, cwd: null, runnerStarted: false, draft: '', modelId, effort: 'medium', levels: [],
+  id: newId(), title: 'New session', titleManual: false, titleUnsent: false, titleNote: '', hostId, projectId: null, cwd: null, runnerStarted: false, draft: '', modelId, effort: 'medium', levels: [],
   turns: [], queue: [], queuePaused: false, activeTurnId: null, phase: 'idle', notice: '',
   saved: false, transcript: 'loaded', lastState: null, updatedAt: '', archivedAt: null,
 });
@@ -60,6 +68,7 @@ const stoppedSession = 'This Pi session has stopped. Send your message again to 
 const unreadableNotice = 'This session’s saved transcript could not be read.';
 const restoredSession = (entry: SavedSession): LocalSession => ({
   ...newSession(entry.modelId ?? '', entry.hostId ?? null), id: entry.id, title: entry.title, cwd: entry.cwd, effort: entry.effort ?? 'medium',
+  titleManual: entry.titleSource === 'manual', titleNote: entry.titlePending ? renameNote() : '',
   saved: true, transcript: 'unloaded', lastState: entry.state, updatedAt: entry.updatedAt, archivedAt: entry.archivedAt ?? null,
   notice: entry.state === 'interrupted' ? entry.hostId ? remoteInterruptedNotice : interruptedNotice : '',
 });
@@ -91,8 +100,12 @@ const archivable = (session: LocalSession) => Boolean(window.railyard?.archiveSe
 // session only when Pi accepts its first message.
 const isDraft = (session: LocalSession) => !session.saved && !session.turns.length && !session.queue.length
   && !session.runnerStarted && !busyPhases.has(session.phase);
-// A draft with text, a chosen folder or a side panel tab is kept when it is left; an empty one is discarded.
-const draftKept = (session: LocalSession, panelState?: PanelState) => Boolean(session.draft.trim() || session.cwd || panelState?.tabs.length);
+// A draft with text, a chosen folder, a name given by hand or a side panel tab is kept when it is left; an empty one is discarded.
+const draftKept = (session: LocalSession, panelState?: PanelState) => Boolean(session.draft.trim() || session.cwd || session.titleManual || panelState?.tabs.length);
+// J: a remote session's name kept on this computer only, and why.
+const renameNote = (reason?: RenameResult['reason']) => reason === 'disconnected' ? 'Name saved here; the host gets it when Railyard reconnects.'
+  : reason === 'relay_outdated' ? 'Name saved on this computer only: the host’s relay is an older version.'
+  : 'Name saved on this computer only for now.';
 type ArchiveConfirm = { sessionId: string; title: string; working: boolean; terminals: boolean; returnFocus: HTMLElement | null };
 type ArchiveToast = { sessionId: string; title: string; wasSelected: boolean };
 
@@ -131,6 +144,10 @@ export function LocalApp() {
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [archiveConfirm, setArchiveConfirm] = useState<ArchiveConfirm | null>(null);
   const [toast, setToast] = useState<ArchiveToast | null>(null);
+  // J: the name being edited in place, in the chat header or in the session's row.
+  const [renaming, setRenaming] = useState<{ sessionId: string; where: 'header' | 'row'; value: string } | null>(null);
+  const renamingRef = useRef(renaming);
+  renamingRef.current = renaming;
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const undoButton = useRef<HTMLButtonElement>(null);
   const chatArea = useRef<HTMLDivElement>(null);
@@ -240,6 +257,11 @@ export function LocalApp() {
       return;
     }
     if (event.type === 'synced') { onSynced(event); return; }
+    // J: a remote session was renamed, here or by another client of its host.
+    if (event.type === 'renamed') {
+      updateSession(event.sessionId, (session) => ({ ...session, title: event.title, titleManual: true, titleNote: '' }));
+      return;
+    }
     if (event.type === 'text' || event.type === 'activity') {
       updateSession(event.sessionId, (session) => ({
         ...session,
@@ -706,6 +728,69 @@ export function LocalApp() {
     setFolderChooser(null);
   }
 
+  // ---- J: renaming by hand ----------------------------------------------------------
+
+  /** Shows the name editor for a session, in the chat header or in its row. */
+  function startRename(sessionId: string, where: 'header' | 'row') {
+    const session = sessionsRef.current.find(({ id }) => id === sessionId);
+    if (!session || session.archivedAt) return;
+    renameEnded.current = false;
+    setRenaming({ sessionId, where, value: session.title });
+  }
+
+  const renameEnded = useRef(false);
+  /** Enter or leaving the field saves; Esc cancels. Focus goes back to where editing started
+   *  when it ended from the keyboard. */
+  function endRename(save: boolean, refocus: boolean) {
+    const editing = renamingRef.current;
+    if (!editing || renameEnded.current) return;
+    renameEnded.current = true;
+    // Committed at once, so focus is back on the title or row before the next key arrives.
+    flushSync(() => setRenaming(null));
+    if (save) void renameSession(editing.sessionId, editing.value);
+    if (refocus) {
+      const target = editing.where === 'header' ? document.querySelector<HTMLElement>('.session-header .session-title')
+        : document.querySelector<HTMLElement>(`.session-row[data-session-id="${CSS.escape(editing.sessionId)}"]`);
+      target?.focus();
+    }
+  }
+
+  /** Saves a name given by hand. An empty one keeps the old name. A draft's stays in the window
+   *  until its Pi starts; any other goes to main, which saves it and tells Pi or the host. */
+  async function renameSession(sessionId: string, value: string) {
+    const session = sessionsRef.current.find(({ id }) => id === sessionId);
+    const title = cleanSessionName(value);
+    if (!session || !title || title === session.title) return;
+    const previous = { title: session.title, titleManual: session.titleManual, titleUnsent: session.titleUnsent, titleNote: session.titleNote };
+    const unsent = !session.saved && !session.runnerStarted && !session.turns.length;
+    updateSession(sessionId, (current) => ({ ...current, title, titleManual: true, titleUnsent: unsent, titleNote: '' }));
+    const api = window.railyard;
+    if (unsent || !api?.renameSession) return;
+    try {
+      const result = await api.renameSession(sessionId, title);
+      updateSession(sessionId, (current) => current.title !== title ? current : { ...current, title: result.title, titleNote: result.synced === false ? renameNote(result.reason) : '' });
+    } catch (error) {
+      // Main does not know the session yet (its Pi stopped before a message was saved): the
+      // name stays here and goes with the next message.
+      if (errorMessage(error) === 'This session is not saved.') {
+        updateSession(sessionId, (current) => current.title !== title ? current : { ...current, titleUnsent: true });
+        return;
+      }
+      updateSession(sessionId, (current) => current.title !== title ? current : { ...current, ...previous, notice: errorMessage(error) });
+    }
+  }
+
+  /** A name given before the session's Pi started goes to main once it has. */
+  async function sendUnsentName(sessionId: string) {
+    const session = sessionsRef.current.find(({ id }) => id === sessionId);
+    const api = window.railyard;
+    if (!session?.titleUnsent || !api?.renameSession) return;
+    try {
+      const result = await api.renameSession(sessionId, session.title);
+      updateSession(sessionId, (current) => ({ ...current, titleUnsent: false, titleNote: result.synced === false ? renameNote(result.reason) : '' }));
+    } catch {} // The name stays in the window; the next send tries again.
+  }
+
   async function runTurn(sessionId: string, turn: LocalTurn, fromQueue = false, submittedDraft?: string) {
     const api = window.railyard;
     const session = sessionsRef.current.find(({ id }) => id === sessionId);
@@ -728,11 +813,12 @@ export function LocalApp() {
         const target = session.hostId && !session.saved ? { hostId: session.hostId, cwd: session.cwd ?? '' } : session.projectId ? { projectId: session.projectId } : {};
         const started = await api.startSession({ sessionId, ...target, modelId: turn.modelId, thinkingLevel: turn.effort });
         if (started.cwd) updateSession(sessionId, (current) => ({ ...current, cwd: started.cwd ?? current.cwd }));
+        await sendUnsentName(sessionId);
       }
       updateSession(sessionId, (current) => ({
         ...current,
         runnerStarted: true,
-        title: current.turns.length || current.saved ? current.title : turn.prompt.split('\n')[0].slice(0, 44) || 'New session',
+        title: current.turns.length || current.saved || current.titleManual ? current.title : turn.prompt.split('\n')[0].slice(0, 44) || 'New session',
         turns: [...current.turns, { ...turn, status: 'active' }],
         activeTurnId: turn.id,
         lastState: 'working',
@@ -938,11 +1024,25 @@ export function LocalApp() {
   const activeSessions = sessions.filter((session) => !session.archivedAt).sort((a, b) => Number(isDraft(b)) - Number(isDraft(a)));
   // Most recently archived first.
   const archivedSessions = sessions.filter((session) => session.archivedAt).sort((a, b) => (b.archivedAt ?? '').localeCompare(a.archivedAt ?? ''));
+  // J: the name editor: Enter or leaving it saves, Esc cancels, an empty name keeps the old one.
+  const nameField = (entry: LocalSession) => <input className="session-name-input" aria-label="Session name" value={renaming?.value ?? entry.title}
+    maxLength={MAX_SESSION_NAME} autoFocus spellCheck={false} onFocus={(event) => event.currentTarget.select()}
+    onChange={(event) => { const value = event.target.value; setRenaming((current) => current && { ...current, value }); }}
+    onKeyDown={(event) => {
+      if (event.nativeEvent.isComposing) return;
+      if (event.key === 'Enter') { event.preventDefault(); endRename(true, true); }
+      else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); endRename(false, true); }
+    }}
+    onBlur={() => endRename(true, false)} />;
   const sessionRow = (entry: LocalSession) => {
     const mark = entry.lastState && (entry.lastState !== 'working' || (entry.hostId && !busyPhases.has(entry.phase))) ? stateMarks[entry.lastState] : undefined;
     const label = entry.hostId ? hosts.find(({ id }) => id === entry.hostId)?.label ?? 'Remote host' : null;
+    if (renaming?.sessionId === entry.id && renaming.where === 'row') return <div className="session-row tree-row is-renaming"><MessageSquare />{nameField(entry)}</div>;
     return <button className={`session-row tree-row${isDraft(entry) ? ' is-draft' : ''}`} aria-current={entry.id === selected.id ? 'page' : undefined}
-      onClick={() => selectSession(entry.id)} title={label ? `${entry.title} · ${label}` : entry.title}><MessageSquare /><span>{entry.title}</span>
+      data-session-id={entry.id} aria-keyshortcuts={entry.archivedAt ? undefined : 'F2'}
+      onClick={() => selectSession(entry.id)} onDoubleClick={() => startRename(entry.id, 'row')}
+      onKeyDown={(event) => { if (event.key === 'F2' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); startRename(entry.id, 'row'); } }}
+      title={`${label ? `${entry.title} · ${label}` : entry.title}${entry.archivedAt ? '' : ' (double-click or F2 to rename)'}`}><MessageSquare /><span>{entry.title}</span>
       {label && <small className="session-host">{label}</small>}
       {mark && <span className={`session-state-mark is-${entry.lastState}`} role="img" aria-label={mark} title={mark} />}
     </button>;
@@ -1048,7 +1148,13 @@ export function LocalApp() {
     <div className="chat-area" ref={chatArea}>
     <main className="chat local-chat" inert={panelOpen && panelLayout.sheet}>
       <header className="session-header">
-        <div className="session-heading"><MessageSquare /><h1>{selected.title}</h1></div>
+        <div className="session-heading"><MessageSquare />
+          {renaming?.sessionId === selected.id && renaming.where === 'header' ? nameField(selected)
+            : <h1>{archived ? selected.title : <button type="button" className="session-title" title="Rename (click or F2)" aria-keyshortcuts="F2"
+              onClick={() => startRename(selected.id, 'header')}
+              onKeyDown={(event) => { if (event.key === 'F2') { event.preventDefault(); startRename(selected.id, 'header'); } }}>{selected.title}</button>}</h1>}
+          {selected.titleNote && <span className="title-note" role="status" title={selected.titleNote}>{selected.titleNote}</span>}
+        </div>
         <div className="context">
           {hosts.length > 0 && editable ? <label className="machine" title="Where Pi runs">{remote ? <Server /> : <Laptop />}
             <select aria-label="Host" value={selected.hostId ?? LOCAL} onChange={(event) => chooseHost(selected.id, event.target.value === LOCAL ? null : event.target.value)}>

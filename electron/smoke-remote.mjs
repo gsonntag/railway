@@ -886,7 +886,67 @@ try {
     assert.ok(!(await readFile(join(envHome, '.railyard', 'relay', 'relay.log'), 'utf8')).includes(value), `relay.log: ${value}`);
   }
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, a reattached terminal that exits closing its tab with no shell started again (C1, C2), the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6), and archiving remote sessions (A1: an archived session last seen working doesn't reconnect its host at launch and unarchiving does; archiving closes its terminals on the host and the relay then shuts down when idle; the relay's log and the cached transcript unchanged).`);
+  // J: renaming a remote session by hand, from its row with the keyboard. The host's relay gets
+  // the name (meta.json and a `renamed` event; Pi there gets it as the relay tests check). A second client of the
+  // host (another HostRegistry with its own cache, as another Railyard would be) catches up on
+  // it, and its own rename shows here live.
+  page = await launch();
+  const helloRow = rows(page).filter({ hasText: 'Hello from Railyard' });
+  await helloRow.focus();
+  await page.keyboard.press('Enter');
+  await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
+  await helloRow.focus();
+  await page.keyboard.press('F2');
+  await expect(page.getByRole('textbox', { name: 'Session name' })).toBeFocused();
+  await page.keyboard.type('Renamed on the host');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Renamed on the host');
+  const relayMeta = async () => JSON.parse(await readFile(join(relayDir, 'sessions', sessionId, 'meta.json'), 'utf8'));
+  await expect.poll(async () => (await relayMeta()).title, { timeout: 15_000 }).toBe('Renamed on the host');
+  assert.equal((await relayMeta()).titleSource, 'manual');
+  assert.equal((await relayEvents(sessionId)).filter((record) => record.event.type === 'renamed').at(-1).event.title, 'Renamed on the host');
+  const renamedEntry = async () => JSON.parse(await readFile(join(profile, 'sessions', 'index.json'), 'utf8')).sessions.find((entry) => entry.id === sessionId);
+  await expect.poll(async () => (await renamedEntry()).titlePending).toBe(undefined);
+  assert.equal((await renamedEntry()).title, 'Renamed on the host');
+  assert.doesNotMatch(await readFile(join(relayDir, 'relay.log'), 'utf8'), /Renamed on the host/u, 'relay.log never has the name');
+
+  const require = createRequire(import.meta.url);
+  const { HostRegistry } = require('./hosts.cjs');
+  const { SessionStore } = require('./session-store.cjs');
+  const { LocalServer } = require('./local-server.cjs');
+  const { readNodePty } = require('./relay-pty.cjs');
+  const relayBundle = join(repo, 'dist-relay');
+  const relayInfo = JSON.parse(await readFile(join(relayBundle, 'railyard-relay.json'), 'utf8'));
+  const relay = { version: relayInfo.version, sha256: relayInfo.sha256, source: await readFile(join(relayBundle, 'railyard-relay.cjs')), nodePty: readNodePty(join(relayBundle, 'node-pty'), relayInfo.nodePty) };
+  const secondData = join(root, 'second-client');
+  await mkdir(join(secondData, 'sessions'), { recursive: true });
+  const remoteOne = JSON.parse(await readFile(join(profile, 'hosts.json'), 'utf8')).hosts.find((entry) => entry.alias === 'dev@remote-one');
+  await writeFile(join(secondData, 'hosts.json'), JSON.stringify({ version: 1, hosts: [{ id: remoteOne.id, kind: 'ssh', label: 'Remote one', alias: 'dev@remote-one', autoReconnect: false }] }));
+  const known = await renamedEntry();
+  await writeFile(join(secondData, 'sessions', 'index.json'), JSON.stringify({ version: 1, sessions: [{
+    id: sessionId, host: { kind: 'ssh', id: remoteOne.id }, title: 'Hello from Railyard', cwd: known.cwd, modelId: known.modelId, effort: known.effort,
+    createdAt: known.createdAt, updatedAt: known.createdAt, state: 'idle',
+  }] }));
+  const secondStore = new SessionStore({ dir: join(secondData, 'sessions') });
+  secondStore.load();
+  const secondEvents = [];
+  const second = new HostRegistry({ dir: secondData, localServer: new LocalServer({ env: baseEnv, executablePath: localPi, store: secondStore }), store: secondStore, relay, env: baseEnv, emit: (event) => secondEvents.push(event) });
+  second.load();
+  try {
+    second.openSession(sessionId);
+    await expect.poll(() => secondEvents.some((event) => event.type === 'synced' && event.sessionId === sessionId), { timeout: 30_000 }).toBe(true);
+    assert.equal(secondStore.get(sessionId).title, 'Renamed on the host', 'the second client caught up on the name');
+    assert.equal(secondStore.get(sessionId).titleSource, 'manual');
+    assert.deepEqual(await second.renameSession(sessionId, 'Renamed by the second client'), { title: 'Renamed by the second client', synced: true });
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Renamed by the second client', { timeout: 15_000 });
+    await expect(rows(page).filter({ hasText: 'Renamed by the second client' })).toHaveCount(1);
+    await expect.poll(async () => (await renamedEntry()).title).toBe('Renamed by the second client');
+  } finally {
+    await second.close();
+  }
+  await quit();
+
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, a reattached terminal that exits closing its tab with no shell started again (C1, C2), the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6), and archiving remote sessions (A1: an archived session last seen working doesn't reconnect its host at launch and unarchiving does; archiving closes its terminals on the host and the relay then shuts down when idle; the relay's log and the cached transcript unchanged), and renaming a remote session by hand (J: from its row with the keyboard; the relay's meta and event log get it, never relay.log; a second client catches up on it, and its rename shows here live).`);
 } finally {
   const child = app?.process();
   try {

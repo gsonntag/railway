@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const { dirname, isAbsolute, join } = require('node:path');
 const { PiRunner, canonicalDirectory, sessionTitle, findPi, buildPath } = require('../runner/pi-runner.cjs');
-const { PROTOCOL_VERSION, FEATURES, LineReader, RequestError, parseRequest, settledState, cleanErrorMessage } = require('./protocol.cjs');
+const { PROTOCOL_VERSION, FEATURES, LineReader, RequestError, parseRequest, settledState, cleanErrorMessage, cleanSessionName } = require('./protocol.cjs');
 const git = require('../runner/git.cjs');
 const { writeCommitMessage, testPi, CommitMessageError } = require('../runner/commit-message.cjs');
 const { resolveShellEnv, composeEnv, SHELL_ENV_TIMEOUT_MS } = require('./shell-env.cjs');
@@ -39,6 +39,12 @@ class RelayRunner extends PiRunner {
   savedSession(sessionId) {
     const meta = this.log.meta(sessionId);
     return meta && meta.lastSeq > 0 ? meta : undefined;
+  }
+
+  // J: a name given by hand is in the session's meta.
+  manualName(sessionId) {
+    const meta = this.log.meta(sessionId);
+    return meta?.titleSource === 'manual' ? meta.title : undefined;
   }
 
   async resolveDirectory({ sessionId }) {
@@ -269,6 +275,7 @@ class RelayDaemon {
       case 'start_session': return this.startSession(params);
       case 'prompt': return this.prompt(params);
       case 'stop': return this.runner.stopSession(params.sessionId);
+      case 'rename_session': return this.renameSession(params);
       case 'subscribe': return this.subscribe(client, requestId, params);
       case 'unsubscribe': client.subscriptions.delete(params.sessionId); return { unsubscribed: true };
       case 'terminal_open': return this.terminals.open(client, params.sessionId, await this.sessionFolder(params.sessionId), params.cols, params.rows).catch(terminalError);
@@ -473,6 +480,23 @@ class RelayDaemon {
     return { sessionId, cwd: this.sessionLog.meta(sessionId).cwd };
   }
 
+  // J: a name given by hand. It goes into the session's meta, as a `renamed` event to every
+  // subscribed client, and to Pi now if it runs for the session (else when it next starts).
+  // relay.log says a session was renamed, never the name.
+  async renameSession({ sessionId, name }) {
+    const meta = this.sessionLog.meta(sessionId);
+    if (!meta) throw new RequestError('This session is not on this host.', 'unknown_session');
+    const title = cleanSessionName(name);
+    if (title === undefined) throw new RequestError('Enter a session name.');
+    if (meta.title !== title || meta.titleSource !== 'manual') {
+      this.sessionLog.update(sessionId, { title, titleSource: 'manual' });
+      this.record(sessionId, { type: 'renamed', title, at: new Date().toISOString() });
+      this.log(`session ${sessionId} renamed`);
+    }
+    await this.runner.sendName(sessionId, title);
+    return { title };
+  }
+
   // Only one prompt runs per session. Events that arrive before Pi accepts the prompt are
   // held, so the log always has turn_started before the turn's text.
   async prompt({ sessionId, turnId, message, modelId, thinkingLevel, delivery }) {
@@ -499,7 +523,7 @@ class RelayDaemon {
         this.afterTurn(sessionId);
         return result;
       }
-      if (meta.lastSeq === 0 || meta.title === 'New session') this.sessionLog.update(sessionId, { title: sessionTitle(message) });
+      if (meta.titleSource !== 'manual' && (meta.lastSeq === 0 || meta.title === 'New session')) this.sessionLog.update(sessionId, { title: sessionTitle(message) });
       this.sessionLog.update(sessionId, { modelId, effort: thinkingLevel });
       const modelName = this.runner.models.find(({ id }) => id === modelId)?.name ?? modelId;
       this.record(sessionId, { type: 'turn_started', turnId, prompt: message, modelId, modelName, effort: thinkingLevel, ...(delivery ? { delivery } : {}), at: startedAt });
@@ -577,7 +601,7 @@ class RelayDaemon {
     for (const { seq, event } of records) this.send(client, { type: 'event', sessionId, seq, event });
     client.subscriptions.add(sessionId);
     this.send(client, { type: 'response', id: requestId, ok: true, data: {
-      lastSeq: meta.lastSeq, state: meta.state, title: meta.title, cwd: meta.cwd, replayed: records.length,
+      lastSeq: meta.lastSeq, state: meta.state, title: meta.title, ...(meta.titleSource ? { titleSource: meta.titleSource } : {}), cwd: meta.cwd, replayed: records.length,
       activeTurnId: this.sessionLog.activeTurnId(sessionId),
     } });
     return undefined;

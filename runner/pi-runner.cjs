@@ -9,7 +9,7 @@ const { constants } = require('node:fs');
 const { delimiter, join } = require('node:path');
 const { homedir } = require('node:os');
 const { randomUUID } = require('node:crypto');
-const { cleanErrorMessage } = require('../relay/protocol.cjs');
+const { cleanErrorMessage, cleanSessionName } = require('../relay/protocol.cjs');
 
 const execFileAsync = promisify(execFile);
 const MIN_PI_VERSION = [1, 9, 1];
@@ -142,6 +142,8 @@ class PiRunner {
     this.startingPromises = new Map();
     this.cancelledStarts = new Set();
     this.cancelledPrompts = new Set();
+    // J: names given by hand to sessions that run but are not saved yet (a draft's first send).
+    this.pendingNames = new Map();
     this.workers = new Set();
     this.closing = false;
     this.catalog = null;
@@ -324,6 +326,36 @@ class PiRunner {
     return true;
   }
 
+  // J: the name the user gave a session by hand, if any. A saved session's is in the cache.
+  manualName(sessionId) {
+    const saved = this.store?.get(sessionId);
+    if (saved?.titleSource === 'manual') return saved.title;
+    return this.pendingNames.get(sessionId);
+  }
+
+  // J: renames a session by hand. A saved session's name goes into the cache; a session that
+  // runs but is not saved yet keeps it until its first message is recorded. Pi gets it now if
+  // it runs for the session, else the next time it starts for it (createSession).
+  async renameSession(sessionId, name) {
+    validateId(sessionId, 'session');
+    const title = cleanSessionName(name);
+    if (title === undefined) throw new Error('Enter a session name.');
+    if (this.store?.get(sessionId)) this.store.renameSession(sessionId, title);
+    else if (this.sessions.has(sessionId) || this.startingSessions.has(sessionId)) this.pendingNames.set(sessionId, title);
+    else throw new Error('This session is not saved.');
+    await this.sendName(sessionId, title);
+    return { title };
+  }
+
+  // Gives Pi a session's name if Pi runs for it. Pi writes it to its session file, where
+  // `pi --resume` reads it. Returns whether Pi took it.
+  async sendName(sessionId, title) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    session.named = true;
+    return session.worker.request('set_session_name', { name: title }).then(() => true, () => false);
+  }
+
   // The host recorded with a new saved session.
   hostRecord() {
     return { kind: 'local' };
@@ -389,9 +421,12 @@ class PiRunner {
       if (!Array.isArray(levels?.levels) || !levels.levels.includes(thinkingLevel)) {
         throw new Error('The selected thinking level is not supported by this model.');
       }
-      // A resumed Pi session keeps the name it was given on its first message.
+      // A resumed Pi session keeps the name it was given on its first message. A name given by
+      // hand (J) that Pi does not have yet, because Pi was not running then, is sent now.
       const state = await worker.request('get_state').catch(() => null);
-      const named = Boolean(saved) || (typeof state?.sessionName === 'string' && state.sessionName.length > 0);
+      const manual = this.manualName(sessionId);
+      if (manual && state?.sessionName !== manual) await worker.request('set_session_name', { name: manual }).catch(() => {});
+      const named = Boolean(manual) || Boolean(saved) || (typeof state?.sessionName === 'string' && state.sessionName.length > 0);
       if (this.cancelledStarts.delete(sessionId)) throw new Error('Pi session startup was stopped.');
       this.sessions.set(sessionId, { worker, cwd: directory, named, activeTurn: null, hasPrompt: false, configuring: false, stopRequested: false, stopping: false, turnFailed: false, turnError: undefined, authenticatedModels: new Set([modelId]) });
       return { sessionId };
@@ -450,7 +485,7 @@ class PiRunner {
       this.recordAccepted(sessionId, session, { turnId, message, modelId, thinkingLevel, delivery, startedAt });
       if (!session.named) {
         session.named = true;
-        session.worker.request('set_session_name', { name: sessionTitle(message) }).catch(() => {});
+        session.worker.request('set_session_name', { name: this.manualName(sessionId) ?? sessionTitle(message) }).catch(() => {});
       }
       return { accepted: true };
     } catch (error) {
@@ -496,8 +531,11 @@ class PiRunner {
     if (!this.store || record?.turnId !== turnId) return;
     try {
       const fields = { modelId, effort: thinkingLevel, state: record.final?.state ?? 'working' };
+      // A name given by hand before the first message (J) is kept, not replaced by the message.
+      const manual = this.manualName(sessionId);
       if (this.store.get(sessionId)) this.store.updateSession(sessionId, fields);
-      else this.store.createSession({ id: sessionId, host: this.hostRecord(), title: sessionTitle(message), cwd: session.cwd, ...fields });
+      else this.store.createSession({ id: sessionId, host: this.hostRecord(), title: manual ?? sessionTitle(message), ...(manual ? { titleSource: 'manual' } : {}), cwd: session.cwd, ...fields });
+      this.pendingNames.delete(sessionId);
       this.store.addTurn(sessionId, {
         id: turnId, prompt: message, modelId, modelName: this.models.find(({ id }) => id === modelId)?.name ?? modelId,
         effort: thinkingLevel, ...(delivery ? { delivery } : {}), text: record.text, activity: record.activity,
@@ -589,6 +627,7 @@ class PiRunner {
     }
     this.sessions.clear();
     this.cancelledPrompts.clear();
+    this.pendingNames.clear();
     await Promise.all(workers.map((worker) => worker.close()));
     await Promise.allSettled(pending);
     this.cancelledStarts.clear();

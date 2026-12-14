@@ -3,9 +3,9 @@
 const { assertWorkspaceFrame } = require('./bridge-guard.cjs');
 const { validateSessionId } = require('./session-store.cjs');
 const { validateHostId } = require('./hosts.cjs');
-const { TERMINAL_ID_PATTERN } = require('../relay/protocol.cjs');
+const { TERMINAL_ID_PATTERN, cleanSessionName } = require('../relay/protocol.cjs');
 
-const ENTRY_FIELDS = ['id', 'title', 'cwd', 'modelId', 'effort', 'createdAt', 'updatedAt', 'state', 'archivedAt'];
+const ENTRY_FIELDS = ['id', 'title', 'titleSource', 'titlePending', 'cwd', 'modelId', 'effort', 'createdAt', 'updatedAt', 'state', 'archivedAt'];
 const TURN_FIELDS = ['id', 'prompt', 'modelId', 'modelName', 'effort', 'delivery', 'text', 'activity', 'status', 'startedAt', 'settledAt', 'errorMessage'];
 const pick = (record, fields) => Object.fromEntries(fields.filter((field) => record[field] !== undefined).map((field) => [field, record[field]]));
 
@@ -74,6 +74,15 @@ function archiveHandlers(store, hosts) {
   };
 }
 
+// J: renaming by hand. The renderer sends a session ID and a name; the name is cleaned here
+// (one line, no control characters, at most 200 characters) before main sees it.
+function renameArgs(sessionId, name) {
+  validateSessionId(sessionId);
+  const title = cleanSessionName(name);
+  if (title === undefined) throw new Error('Enter a session name.');
+  return [sessionId, title];
+}
+
 // With a host registry, session methods are routed to each session's host (from the cache,
 // or the hostId given for a new session) and the hosts:* methods are added.
 function createHostHandlers({ hosts, store, chooseFolder }) {
@@ -89,6 +98,7 @@ function createHostHandlers({ hosts, store, chooseFolder }) {
     'local:start-session': (options) => hosts.startSession(options),
     'local:prompt': (options) => hosts.prompt(options),
     'local:stop-session': (sessionId) => hosts.stopSession(sessionId),
+    'local:rename-session': async (sessionId, name) => hosts.renameSession(...renameArgs(sessionId, name)),
     'local:open-session': async (sessionId, hostId) => hosts.openSession(sessionId === null ? null : sessionId, optionalHostId(hostId)),
     'local:list-sessions': async () => (store ? store.list() : [])
       .filter((entry) => entry.host?.kind === 'local' || (entry.host?.kind === 'ssh' && typeof entry.host.id === 'string'))
@@ -153,6 +163,7 @@ function createLocalHandlers({ server, store, chooseFolder, hosts }) {
     'local:start-session': (options) => server.startSession(options),
     'local:prompt': (options) => server.prompt(options),
     'local:stop-session': (sessionId) => server.stopSession(sessionId),
+    'local:rename-session': async (sessionId, name) => server.renameSession(...renameArgs(sessionId, name)),
     'local:list-sessions': async () => (store ? store.list() : [])
       .filter((entry) => entry.host?.kind === 'local')
       .map((entry) => pick(entry, ENTRY_FIELDS)),

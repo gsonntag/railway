@@ -41,7 +41,8 @@ test('connect starts the daemon fully detached, with its output in relay.log', a
   await waitFor(() => readLog(fixture.home, 'detached').some((record) => record.event.type === 'settled'));
   assert.equal(alive(connection.hello.pid), true);
   const sessionFile = join(fixture.home, '.pi', 'agent', 'sessions', 'railyard-fake', 'detached.jsonl');
-  assert.deepEqual(fs.readFileSync(sessionFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)), [
+  // The messages, without the session_info entry that names the session (as Pi writes it).
+  assert.deepEqual(fs.readFileSync(sessionFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.role), [
     { role: 'user', content: 'Survive the disconnect' },
     { role: 'assistant', content: 'Fake Pi completed: Survive the disconnect (turn 1)' },
   ]);

@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const { makeHome, connectLocal, waitFor, daemonPid, alive, readLog } = require('../tests/relay-helpers.cjs');
-const { parseRequest, turnsFromEvents } = require('./protocol.cjs');
+const { parseRequest, turnsFromEvents, cleanSessionName } = require('./protocol.cjs');
 
 const MODEL = 'test/test-model';
 const seqs = (events, sessionId) => events.filter((event) => event.sessionId === sessionId).map((event) => event.seq);
@@ -435,4 +435,74 @@ test('a takeover never deletes a lock another daemon created after the check', a
   assert.equal(raced, true);
   assert.equal(won, false, 'the rival holds the lock');
   assert.equal(fs.readFileSync(lock, 'utf8').trim(), String(rival.pid));
+});
+
+test('J: rename_session is validated: a session ID and a name that is not empty once cleaned', () => {
+  const request = (params) => JSON.stringify({ id: 'a', type: 'rename_session', ...params });
+  assert.deepEqual(parseRequest(request({ sessionId: 's1', name: 'Release notes' })).params, { sessionId: 's1', name: 'Release notes' });
+  assert.throws(() => parseRequest(request({ sessionId: 's1' })), /Missing rename_session parameter: name/u);
+  assert.throws(() => parseRequest(request({ sessionId: '../x', name: 'n' })), /sessionId/u);
+  for (const name of ['', '  ', '\n\u0007', 7, 'x'.repeat(10_001)]) assert.throws(() => parseRequest(request({ sessionId: 's1', name })), /name/u);
+  assert.throws(() => parseRequest(request({ sessionId: 's1', name: 'n', title: 'x' })), /title/u);
+  assert.equal(cleanSessionName(' A\r\nB‮\tC '), 'A B C');
+  assert.equal(cleanSessionName(`${'x'.repeat(199)}😀`), 'x'.repeat(199), 'never half an emoji');
+});
+
+// Fake Pi's stand-in for its session file (RAILYARD_FAKE_SESSION_FILES=1): the session_info names, in order.
+const piNames = (home, sessionId) => {
+  try {
+    return fs.readFileSync(join(home, '.pi', 'agent', 'sessions', 'railyard-fake', `${sessionId}.jsonl`), 'utf8').trim().split('\n')
+      .map((line) => JSON.parse(line)).filter((entry) => entry.type === 'session_info').map((entry) => entry.name);
+  } catch { return []; }
+};
+
+test('J: rename_session names a draft, keeps the name through its first message, tells every client and Pi, and reaches a stopped Pi when it starts again', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const argsLog = join(fixture.root, 'pi-args.log');
+  const env = { RAILYARD_RELAY_PI_IDLE_MS: '300', RAILYARD_FAKE_ARGS_LOG: argsLog, RAILYARD_FAKE_SESSION_FILES: '1' };
+  const one = await connectLocal(fixture, { env });
+  const two = await connectLocal(fixture, { env });
+  t.after(one.close);
+  t.after(two.close);
+  assert.ok(one.hello.features.includes('rename_session'));
+  await assert.rejects(one.client.request('rename_session', { sessionId: 'nowhere', name: 'x' }), (error) => error.code === 'unknown_session');
+  await startSession(one.client, fixture, 'named');
+  await one.client.request('subscribe', { sessionId: 'named', afterSeq: 0 });
+  await two.client.request('subscribe', { sessionId: 'named', afterSeq: 0 });
+  // A draft named before its first message.
+  assert.deepEqual(await one.client.request('rename_session', { sessionId: 'named', name: '  Release\nnotes ' }), { title: 'Release notes' });
+  await waitFor(() => two.events.some((event) => event.event.type === 'renamed'));
+  const renamed = two.events.find((event) => event.event.type === 'renamed').event;
+  assert.equal(renamed.title, 'Release notes');
+  await one.client.request('prompt', { sessionId: 'named', turnId: 'turn-1', message: 'First message', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => settledCount(one.events, 'named') === 1);
+  const meta = () => JSON.parse(fs.readFileSync(join(fixture.home, '.railyard', 'relay', 'sessions', 'named', 'meta.json'), 'utf8'));
+  assert.equal(meta().title, 'Release notes', 'the first message does not replace a manual name');
+  assert.equal(meta().titleSource, 'manual');
+  const names = () => fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.sessionName).map((entry) => entry.sessionName);
+  assert.deepEqual(names(), ['Release notes'], 'Pi got the manual name, never the first message');
+  assert.deepEqual(piNames(fixture.home, 'named'), ['Release notes'], 'Pi wrote it to its session file');
+  const subscribed = await two.client.request('subscribe', { sessionId: 'named', afterSeq: 0 });
+  assert.equal(subscribed.title, 'Release notes');
+  assert.equal(subscribed.titleSource, 'manual');
+  assert.equal((await one.client.request('list_sessions')).sessions.find((entry) => entry.id === 'named').title, 'Release notes');
+
+  // Pi stops when idle; a rename meanwhile reaches Pi the next time it starts for the session.
+  const worker = fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).find((entry) => entry.args?.includes('--session-id')).pid;
+  await waitFor(() => !alive(worker), { message: 'the idle Pi process is stopped' });
+  await one.client.request('rename_session', { sessionId: 'named', name: 'Renamed while Pi slept' });
+  assert.deepEqual(piNames(fixture.home, 'named'), ['Release notes']);
+  await one.client.request('prompt', { sessionId: 'named', turnId: 'turn-2', message: 'Second message', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => settledCount(one.events, 'named') === 2);
+  assert.deepEqual(piNames(fixture.home, 'named'), ['Release notes', 'Renamed while Pi slept']);
+  assert.equal(meta().title, 'Renamed while Pi slept');
+  assert.deepEqual(one.events.filter((event) => event.event.type === 'renamed').map((event) => event.event.title), ['Release notes', 'Renamed while Pi slept']);
+  await waitFor(() => one.events.at(-1).event.type === 'state' && two.events.at(-1).seq === one.events.at(-1).seq);
+  // The second client saw the same events (its second subscribe replayed some twice).
+  assert.deepEqual([...new Map(two.events.map((event) => [event.seq, event])).values()], one.events);
+  // relay.log says a session was renamed, never what to.
+  const relayLog = fs.readFileSync(join(fixture.home, '.railyard', 'relay', 'relay.log'), 'utf8');
+  assert.match(relayLog, /session named renamed/u);
+  assert.doesNotMatch(relayLog, /Release notes|while Pi slept/u);
 });

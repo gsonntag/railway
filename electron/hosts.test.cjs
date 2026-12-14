@@ -449,3 +449,78 @@ test('A1: an archived session last seen working does not reconnect its host at l
   ctx.reopen();
   assert.deepEqual(ctx.registry.start(), [HOST_A]);
 });
+
+test('J: a remote session is renamed on its relay, a second registry sees it, and an older or unreachable relay keeps the name here until it can be sent', async (t) => {
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_SESSION_FILES: '1' } });
+  const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
+  const added = await ctx.registry.add('dev@juliet', 'Juliet');
+  const host = ctx.registry.hosts.get(added.id);
+  const sessionId = 'remote-named';
+  fs.mkdirSync(join(ctx.fixture.home('juliet'), 'work'));
+  ctx.registry.openSession(sessionId, added.id);
+  await ctx.registry.startSession({ sessionId, hostId: added.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  // A draft named before its first message: the relay has the session, the cache doesn't yet.
+  assert.deepEqual(await handlers['local:rename-session'](sessionId, ' Draft\nname '), { title: 'Draft name', synced: true });
+  await ctx.registry.prompt({ sessionId, turnId: 'turn-1', message: 'First remote message', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => ctx.store.get(sessionId)?.state === 'idle');
+  assert.equal(ctx.store.get(sessionId).title, 'Draft name');
+  assert.equal(ctx.store.get(sessionId).titleSource, 'manual');
+  const meta = () => JSON.parse(fs.readFileSync(join(ctx.fixture.relayDir('juliet'), 'sessions', sessionId, 'meta.json'), 'utf8'));
+  assert.equal(meta().title, 'Draft name');
+  const piNames = () => fs.readFileSync(join(ctx.fixture.home('juliet'), '.pi', 'agent', 'sessions', 'railyard-fake', `${sessionId}.jsonl`), 'utf8')
+    .trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.type === 'session_info').map((entry) => entry.name);
+  assert.deepEqual(piNames(), ['Draft name']);
+
+  // A second registry (another Railyard, its own cache) that knows the session catches up on the name.
+  const otherData = join(ctx.fixture.root, 'userData-2');
+  fs.mkdirSync(join(otherData, 'sessions'), { recursive: true });
+  fs.writeFileSync(join(otherData, 'hosts.json'), JSON.stringify({ version: 1, hosts: [{ id: added.id, kind: 'ssh', label: 'Juliet', alias: 'dev@juliet', autoReconnect: false }] }));
+  fs.writeFileSync(join(otherData, 'sessions', 'index.json'), JSON.stringify({ version: 1, sessions: [{ ...remoteEntry(sessionId, added.id, 'idle'), cwd: meta().cwd }] }));
+  const otherStore = new SessionStore({ dir: join(otherData, 'sessions') });
+  otherStore.load();
+  const otherEvents = [];
+  const other = new HostRegistry({ dir: otherData, localServer: new LocalServer({ env: ctx.fixture.env, executablePath: join(ctx.fixture.root, 'no-local-pi'), store: otherStore }),
+    store: otherStore, relay: ctx.fixture.relay, env: ctx.fixture.env, emit: (event) => otherEvents.push(event), retryBaseMs: 50, retryMaxMs: 400, idleMs: 60_000 });
+  other.load();
+  t.after(() => other.close());
+  other.openSession(sessionId);
+  await waitFor(() => otherEvents.some((event) => event.type === 'synced' && event.sessionId === sessionId));
+  assert.equal(otherStore.get(sessionId).title, 'Draft name');
+  assert.equal(otherStore.get(sessionId).titleSource, 'manual');
+  assert.ok(otherEvents.some((event) => event.type === 'renamed' && event.sessionId === sessionId && event.title === 'Draft name'));
+  // A rename here reaches it live.
+  assert.deepEqual(await ctx.registry.renameSession(sessionId, 'Renamed here'), { title: 'Renamed here', synced: true });
+  await waitFor(() => otherEvents.some((event) => event.type === 'renamed' && event.title === 'Renamed here'));
+  assert.equal(otherStore.get(sessionId).title, 'Renamed here');
+  assert.deepEqual(piNames(), ['Draft name', 'Renamed here']);
+
+  // An older relay without rename_session: the name is kept in this cache only, and said so.
+  const features = host.ssh.hello.features;
+  host.ssh.hello.features = features.filter((feature) => feature !== 'rename_session');
+  assert.deepEqual(await ctx.registry.renameSession(sessionId, 'Kept on this computer'), { title: 'Kept on this computer', synced: false, reason: 'relay_outdated' });
+  assert.equal(ctx.store.get(sessionId).title, 'Kept on this computer');
+  assert.equal(ctx.store.get(sessionId).titlePending, true);
+  assert.equal((await handlers['local:list-sessions']()).find((entry) => entry.id === sessionId).titlePending, true);
+  assert.equal(meta().title, 'Renamed here');
+  // Another client's rename meanwhile does not replace the name waiting here.
+  await other.renameSession(sessionId, 'From the other one');
+  await waitFor(() => meta().title === 'From the other one');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(ctx.store.get(sessionId).title, 'Kept on this computer');
+
+  // Disconnected: kept here too. After reconnecting to a relay that has the feature, it is sent.
+  ctx.registry.disconnect(added.id);
+  await waitFor(() => !host.connected);
+  assert.deepEqual(await ctx.registry.renameSession(sessionId, 'Sent on reconnect'), { title: 'Sent on reconnect', synced: false, reason: 'disconnected' });
+  await ctx.registry.connect(added.id);
+  await waitFor(() => meta().title === 'Sent on reconnect');
+  await waitFor(() => ctx.store.get(sessionId).titlePending === undefined);
+  assert.equal(ctx.store.get(sessionId).title, 'Sent on reconnect');
+  await waitFor(() => otherStore.get(sessionId).title === 'Sent on reconnect');
+
+  // Input is checked before anything is sent.
+  for (const [id, name] of [['../x', 'n'], [sessionId, ''], [sessionId, '\u0000\u0001'], [sessionId, 12]]) {
+    await assert.rejects(() => handlers['local:rename-session'](id, name), /identifier|session name/u);
+  }
+  assert.equal(meta().title, 'Sent on reconnect');
+});

@@ -9,7 +9,7 @@ const { join } = require('node:path');
 const { SshHost, HostError, validateAlias, checkRuntime, checkAuthInfo, checkLevels, checkListing } = require('./ssh-host.cjs');
 const { validNodePath, VERSION_PATTERN: NODE_VERSION_PATTERN } = require('./host-node.cjs');
 const { piRecord } = require('./host-pi.cjs');
-const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState, cleanErrorMessage } = require('../relay/protocol.cjs');
+const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState, cleanErrorMessage, cleanSessionName } = require('../relay/protocol.cjs');
 const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-runner.cjs');
 const { agentDir, piModelsCheck, piModelList } = require('../runner/pi-setup.cjs');
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
@@ -262,6 +262,9 @@ class HostRegistry {
     this.cursors = new Map(); // sessionId → last relay seq applied
     this.live = new Set(); // remote sessions whose catch-up finished on the current connection
     this.syncing = new Map(); // sessionId → subscribe promise
+    // J: names given by hand to remote sessions not in the cache yet (a draft's first send):
+    // sessionId → { title, pending }, pending while the host's relay does not have it.
+    this.draftTitles = new Map();
     this.openSessionId = null;
     this.openHostId = null;
     this.held = new Set(); // hosts the user connected by hand
@@ -705,6 +708,42 @@ class HostRegistry {
     return host.request('stop', { sessionId }, 70_000);
   }
 
+  // J: renames a session by hand. A local one goes to the local runner. A remote one is saved
+  // here first and then sent to its relay (rename_session), which tells Pi and every client.
+  // While the host is disconnected, or its relay predates rename_session, the name is kept
+  // here only (titlePending) and sent once a relay that has the feature is connected.
+  async renameSession(sessionId, name) {
+    validateId(sessionId, 'session');
+    const title = cleanSessionName(name);
+    if (title === undefined) throw new Error('Enter a session name.');
+    const host = this.sessionHost(sessionId);
+    if (host === this.local) return this.local.server.renameSession(sessionId, title);
+    const saved = this.store?.get(sessionId);
+    if (!saved && !this.sessionHosts.has(sessionId)) throw new Error('This session is not saved.');
+    if (saved) this.store.renameSession(sessionId, title, { pending: true });
+    else this.draftTitles.set(sessionId, { title, pending: true });
+    if (!host.connected) return { title, synced: false, reason: 'disconnected' };
+    if (!hasFeature(host, 'rename_session')) return { title, synced: false, reason: 'relay_outdated' };
+    return this.sendTitle(host, sessionId, title);
+  }
+
+  async sendTitle(host, sessionId, title) {
+    try {
+      await host.request('rename_session', { sessionId, name: title }, 30_000);
+    } catch (error) {
+      return { title, synced: false, reason: error?.code === 'unknown_request' ? 'relay_outdated' : 'failed' };
+    }
+    // Unless another rename replaced it meanwhile, the relay has the name now.
+    const entry = this.store?.get(sessionId);
+    if (entry) {
+      if (entry.title === title && entry.titlePending) try { this.store.renameSession(sessionId, title); } catch {}
+    } else {
+      const draft = this.draftTitles.get(sessionId);
+      if (draft?.title === title) draft.pending = false;
+    }
+    return { title, synced: true };
+  }
+
   // The session shown in the window. Opening a remote session connects only its host.
   openSession(sessionId, hostId) {
     if (sessionId === null) {
@@ -772,6 +811,8 @@ class HostRegistry {
       const entry = this.store?.get(sessionId);
       if (entry && state && entry.state !== state) try { this.store.updateSession(sessionId, { state }); } catch {}
       this.emit({ type: 'synced', sessionId, hostId: host.id, state: state ?? entry?.state ?? 'idle', activeTurnId, replayed });
+      // J: a name kept here while the relay could not take it is sent now.
+      if (entry?.titlePending && hasFeature(host, 'rename_session')) this.sendTitle(host, sessionId, entry.title).catch(() => {});
       return result;
     }).finally(() => {
       this.syncing.delete(sessionId);
@@ -867,6 +908,7 @@ class HostRegistry {
     }
     this.applyToCache(host, sessionId, seq, event);
     this.forward(sessionId, event);
+    if (event.type === 'renamed') this.applyRename(sessionId, event);
     if (event.type === 'settled' || event.type === 'state') this.scheduleIdle(host);
   }
 
@@ -880,6 +922,22 @@ class HostRegistry {
     }
   }
 
+  // J: a `renamed` event from the relay (this window's rename, or another client's). A name kept
+  // here that the relay does not have yet wins until it is sent. The window is told either way.
+  applyRename(sessionId, event) {
+    const title = cleanSessionName(event.title);
+    if (title === undefined) return;
+    const entry = this.store?.get(sessionId);
+    if (entry) {
+      if (entry.titlePending) return;
+      if (entry.title !== title || entry.titleSource !== 'manual') try { this.store.renameSession(sessionId, title); } catch {}
+    } else {
+      if (this.draftTitles.get(sessionId)?.pending) return;
+      this.draftTitles.set(sessionId, { title, pending: false });
+    }
+    this.emit({ type: 'renamed', sessionId, title });
+  }
+
   // Applies one relay event to the cache with the same rules as turnsFromEvents.
   applyToCache(host, sessionId, seq, event) {
     const store = this.store;
@@ -889,7 +947,11 @@ class HostRegistry {
         if (!store.get(sessionId)) {
           const cwd = this.remoteCwd.get(sessionId);
           if (typeof cwd !== 'string') return;
-          store.createSession({ id: sessionId, host: { kind: 'ssh', id: host.id }, title: sessionTitle(event.prompt), cwd, modelId: event.modelId, effort: event.effort, state: 'working', lastSeq: seq });
+          // A name given by hand before the first message (J) is kept.
+          const draft = this.draftTitles.get(sessionId);
+          const named = draft ? { title: draft.title, titleSource: 'manual', ...(draft.pending ? { titlePending: true } : {}) } : { title: sessionTitle(event.prompt) };
+          store.createSession({ id: sessionId, host: { kind: 'ssh', id: host.id }, ...named, cwd, modelId: event.modelId, effort: event.effort, state: 'working', lastSeq: seq });
+          this.draftTitles.delete(sessionId);
         }
         store.setCursor(sessionId, seq);
         store.addTurn(sessionId, turnFromStarted(event));
@@ -1027,6 +1089,12 @@ const SESSION_STATES = new Set(['idle', 'working', 'stopped', 'failed', 'interru
 const isRemoteDirectory = (value) => typeof value === 'string' && value.startsWith('/') && value.length <= 4096 && !value.includes('\0');
 // Pi's error for a failed turn, cleaned again here because the host is not trusted.
 const settledError = (event) => settledStatus(event) === 'error' ? cleanErrorMessage(event.errorMessage) : undefined;
+// Whether a connected host's relay offers a feature, from its hello reply.
+function hasFeature(host, feature) {
+  const features = host.ssh?.hello?.features;
+  return Array.isArray(features) && features.includes(feature);
+}
+
 function validEvent(event) {
   switch (event.type) {
     case 'turn_started': return isTurnId(event.turnId) && isString(event.prompt) && isString(event.modelId) && isString(event.effort)
@@ -1037,6 +1105,7 @@ function validEvent(event) {
       && optional(event.aborted, isBoolean) && optional(event.failed, isBoolean) && optional(event.interrupted, isBoolean)
       && optional(event.errorMessage, isString);
     case 'state': return SESSION_STATES.has(event.state);
+    case 'renamed': return isString(event.title) && optional(event.at, isString);
     default: return isString(event.type);
   }
 }

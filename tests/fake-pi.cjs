@@ -129,10 +129,32 @@ let sessionName;
 const sessionIndex = args.indexOf('--session-id');
 const sessionFile = sessionIndex >= 0 && process.env.RAILYARD_FAKE_SESSION_FILES === '1' && process.env.HOME
   ? join(process.env.HOME, '.pi', 'agent', 'sessions', 'railyard-fake', `${args[sessionIndex + 1]}.jsonl`) : null;
+// Like Pi, a resumed session keeps its name: the last session_info entry in its file.
+if (sessionFile && existsSync(sessionFile)) {
+  for (const line of require('node:fs').readFileSync(sessionFile, 'utf8').split('\n')) {
+    try { const entry = JSON.parse(line); if (entry.type === 'session_info') sessionName = entry.name || undefined; } catch {}
+  }
+}
+// Like Pi, nothing is written before the conversation has a message: a name set earlier is
+// held and written with the first message.
+let heldInfo = [];
+function writeEntry(entry) {
+  require('node:fs').mkdirSync(require('node:path').dirname(sessionFile), { recursive: true });
+  appendFileSync(sessionFile, `${JSON.stringify(entry)}\n`);
+}
 function saveMessage(role, content) {
   if (!sessionFile) return;
-  require('node:fs').mkdirSync(require('node:path').dirname(sessionFile), { recursive: true });
-  appendFileSync(sessionFile, `${JSON.stringify({ role, content })}\n`);
+  for (const entry of heldInfo) writeEntry(entry);
+  heldInfo = [];
+  writeEntry({ role, content });
+}
+// Pi's set_session_name: the name with line breaks turned into spaces and trimmed, appended to
+// the session file as a session_info entry (where `pi --resume` reads it).
+function saveSessionName(name) {
+  if (!sessionFile) return;
+  const entry = { type: 'session_info', timestamp: new Date().toISOString(), name };
+  if (existsSync(sessionFile)) writeEntry(entry);
+  else heldInfo.push(entry);
 }
 function send(record) { process.stdout.write(`${JSON.stringify(record)}\n`); }
 function respond(request, data = {}) { send({ id: request.id, type: 'response', command: request.type, success: true, data }); }
@@ -197,10 +219,14 @@ async function handle(request) {
       if (process.env.RAILYARD_FAKE_RPC === 'malformed') return process.stdout.write('not-json\n');
       return respond(request, { models });
     case 'get_state': return respond(request, { model: currentModel, ...(sessionName ? { sessionName } : {}) });
-    case 'set_session_name':
-      sessionName = request.name;
+    case 'set_session_name': {
+      const name = String(request.name ?? '').replace(/[\r\n]+/gu, ' ').trim();
+      if (!name) return send({ id: request.id, type: 'response', command: request.type, success: false, error: 'Session name cannot be empty' });
+      sessionName = name;
       log({ sessionName });
+      saveSessionName(name);
       return respond(request);
+    }
     case 'cycle_model': {
       if (cycleModels.length <= 1) return respond(request, null);
       const index = cycleModels.findIndex((model) => model.provider === currentModel?.provider && model.id === currentModel?.id);

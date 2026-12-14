@@ -333,3 +333,64 @@ test('D: a session whose first turn was never written is gone after a relaunch',
   store.close();
   assert.deepEqual(new SessionStore({ dir }).load().map(({ id }) => id), ['kept']);
 });
+
+test('J: a name given by hand is saved as manual, survives a reload, and keeps updatedAt', async (t) => {
+  const dir = await folder(t);
+  let clock = new Date('2026-12-13T08:00:00.000Z');
+  const store = new SessionStore({ dir, now: () => clock });
+  store.load();
+  store.createSession(entry('session-1'));
+  store.addTurn('session-1', turn('turn-1', { status: 'done' }));
+  const { updatedAt } = store.get('session-1');
+  clock = new Date('2026-12-13T09:00:00.000Z');
+  // Trimmed, one line, control characters gone, at most 200 characters.
+  assert.deepEqual(store.renameSession('session-1', '  Release\nnotes\u0007 draft\t '), { title: 'Release notes draft' });
+  assert.equal(store.get('session-1').title, 'Release notes draft');
+  assert.equal(store.get('session-1').titleSource, 'manual');
+  assert.equal(store.get('session-1').updatedAt, updatedAt, 'renaming is not activity');
+  // A later state change (a new turn) keeps the name.
+  store.updateSession('session-1', { state: 'idle' });
+  store.close();
+  const reopened = new SessionStore({ dir });
+  const [loaded] = reopened.load();
+  assert.equal(loaded.title, 'Release notes draft');
+  assert.equal(loaded.titleSource, 'manual');
+  assert.equal(reopened.renameSession('session-1', 'x'.repeat(250)).title, 'x'.repeat(200));
+  // A remote name not yet on the host's relay is kept with titlePending until it is sent.
+  reopened.renameSession('session-1', 'Waiting for the host', { pending: true });
+  assert.equal(reopened.get('session-1').titlePending, true);
+  reopened.renameSession('session-1', 'Waiting for the host');
+  assert.equal('titlePending' in reopened.get('session-1'), false);
+});
+
+test('J: renameSession checks its input, and a failed write keeps the old name', async (t) => {
+  const dir = await folder(t);
+  let fail = false;
+  const store = new SessionStore({ dir, onError: () => {}, write: (path, data) => {
+    if (fail) throw new Error('disk full');
+    atomicWrite(path, data);
+  } });
+  store.load();
+  store.createSession(entry('session-1'));
+  assert.throws(() => store.renameSession('../x', 'Name'), /identifier/u);
+  assert.throws(() => store.renameSession('missing', 'Name'), /not saved/u);
+  for (const bad of ['', '   ', '\n\t', 42, null, 'x'.repeat(10_001)]) assert.throws(() => store.renameSession('session-1', bad), /session name/u);
+  fail = true;
+  assert.throws(() => store.renameSession('session-1', 'New name'), /could not save/u);
+  assert.equal(store.get('session-1').title, 'Fix the greeting');
+  assert.equal('titleSource' in store.get('session-1'), false);
+});
+
+test('J: unknown titleSource and titlePending values are dropped on load', async (t) => {
+  const dir = await folder(t);
+  fs.mkdirSync(dir, { recursive: true });
+  const base = { ...entry('x'), host: { kind: 'ssh', id: 'h' }, createdAt: 'a', updatedAt: 'b', state: 'idle' };
+  fs.writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: 1, sessions: [
+    { ...base, id: 'manual', titleSource: 'manual', titlePending: true }, { ...base, id: 'odd', titleSource: 'robot', titlePending: 'yes' },
+  ] }));
+  const listed = Object.fromEntries(new SessionStore({ dir }).load().map((record) => [record.id, record]));
+  assert.equal(listed.manual.titleSource, 'manual');
+  assert.equal(listed.manual.titlePending, true);
+  assert.equal('titleSource' in listed.odd, false);
+  assert.equal('titlePending' in listed.odd, false);
+});

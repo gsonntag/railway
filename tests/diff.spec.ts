@@ -505,7 +505,8 @@ test('layout at 850 × 560 (sheet) and 1280 × 800, and a long title truncates b
   await page.getByRole('separator', { name: 'Side panel width' }).focus();
   await page.keyboard.press('End');
   const geometry = await page.evaluate(() => {
-    const title = document.querySelector('.session-heading h1') as HTMLElement;
+    // J: the title is a button (click to rename) inside the heading; it is what truncates.
+    const title = document.querySelector('.session-heading h1 .session-title') as HTMLElement;
     // The header controls, not just their box: content that overflowed the box would overlap.
     const controls = [...document.querySelector('.session-header .context')!.children].map((child) => child.getBoundingClientRect().left);
     return { titleRight: title.getBoundingClientRect().right, contextLeft: Math.min(...controls), truncated: title.scrollWidth > title.clientWidth, ellipsis: getComputedStyle(title).textOverflow };

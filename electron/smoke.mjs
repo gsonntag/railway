@@ -276,7 +276,7 @@ try {
   await expect(page.getByText('test · API key')).toBeVisible();
 
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
-  assert.deepEqual(bridgeKeys, ['archiveSession', 'checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'startSession', 'stopSession', 'terminals', 'thinkingLevels', 'unarchiveSession']);
+  assert.deepEqual(bridgeKeys, ['archiveSession', 'checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'renameSession', 'startSession', 'stopSession', 'terminals', 'thinkingLevels', 'unarchiveSession']);
   assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.terminals).sort()), ['ack', 'attach', 'busy', 'close', 'input', 'list', 'onEvent', 'open', 'resize']);
   assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.git).sort()), ['branches', 'cancelCommitMessage', 'commit', 'commitMessage', 'diff', 'push', 'status']);
   const resources = await page.evaluate(() => ({
@@ -647,8 +647,56 @@ try {
   const expectedOrder = (await readIndex()).filter((entry) => titles.includes(entry.title) && entry.title !== 'New session' && entry.id !== other.id)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((entry) => entry.title);
   assert.deepEqual(titles.filter((title) => title !== 'New session' && title !== 'Write in the other project'), expectedOrder, 'the unarchived session is back at its place by last activity');
+
+  // J: rename by hand, keyboard only. The header title of the shown session (its Pi runs: Pi
+  // gets the name now), and another session's row with F2 (its Pi is stopped: Pi gets the name
+  // when it next starts). Both survive a relaunch, and a new message keeps the name.
+  const piNames = async (id) => (await readFile(piSessionFile(id), 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    .filter((entry) => entry.type === 'session_info').map((entry) => entry.name);
+  const titleButton = (page) => page.locator('.session-header h1 .session-title');
+  const nameField = (page) => page.getByRole('textbox', { name: 'Session name' });
+  await titleButton(archivePage).focus();
+  await archivePage.keyboard.press('Enter');
+  await expect(nameField(archivePage)).toBeFocused();
+  await archivePage.keyboard.type('Renamed in the header');
+  await archivePage.keyboard.press('Escape');
+  await expect(archivePage.getByRole('heading', { level: 1 })).toHaveText('Write in the other project');
+  await expect(titleButton(archivePage)).toBeFocused();
+  await archivePage.keyboard.press('Enter');
+  await archivePage.keyboard.type('Renamed in the header');
+  await archivePage.keyboard.press('Enter');
+  await expect(archivePage.getByRole('heading', { level: 1 })).toHaveText('Renamed in the header');
+  await expect.poll(async () => (await entryFor(other.id)).title).toBe('Renamed in the header');
+  assert.equal((await entryFor(other.id)).titleSource, 'manual');
+  await expect.poll(async () => (await piNames(other.id)).at(-1)).toBe('Renamed in the header');
+  await sessionRows(archivePage).filter({ hasText: 'Write the first fixture' }).focus();
+  await archivePage.keyboard.press('F2');
+  await expect(nameField(archivePage)).toBeFocused();
+  await archivePage.keyboard.press('Delete');
+  await archivePage.keyboard.press('Enter');
+  await expect(sessionRows(archivePage).filter({ hasText: 'Write the first fixture' })).toBeFocused();
+  await archivePage.keyboard.press('F2');
+  await archivePage.keyboard.type('Renamed in the row');
+  await archivePage.keyboard.press('Enter');
+  await expect.poll(async () => (await entryFor(first.id)).title).toBe('Renamed in the row');
+  const firstNames = await piNames(first.id);
+  assert.ok(!firstNames.includes('Renamed in the row'), 'Pi is not running for it: the name waits for its next start');
   await quit();
-  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, exit closes the tab, no shell left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), drafts (D: one draft for three ⌘/Ctrl+N, never saved, none after a relaunch; an old cached entry with no turns is not listed), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged).`);
+
+  const renamedPage = await launch(500, { RAILYARD_FAKE_SESSION_FILES: '1' });
+  await expect(sessionRows(renamedPage).filter({ hasText: /^Renamed in the (header|row)$/u })).toHaveCount(2);
+  await sessionRows(renamedPage).filter({ hasText: 'Renamed in the row' }).focus();
+  await renamedPage.keyboard.press('Enter');
+  await expect(renamedPage.getByRole('heading', { level: 1 })).toHaveText('Renamed in the row');
+  await renamedPage.getByRole('textbox', { name: 'Message', exact: true }).focus();
+  await renamedPage.keyboard.type('After renaming');
+  await renamedPage.keyboard.press('Enter');
+  await expect(renamedPage.locator('.turn', { hasText: 'After renaming' }).locator('.activity')).toContainText('Completed', { timeout: 20_000 });
+  await expect(renamedPage.getByRole('heading', { level: 1 })).toHaveText('Renamed in the row');
+  assert.equal((await entryFor(first.id)).title, 'Renamed in the row');
+  assert.deepEqual(await piNames(first.id), [...firstNames, 'Renamed in the row'], 'Pi got the name when it started again, once');
+  await quit();
+  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, exit closes the tab, no shell left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), drafts (D: one draft for three ⌘/Ctrl+N, never saved, none after a relaunch; an old cached entry with no turns is not listed), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged), and renaming by hand (J: header and row with the keyboard, Esc and an empty name keep the old one, Pi's session file gets the name now or when Pi next starts, the name survives a relaunch and a new message).`);
 } finally {
   try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
 }

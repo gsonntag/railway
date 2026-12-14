@@ -20,7 +20,8 @@ const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ma
 // 'use_pi' (H3): the relay accepts use_pi, so Railyard can name the Pi a running relay starts.
 // 'shell_env' (H6): Pi gets the user's login shell environment; `environment` reports how that
 // went and `reload_environment` resolves it again. 'test_pi' (H6): the throwaway Test Pi prompt.
-const FEATURES = ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi'];
+// 'rename_session' (J): a session's name given by hand, logged as a `renamed` event.
+const FEATURES = ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session'];
 const TERMINAL_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
 const COMMIT_REQUEST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/u;
 const DIFF_VIEWS = new Set(['uncommitted', 'unpushed', 'branch']);
@@ -30,6 +31,10 @@ const MAX_TERMINAL_INPUT = 64 * 1024;
 const MAX_COMMIT_MESSAGE = 100_000;
 // Pi's own error for a failed turn (its assistant message's errorMessage), as shown to the user.
 const MAX_ERROR_MESSAGE = 500;
+// A session name given by hand (J): at most this many characters once cleaned. A longer input
+// is cut; one over MAX_SESSION_NAME_INPUT characters is refused outright.
+const MAX_SESSION_NAME = 200;
+const MAX_SESSION_NAME_INPUT = 10_000;
 
 /** True when cutting `text` at `index` would split a surrogate pair (one emoji) in two. */
 function splitsPair(text, index) {
@@ -55,6 +60,19 @@ function cleanErrorMessage(value) {
     text = `${text.slice(0, end).trimEnd()}…`;
   }
   return text;
+}
+
+// A session name made safe to store, show and give Pi: line breaks and tabs become spaces, other
+// control and bidirectional-formatting characters go, the ends are trimmed, and it is cut to
+// MAX_SESSION_NAME characters (never inside an emoji). Returns undefined when nothing is left or
+// the input is not a string of at most MAX_SESSION_NAME_INPUT characters. Pi's set_session_name
+// keeps such a name as it is.
+function cleanSessionName(value) {
+  if (typeof value !== 'string' || value.length > MAX_SESSION_NAME_INPUT) return undefined;
+  let text = value.replace(/[\t\n\v\f\r\u0085\u2028\u2029]+/gu, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, '').trim();
+  if (text.length > MAX_SESSION_NAME) text = text.slice(0, splitsPair(text, MAX_SESSION_NAME) ? MAX_SESSION_NAME - 1 : MAX_SESSION_NAME).trimEnd();
+  return text || undefined;
 }
 
 class RequestError extends Error {
@@ -126,13 +144,15 @@ const REQUESTS = {
   // "Let AI write it": one Pi call with the session's model. requestId lets the client cancel it.
   commit_message: { sessionId: id, requestId: (value) => typeof value === 'string' && COMMIT_REQUEST_PATTERN.test(value) },
   commit_message_cancel: { requestId: (value) => typeof value === 'string' && COMMIT_REQUEST_PATTERN.test(value) },
+  // J: a name given by hand. The relay cleans it again with cleanSessionName.
+  rename_session: { sessionId: id, name: (value) => cleanSessionName(value) !== undefined },
 };
 const REQUIRED = {
   hello: ['protocol'], use_pi: ['path'], check_auth: ['modelId'], thinking_levels: ['modelId'], start_session: ['sessionId', 'modelId', 'thinkingLevel'], prompt: ['sessionId', 'turnId', 'message', 'modelId', 'thinkingLevel'], stop: ['sessionId'], subscribe: ['sessionId', 'afterSeq'], unsubscribe: ['sessionId'],
   terminal_open: ['sessionId', 'cols', 'rows'], terminal_attach: ['sessionId', 'terminalId'], terminal_detach: ['sessionId', 'terminalId'], terminal_input: ['sessionId', 'terminalId', 'data'],
   terminal_resize: ['sessionId', 'terminalId', 'cols', 'rows'], terminal_ack: ['terminalId', 'count'], terminal_busy: ['sessionId', 'terminalId'], terminal_close: ['sessionId', 'terminalId'],
   git_status: ['sessionId'], git_diff: ['sessionId', 'view'], git_branches: ['sessionId'], git_commit: ['sessionId', 'message'], git_push: ['sessionId'],
-  commit_message: ['sessionId', 'requestId'], commit_message_cancel: ['requestId'],
+  commit_message: ['sessionId', 'requestId'], commit_message_cancel: ['requestId'], rename_session: ['sessionId', 'name'],
 };
 
 // Returns { id, type, params } or throws a RequestError. The request ID is returned when it
@@ -228,6 +248,6 @@ function turnsFromEvents(events) {
 }
 
 module.exports = {
-  PROTOCOL_VERSION, MAX_LINE_BYTES, MAX_ERROR_MESSAGE, cleanErrorMessage, ID_PATTERN, VERSION_PATTERN, FEATURES, TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, MAX_COMMIT_MESSAGE, RequestError, LineReader, splitsPair,
+  PROTOCOL_VERSION, MAX_LINE_BYTES, MAX_ERROR_MESSAGE, cleanErrorMessage, MAX_SESSION_NAME, cleanSessionName, ID_PATTERN, VERSION_PATTERN, FEATURES, TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, MAX_COMMIT_MESSAGE, RequestError, LineReader, splitsPair,
   parseRequest, turnFromStarted, settledStatus, settledState, applyEvent, turnsFromEvents,
 };

@@ -300,3 +300,27 @@ Run on macOS (Darwin 27.0.0) arm64, Node.js 26.10.0, Pi **1.9.1**, after an inde
 - **macOS data folder:** the app's default user data folder on macOS was observed as `~/Library/Application Support/Railyard` (the running app's `--user-data-dir`), which matches the README.
 
 **Still not run:** Ubuntu x64.
+
+## J: Rename sessions by hand
+
+A session's title came only from its first message. J lets the user name it in place: click (or Enter/F2 on) the title in the chat header, or double-click (or F2 on) the session's row. Enter or leaving the field saves, Esc cancels, and an empty name keeps the old one.
+
+**Design:**
+- **One cleaning rule** (`cleanSessionName` in `relay/protocol.cjs`, mirrored by `src/session-name.ts` with a parity test): line breaks and tabs become spaces, other control and bidirectional-formatting characters go, the ends are trimmed, and the name is cut to 200 characters, never inside an emoji. Input over 10,000 characters is refused. Main (the `local:rename-session` handler, through `assertWorkspaceFrame`), the cache and the relay all apply it again.
+- **Cache:** `title` plus `titleSource: 'manual'`; `titlePending: true` while a remote session's relay does not have the name yet. Both fields are additive (index version stays 1); any other value is dropped on load. `updatedAt` is kept: a rename is not activity. A failed write keeps the old name.
+- **The first message never replaces a manual name:** not in the window, the cache (`recordAccepted`), the relay's meta, or Pi (`set_session_name` sends the manual name, not the first line).
+- **Pi:** `set_session_name` goes to Pi at once if it runs for the session. If it doesn't, Railyard compares `get_state`'s `sessionName` with the manual name the next time Pi starts for the session and sends it when they differ. Pi appends a `session_info` entry to its session file, which is what `pi --resume` lists.
+- **Drafts:** a draft's name stays in the window (nothing about a draft reaches main) until its Pi starts; then the window calls `renameSession` before the first `prompt`. The runner holds the name for the running, not-yet-saved session and saves it with the first turn. A named draft is kept when it is left.
+- **Remote:** new relay request `rename_session { sessionId, name }` (feature `rename_session` in `hello`). The relay sets `title`/`titleSource` in `meta.json`, appends a `renamed { title, at }` event (so every subscribed client, and later catch-up, sees it), sends the name to Pi, and logs only "session <id> renamed". `subscribe` also returns `titleSource`. Railyard applies `renamed` events to its cache and tells the window.
+- **Older relay or no connection:** the name is saved in the cache with `titlePending` and the window shows a quiet note beside the title ("Name saved on this computer only: the host's relay is an older version.", or "...the host gets it when Railyard reconnects."). After the next catch-up on a relay with the feature, it is sent and the note goes. While a name is pending here, a `renamed` event from another client doesn't replace it.
+
+**Decisions not in the request:**
+- Archived sessions can't be renamed (their title is plain text): they are read-only in the window, and a remote one connects nothing.
+- Renaming keeps the list order (`updatedAt` unchanged), as archiving does.
+- A rename that main refuses (for example, the cache can't be written) puts the old name back and shows the error as the session's notice.
+- Older Railyard clients skip `renamed` events (unknown types move the cursor and are otherwise ignored), so they keep showing the old name.
+
+**Execution record (Linux arm64):**
+- **Tests written first and seen failing:** `session-store.test.cjs` (three J tests), `relay.test.cjs` (protocol validation; a draft named on the relay, two clients, Pi named once, a stopped Pi named when it starts again), `local-server.test.cjs` (a named draft, a saved session renamed while Pi runs and while it doesn't, a relaunch, the IPC channel and the frame check), `hosts.test.cjs` (remote rename, a second registry catching up and seeing a live rename, an older relay, a disconnected host), and `tests/rename.spec.ts` (header and row, keyboard only, Esc, empty input, a named draft sent, a remote note and a live `renamed` event; all four fail on the old `src/local.tsx`). Fake Pi now writes `session_info` entries to its session file the way Pi does (held until the first message) and reads the last one back when it starts.
+- **Smoke steps:** `smoke.mjs` renames the shown session in the header and another in its row with the keyboard, checks the cache and Pi's session file, relaunches, and sends a message: the name stays and Pi gets it once. `smoke-remote.mjs` renames a remote session from its row, checks the relay's `meta.json`, its event log and `relay.log` (no name), then a second `HostRegistry` with its own cache catches up on the name, and its rename shows live in the app.
+- **Real Pi 1.10.0** (temporary `HOME` and `PI_CODING_AGENT_DIR`, provider variables removed, no prompt sent, through Railyard's own `PiRpc` and worker arguments): `set_session_name` works without a prompt and `get_state` returns it; an empty name is refused. With no conversation yet Pi writes no file (the name is written with the first message, as its code does). For a session with a conversation, the name is appended as a `session_info` entry, `SessionManager.list` (what `pi --resume` shows) lists it, and Pi started again for the session reports it in `get_state`.
