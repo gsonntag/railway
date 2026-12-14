@@ -58,6 +58,9 @@ async function launch(delay, extraEnv = {}) {
   await expect(page).toHaveTitle(productName);
   assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getTitle()), productName, 'the window title');
   await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
+  // The picker shows a saved session's model before Pi is ready; a message sent then stays in
+  // the composer. Wait for Pi, which can take a few seconds on a slower Mac.
+  await expect(page.getByLabel('Model')).toBeEnabled({ timeout: 30_000 });
   return page;
 }
 
