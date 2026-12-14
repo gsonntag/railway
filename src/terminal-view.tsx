@@ -40,7 +40,8 @@ type FixTarget = { hostId: string; hostLabel: string; fix: AssistFix; command?: 
 const entries = new Map<string, Entry>();
 const byTerminal = new Map<string, Entry>();
 // Output for a terminal whose open() reply has not arrived yet (bounded; dropped once its tab closes).
-const early = new EarlyOutput();
+type ExitEvent = Extract<TerminalEvent, { type: 'exit' }>;
+const early = new EarlyOutput<ExitEvent>();
 // C2: a tab whose terminal exited or that was closed is final. Its tab ID and its terminal ID
 // are remembered (bounded), so nothing (a re-render, a session switch, a reconnect, a list of
 // the host's terminals that raced the exit) ever opens or attaches a terminal for it again.
@@ -73,7 +74,7 @@ function subscribe() {
       if (event.type === 'data') {
         early.add(event.terminalId, event.data);
         terminals.ack(event.terminalId, event.data.length).catch(() => {});
-      }
+      } else if (event.type === 'exit') early.exit(event.terminalId, event);
       return;
     }
     if (event.type === 'data') receive(entry, event.data);
@@ -84,22 +85,24 @@ function subscribe() {
       if (entry.state !== 'open') { entry.state = 'open'; entry.message = ''; notify(); }
     } else if (event.type === 'disconnected') {
       entry.term.write(`\r\n\x1b[2m[Connection to the host lost. The shell keeps running there; its output comes back when ${PRODUCT_NAME} reconnects.]\x1b[0m\r\n`);
-    } else {
-      entry.state = 'exited';
-      entry.exitCode = event.exitCode;
-      remember(endedTerminals, event.terminalId);
-      remember(finishedTabs, entry.tabId);
-      byTerminal.delete(event.terminalId);
-      early.closed(event.terminalId);
-      if (exitOutcome(event, Boolean(entry.fix)) === 'close') {
-        notify();
-        ended(entry.tabId);
-        return;
-      }
-      entry.term.write(`\r\n\x1b[2m[Process exited${event.exitCode ? ` with code ${event.exitCode}` : ''}]\x1b[0m\r\n`);
-      notify();
-    }
+    } else exited(entry, event);
   });
+}
+
+function exited(entry: Entry, event: ExitEvent) {
+  entry.state = 'exited';
+  entry.exitCode = event.exitCode;
+  remember(endedTerminals, event.terminalId);
+  remember(finishedTabs, entry.tabId);
+  byTerminal.delete(event.terminalId);
+  early.closed(event.terminalId);
+  if (exitOutcome(event, Boolean(entry.fix)) === 'close') {
+    notify();
+    ended(entry.tabId);
+    return;
+  }
+  entry.term.write(`\r\n\x1b[2m[Process exited${event.exitCode ? ` with code ${event.exitCode}` : ''}]\x1b[0m\r\n`);
+  notify();
 }
 
 /** The tab's shell ended: its tab closes, or with nobody to close it, its terminal does. */
@@ -214,7 +217,10 @@ async function start(entry: Entry, sessionId: string) {
     entry.terminalId = terminalId;
     entry.state = 'open';
     byTerminal.set(terminalId, entry);
-    for (const data of early.take(terminalId)) entry.term.write(data);
+    const kept = early.claim(terminalId);
+    for (const data of kept.chunks) entry.term.write(data);
+    // The shell ended before the reply (it exited while starting): the tab ends now.
+    if (kept.exit) { exited(entry, kept.exit); return; }
   } catch (error) {
     entry.state = 'failed';
     entry.message = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, '') : 'The terminal could not start.';
