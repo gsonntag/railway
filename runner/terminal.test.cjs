@@ -465,3 +465,12 @@ for (const [name, makeBackend] of [['node-pty', () => undefined], ['relay backen
     assert.equal(service.size, 0);
   });
 }
+
+test('script backend: a host without ps is told so at once, before any shell starts', () => {
+  // Linux hosts without procps (minimal containers) have script and stty but no ps.
+  const backend = scriptBackend({ platform: 'linux', find: (name) => (name === 'ps' ? null : `/usr/bin/${name}`) });
+  const started = Date.now();
+  assert.throws(() => backend.spawn('/bin/sh', ['-l'], { cwd: tmpdir(), env: { PATH: '/nowhere' }, cols: 80, rows: 24 }),
+    /^Error: Terminals need the ps command on this host \(procps on Linux\)/u);
+  assert.ok(Date.now() - started < 1000);
+});
