@@ -260,6 +260,18 @@ When that work starts, it needs its own plan covering account and host enrollmen
 
 Implemented on branch `remote-hosts-impl`, based on `origin/remote-hosts` (89a02ff), December 2026. Client: Ubuntu 24.04.4 LTS arm64 (Oracle Cloud VM), Node 22.22.2, Electron 45.7.0, Xvfb. Local Pi was upgraded from 1.0.4 to 1.10.0 before work began. The baseline (`typecheck`, `test`, `test:browser`, `build`, `package`, `xvfb-run -a npm run test:app`) passed before any change.
 
+### Platforms
+
+Updated at the end of the final job ([`final-plan.md`](final-plan.md)).
+
+| Platform | Result | Who and how |
+| --- | --- | --- |
+| macOS arm64 | Passed as a client | The user, on a real Mac, branch `macos-fixes-mac` (up to `c309653`): unit and browser tests and the packaged app's smoke tests (local, and remote hosts through the fake `ssh`). With the fake `ssh` the relay ran on the Mac itself, so the relay unit tests (R2.6 with `lsof`) and the remote smoke (R5 to R7) ran on macOS |
+| Linux arm64 | Passed | Claude, on the development machine (Ubuntu 24.04.4 LTS arm64): the full gate (`typecheck`, `test`, `test:browser`, `package`, `xvfb-run -a npm run test:app`), real `ssh` to Docker sshd containers (R3, R4, R6), and real Pi 1.10.0 with Azure on a container (final-job item G). |
+| Linux x64 (Ubuntu packaged smoke under qemu) | Not run | The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root. |
+| macOS x64 (darwin-x64) | Not run | No Intel Mac. |
+| A real macOS machine as a remote host over sshd | Not run | No macOS sshd host available. |
+
 Every commit passed `npm run typecheck`, `npm test` and `npm run test:browser`. `npm run package && xvfb-run -a npm run test:app` passed before the R5, R6 and R7 commits, and again before the R8 commit.
 
 "Container" below means an Ubuntu 24.04.5 LTS aarch64 sshd container (`tests/real-ssh/Dockerfile`) running systemd and systemd-logind, with Node 22.22.2. It was reached with the system `ssh`, a throwaway key and a temporary `ssh_config`/`known_hosts`, over a private Docker network. Its `pi` is Railyard's fake Pi (reports 1.9.1), because no signed-in Pi was available on a test host. The user's SSH keys, `~/.ssh/config` and `known_hosts` were not touched.
@@ -275,9 +287,9 @@ Every commit passed `npm run typecheck`, `npm test` and `npm run test:browser`. 
 | R2.3 two clients, busy prompt rejected | Passed | `relay/relay.test.cjs` |
 | R2.4 killed daemon marks session interrupted | Passed | `relay/relay.test.cjs` |
 | R2.5 idle exit, not while working | Passed | `relay/relay.test.cjs` |
-| R2.6 insecure folder refused, no TCP port | Passed on Linux (`ss`) | `relay/relay.test.cjs`; the `lsof` path was not run (no macOS) |
-| R3.1 close SSH mid-turn, reconnect | Passed on container; **not run on macOS** (no macOS host available); **not run on a non-container Linux host** | `tests/real-ssh/background-check.cjs close`: daemon alive, 7 events replayed, last seq 12, session file complete. Detachment (new session, no tty, log fds) and log rotation also in `relay/background.test.cjs` |
-| R3.2 client sleep or network loss | Passed on container (network loss and a SIGSTOP'd client); not run on macOS | `background-check.cjs network` (Docker network disconnected mid-turn, 8 replayed, last seq 13) and `sleep` (client stopped 9 s, connection survived, last seq 12) |
+| R2.6 insecure folder refused, no TCP port | Passed on Linux (`ss`) and on macOS (`lsof`, the user's Mac) | `relay/relay.test.cjs` |
+| R3.1 close SSH mid-turn, reconnect | Passed on container; **not run on a real macOS host over sshd** (none available); **not run on a non-container Linux host** | `tests/real-ssh/background-check.cjs close`: daemon alive, 7 events replayed, last seq 12, session file complete. Detachment (new session, no tty, log fds) and log rotation also in `relay/background.test.cjs` |
+| R3.2 client sleep or network loss | Passed on container (network loss and a SIGSTOP'd client); not run on a real macOS host over sshd (none available) | `background-check.cjs network` (Docker network disconnected mid-turn, 8 replayed, last seq 13) and `sleep` (client stopped 9 s, connection survived, last seq 12) |
 | R3.3 `KillUserProcesses=yes`, no linger | Passed on container | `hello` reports `killUserProcesses: true, linger: false`, Railyard shows the `loginctl enable-linger` message, and the daemon dies at logout as expected. With linger on, the relay starts as `systemd-run --user` unit and survives logout; the close scenario passes |
 | R4.1 fresh host installs and is ready | Passed | `electron/ssh-host.test.cjs` (fake ssh); container |
 | R4.2 reconnect uploads nothing | Passed | Fake ssh; container |
@@ -289,10 +301,10 @@ Every commit passed `npm run typecheck`, `npm test` and `npm run test:browser`. 
 | R5.2 opening connects only that host | Passed | `electron/hosts.test.cjs` |
 | R5.3 transcript hash matches relay log after a drop | Passed | `electron/hosts.test.cjs` (ssh killed mid-turn) |
 | R5.4 local sessions unchanged | Passed, with one edit | `electron/smoke.mjs` passes; its expected bridge key list gained `hosts` and `openSession` (see deviations) |
-| R6.1 add host, remote folder, streamed reply | Passed | `electron/smoke-remote.mjs` (fake ssh, fake Pi); container with the packaged app (`tests/real-ssh/app-check.mjs`); not run on macOS |
-| R6.2 quit mid-turn, last seen working, catch up | Passed | Same two checks; not run on macOS |
+| R6.1 add host, remote folder, streamed reply | Passed | `electron/smoke-remote.mjs` (fake ssh, fake Pi); container with the packaged app (`tests/real-ssh/app-check.mjs`); the remote smoke also passed on the user's Mac; a real macOS host: not run |
+| R6.2 quit mid-turn, last seen working, catch up | Passed | Same two checks; the remote smoke also passed on the user's Mac; a real macOS host: not run |
 | R6.3 unreachable host shows cache, error, Retry | Passed | `electron/smoke-remote.mjs` |
-| R6.4 Stop ends a remote turn, relay reports stopped | Passed | Same two checks; not run on macOS |
+| R6.4 Stop ends a remote turn, relay reports stopped | Passed | Same two checks; the remote smoke also passed on the user's Mac; a real macOS host: not run |
 | R6.5 850 × 560 layout | Passed | `electron/smoke-remote.mjs`, screenshots at 1280 × 800 and 850 × 560 (not committed) |
 | R7.1 setting off: no connection | Passed | `electron/smoke-remote.mjs` (host with a working session and the setting off is not contacted); R5.1 tests |
 | R7.2 setting on and working: connect that host only, catch up unopened | Passed | `electron/smoke-remote.mjs`; `electron/hosts.test.cjs` |
@@ -305,12 +317,16 @@ Every commit passed `npm run typecheck`, `npm test` and `npm run test:browser`. 
 | --- | --- | --- | --- | --- |
 | Ubuntu 24.04.4 arm64, packaged app (Electron 45.7.0) | Ubuntu 24.04.5 LTS aarch64, container, `KillUserProcesses=no` | 22.22.2 | Fake Pi (1.9.1) | R3.1, R3.2, R4.1–R4.5, R6.1, R6.2, R6.4 |
 | Ubuntu 24.04.4 arm64 (relay client scripts) | Ubuntu 24.04.5 LTS aarch64, container, `KillUserProcesses=yes`, with and without linger | 22.22.2 | Fake Pi (1.9.1) | R3.3, R4.5 (linger message) |
+| Ubuntu 24.04.4 arm64 (`tests/real-ssh/real-pi-e2e.cjs`, later) | Ubuntu 24.04.5 LTS aarch64, fresh container, sshd and curl only | Railyard's v22.24.0 | Real Pi 1.10.0 (Railyard installed it), Azure | Real prompt replies through the relay (final-job item G) |
+| macOS arm64, the user's Mac (tests and packaged smoke) | The Mac itself, through the fake `ssh` | The Mac's Node.js | Fake Pi | R2 unit tests (R2.6 with `lsof`), R5 to R7 remote smoke |
+
+Not run as a host: a real macOS machine over sshd (none available), Linux x64, a non-container Linux host.
 
 ### Checks not run
 
-- Every macOS host check (R2.6 with `lsof`, R3.1, R3.2, R4 real, R6 manual): no macOS machine was reachable.
+- Every check against a real macOS machine as a host over sshd (R3.1, R3.2, R4 real, R6 manual): no macOS sshd host available. The relay did run on macOS on the user's Mac, through the fake `ssh` (R2.6 with `lsof`, the remote smoke).
 - A real, non-container Linux host: the container stood in, as the plan allows. A real Ubuntu host should repeat R3.1, R3.2 and R6 before release.
-- Real Pi on a remote host: the host Pi was the fake, so no real model request was made remotely. Locally, Pi 1.10.0 is installed, and the existing local checks use the fake Pi as before.
+- Real Pi on a remote host: not run in this plan's run (the host Pi was the fake). Run later (2026-12-14, `9b8edc9`): real Pi 1.10.0 with this computer's Azure setup answered real prompts on a fresh container ([`host-setup-plan.md`](host-setup-plan.md), *Real Pi end-to-end check*).
 - A real laptop sleep: R3.2 used a stopped ssh client process and a dropped network instead.
 
 ### Deviations and decisions

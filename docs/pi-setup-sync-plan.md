@@ -191,6 +191,18 @@ One commit per goal, S1 to S5, each passing `npm run typecheck`, `npm test` and 
 
 Implemented on branch `pi-setup-impl`, based on `remote-hosts-integration`, December 2026. One commit per goal, S1 to S4, then this documentation (S5).
 
+### Platforms
+
+Updated at the end of the final job ([`final-plan.md`](final-plan.md)).
+
+| Platform | Result | Who and how |
+| --- | --- | --- |
+| macOS arm64 | Passed up to `c309653` | The user, on a real Mac, branch `macos-fixes-mac` (up to `c309653`): unit and browser tests and the packaged app's smoke tests (local, and remote hosts through the fake `ssh`), including S4 in the remote smoke. The final fixes (`3510218`, `9860f77`) came later and were not run on a Mac |
+| Linux arm64 | Passed | Claude, on the development machine (Ubuntu 24.04.4 LTS arm64): the full gate (`typecheck`, `test`, `test:browser`, `package`, `xvfb-run -a npm run test:app`), real `ssh` to Docker sshd containers, and the real Azure copy with a real prompt (S3.2). |
+| Linux x64 (Ubuntu packaged smoke under qemu) | Not run | The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root. |
+| macOS x64 (darwin-x64) | Not run | No Intel Mac. |
+| A real macOS machine as a remote host over sshd | Not run | No macOS sshd host available. |
+
 ### Environment
 
 - Client: Ubuntu 24.04.4 LTS arm64, Node 22.22.2.
@@ -302,9 +314,9 @@ Plausible findings that were not fixed: none besides the base URL one above.
 
 ### Final fixes
 
-- **A copy is applied all at once** (Fix: apply a Pi setup copy all at once, rolling back on failure). A failure part-way used to leave `models.json` written without `auth.json` or `settings.json`. Now every changed file is merged and checked first (`models.json` with `pi --list-models`), with the `auth.json` and `settings.json` locks held until the end. Each is written to its own 0600 temporary file, every existing one is backed up, and then they are renamed into place together. If a rename fails, the files already renamed are put back from their backups (a file that didn't exist is removed), temporary files and this copy's backups are removed, and the folder is as before. If a file can't be put back, its backup is kept and the error names it. `models.json` has no lock, so if it changed while Railyard waited for the other locks, the copy stops without changing anything. Tested with a rename that fails on the 2nd and on the 3rd file.
+- **A copy is applied all at once** (`3510218`, Fix: apply a Pi setup copy all at once, rolling back on failure). A failure part-way used to leave `models.json` written without `auth.json` or `settings.json`. Now every changed file is merged and checked first (`models.json` with `pi --list-models`), with the `auth.json` and `settings.json` locks held until the end. Each is written to its own 0600 temporary file, every existing one is backed up, and then they are renamed into place together. If a rename fails, the files already renamed are put back from their backups (a file that didn't exist is removed), temporary files and this copy's backups are removed, and the folder is as before. If a file can't be put back, its backup is kept and the error names it. `models.json` has no lock, so if it changed while Railyard waited for the other locks, the copy stops without changing anything. Tested with a rename that fails on the 2nd and on the 3rd file.
 
-- **A provider's key and its models are compared and copied separately** (Fix: compare a provider's key and models separately in the Pi setup copy). The real case: Azure had the same key on both machines, but this computer's `models.json` defined 7 custom Azure models (`grok-4.7`, `kimi-k3.1-pro`, `gpt-6.2-astra`, …) and `dev` had no `models.json`. The whole provider counted as different, started unchecked as "Replace dev's azure key", and the models never came across; the copied selection then named `grok-4.7`, which Pi on `dev` doesn't know, so the picker showed 2 models. Now:
+- **A provider's key and its models are compared and copied separately** (`9860f77`, Fix: compare a provider's key and models separately in the Pi setup copy). The real case: Azure had the same key on both machines, but this computer's `models.json` defined 7 custom Azure models (`grok-4.7`, `kimi-k3.1-pro`, `gpt-6.2-astra`, …) and `dev` had no `models.json`. The whole provider counted as different, started unchecked as "Replace dev's azure key", and the models never came across; the copied selection then named `grok-4.7`, which Pi on `dev` doesn't know, so the picker showed 2 models. Now:
   - **Parts.** A provider has up to three parts, each its own row: its **key** (the effective key: `auth.json`, else a `models.json` `apiKey`, else a built-in provider's environment variable), its **models** (its `models.json` entry without `apiKey`), and a **base URL** that only an environment variable sets. A part missing on the destination is checked ("azure: add 7 models", "azure: API key", "azure: base URL from AZURE_OPENAI_BASE_URL"); one that differs is unchecked ("Replace dev's azure models", "Replace dev's azure key"); one that is the same has no checkbox. Unchecking a part drops only that part. The summary (version 2) fingerprints each part with the per-comparison nonce: `key`, `definition` and `baseUrl`. The definition is fingerprinted with its effective base URL, so a destination whose `baseUrl` came from this machine's variable matches.
   - **Where a key goes.** A copied key is always written to the destination's `auth.json` as an `api_key` entry, where Pi reads it before `models.json`. So a `models.json` `apiKey` travels as an `auth.json` key, and the definition never carries a key. The destination's key is compared as its `auth.json` entry, else its `models.json` `apiKey`. Replacing a definition overwrites the fields that come in and keeps the destination's own `apiKey`. A key part never replaces a destination's account sign-in: that row has no checkbox.
   - **Keys from environment variables.** A built-in provider's key variable (Pi 1.10.0's list in `pi-ai` `dist/env-api-keys.js`; Anthropic only `ANTHROPIC_API_KEY`, no AWS or Google ADC credentials), and a template key (`$NAME`, `${NAME}`) whose variables are all set, count as that machine's key. The environment is main's `process.env` for this computer, and the relay's resolved login-shell environment (`relay/shell-env.cjs`, as the daemon uses) for a host; `pi-setup summary` and `export` resolve it once per call. The value is fingerprinted like any key; it travels only in the export and the apply payload over ssh stdin. A value is written escaped (`$` as `$$`, a leading `!` as `$!`) so Pi reads it back as the same literal. A template whose variable isn't set is still shown as "Key from X. Set it on dev."
@@ -317,7 +329,8 @@ Plausible findings that were not fixed: none besides the base URL one above.
 
 ### Not run
 
-- A macOS host. No macOS machine was reachable.
+- A real macOS machine as a host over sshd. None was available. (The fake-ssh tests and the remote smoke, S3 and S4, ran on the user's Mac up to `c309653`.)
+- Linux x64 and macOS x64: see Platforms.
 - A `ps` capture during a copy. The payload travels on the ssh command's stdin by design, and the fake ssh's argument log showed no secret.
 
 ### Open problems

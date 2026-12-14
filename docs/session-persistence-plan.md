@@ -217,7 +217,19 @@ Run `npm run package && npm run test:app` before commits 4 and 5, and on Ubuntu 
 
 ## Execution record
 
-**Platform:** Ubuntu 24.04.4 LTS, arm64 (aarch64), headless with `xvfb-run -a`. Node.js 22.22.2, Electron 45.7.0. macOS and Ubuntu x64 were not available, so nothing below was run on them.
+**Platform:** Ubuntu 24.04.4 LTS, arm64 (aarch64), headless with `xvfb-run -a`. Node.js 22.22.2, Electron 45.7.0. macOS and Ubuntu x64 were not available for this run. macOS arm64 was checked later on the user's Mac (*macOS verification and review fixes*); Ubuntu x64 has still not been run (see Platforms).
+
+### Platforms
+
+Updated at the end of the final job ([`final-plan.md`](final-plan.md)).
+
+| Platform | Result | Who and how |
+| --- | --- | --- |
+| macOS arm64 | Passed | The user, on a real Mac: G1 to G5 and the review fixes (*macOS verification and review fixes* below, real Pi for G1.3); later every suite again on `macos-fixes-mac` (up to `c309653`). J came later and was not run on a Mac |
+| Linux arm64 | Passed | Claude, on the development machine (Ubuntu 24.04.4 LTS arm64): the full gate (`typecheck`, `test`, `test:browser`, `package`, `xvfb-run -a npm run test:app`), and real Pi through Railyard's `PiRpc` (G1, J). |
+| Linux x64 (Ubuntu packaged smoke under qemu) | Not run | The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root. |
+| macOS x64 (darwin-x64) | Not run | No Intel Mac. |
+| A real macOS machine as a remote host over sshd | Not run | No macOS sshd host available. |
 
 **Pi:** the installed Pi CLI is **1.0.4** (`@earendil-works/pi-coding-agent`). That is below Railyard's minimum of 1.9.1, so the app reports it as unsupported and won't start sessions with it. The real-Pi checks therefore drove Pi through Railyard's own `PiRpc` class from `electron/local-server.cjs`, using the exact argument lists the app uses (`CATALOG_ARGS` and `workerArgs(id)`), not through the app UI. The plan cites Pi 1.9.1's docs; the bundled 1.0.4 `sessions.md`, `cli.md` and `rpc-commands.md` document the same `--session-id`, `--no-session`, `set_session_name`, `get_state` and `get_messages` behavior that was used.
 
@@ -232,7 +244,7 @@ Run `npm run package && npm run test:app` before commits 4 and 5, and on Ubuntu 
 | G1 | 1. Worker args have `--session-id`, not `--no-session`; catalog the reverse | `local-server.test.cjs`: "saves session workers in Pi's session store…" (fake Pi argument log) | Passed |
 | G1 | (verification) Same `--session-id` after restarting the server | `local-server.test.cjs`: "a new server reopens the same Pi session…" | Passed |
 | G1 | 2. Session file named with the ID; `pi --resume` lists it with the Railyard title | Real Pi, throwaway folder in `/tmp`, `openai-codex/gpt-6-luna`, thinking `off`, one request (reply "OK"). File `~/.pi/agent/sessions/--tmp-railyard-realpi-AskZ--/<timestamp>_<session id>.jsonl` existed. `pi --resume` in that folder (captured with `script`) listed "Remember the code word PELICAN-42. Reply wit", the Railyard title rule's 44 characters | Passed |
-| G1 | 3. Restart with the same ID and folder resumes the conversation | Real Pi: a new process with the same `--session-id` and folder opened the same file, with `messageCount` 3, and `get_messages` returned the earlier exchange. **The follow-up question was not sent**, because the brief allowed one cheap request. The fake-Pi smoke test (G4.2) covers the Railyard side | Partly passed: context reload confirmed, model follow-up not run |
+| G1 | 3. Restart with the same ID and folder resumes the conversation | Real Pi: a new process with the same `--session-id` and folder opened the same file, with `messageCount` 3, and `get_messages` returned the earlier exchange. **The follow-up question was not sent**, because the brief allowed one cheap request. The fake-Pi smoke test (G4.2) covers the Railyard side | Partly passed here: context reload confirmed, model follow-up not run. Passed later on the user's Mac through the packaged app (below) |
 | G1 | 4. Catalog creates no session file | Real Pi: listed every file under `~/.pi/agent/sessions` before and after a catalog-only launch in `$HOME`. Identical | Passed |
 | G2 | 1. Record and transcript survive a new store | `session-store.test.cjs`: "a record and transcript survive…" (plus "keeps unknown fields…") | Passed |
 | G2 | 2. Abandoned mid-turn → `interrupted` / `stopped` | `session-store.test.cjs`: "a session abandoned mid-turn…" (plus "a clean close writes working sessions as interrupted") | Passed |
@@ -243,19 +255,19 @@ Run `npm run package && npm run test:app` before commits 4 and 5, and on Ubuntu 
 | G3 | 2. Prompt + settle → `idle`, one `done` turn with the streamed text | `local-server.test.cjs`: "a settled prompt leaves an idle session…" (plus "a session that never had a message accepted is not saved") | Passed |
 | G3 | 3. Failed → `failed`; stopped → `stopped` | `local-server.test.cjs`: "failed and stopped turns leave the matching session state" | Passed |
 | G3 | 4. Closing the server mid-turn → `interrupted` | `local-server.test.cjs`: "closing the server mid-turn…" (plus "closing all windows interrupts running sessions…") | Passed |
-| G4 | 1. Quit, relaunch, session listed and its transcript shown | `electron/smoke.mjs`, packaged app, fake Pi, temporary `--user-data-dir` | Passed (Linux arm64) |
-| G4 | 2. Follow-up answered by the same Pi session | `smoke.mjs`: the fake Pi argument log shows two starts with the same `--session-id` and folder across launches, and the follow-up was written in the original project | Passed (Linux arm64) |
-| G4 | 3. Quit while streaming → interrupted notice, partial text kept | `smoke.mjs`: `RAILYARD_FAKE_DELAY_MS=10000`, quit with `app.quit()` before the turn settles. Relaunch shows the notice, the partial reply and "Stopped". The notice clears on the next send | Passed (Linux arm64) |
-| G4 | 4. No cache folder → launch looks as before | `smoke.mjs`: no `sessions/` folder exists, one "New session" row, "Choose a project", no notice, plus the existing 1280 × 800 and 850 × 560 checks | Passed (Linux arm64) |
-| G4 | 5. Fits at 850 × 560 with a long list | `smoke.mjs`: 23 sessions, the sidebar list scrolls inside itself, page width is 850, the sidebar footer, notice and Send button are in view. Screenshot: `review/saved-sessions-850x560-linux.png` | Passed (Linux arm64) |
+| G4 | 1. Quit, relaunch, session listed and its transcript shown | `electron/smoke.mjs`, packaged app, fake Pi, temporary `--user-data-dir` | Passed (Linux arm64; later macOS arm64) |
+| G4 | 2. Follow-up answered by the same Pi session | `smoke.mjs`: the fake Pi argument log shows two starts with the same `--session-id` and folder across launches, and the follow-up was written in the original project | Passed (Linux arm64; later macOS arm64) |
+| G4 | 3. Quit while streaming → interrupted notice, partial text kept | `smoke.mjs`: `RAILYARD_FAKE_DELAY_MS=10000`, quit with `app.quit()` before the turn settles. Relaunch shows the notice, the partial reply and "Stopped". The notice clears on the next send | Passed (Linux arm64; later macOS arm64) |
+| G4 | 4. No cache folder → launch looks as before | `smoke.mjs`: no `sessions/` folder exists, one "New session" row, "Choose a project", no notice, plus the existing 1280 × 800 and 850 × 560 checks | Passed (Linux arm64; later macOS arm64) |
+| G4 | 5. Fits at 850 × 560 with a long list | `smoke.mjs`: 23 sessions, the sidebar list scrolls inside itself, page width is 850, the sidebar footer, notice and Send button are in view. Screenshot: `review/saved-sessions-850x560-linux.png` | Passed (Linux arm64; later macOS arm64) |
 | G4 | Browser preview stays a mock | `npm run test:browser` | Passed |
 | G5 | No document says sessions are in-memory only; both locations named exactly | Searched for `in-memory`, `in memory`, `not save`, `does not save`, `--no-session`. Every remaining match is accurate: the plan's own text, the superseded line in `implementation-plan.md`, "queued messages and unsent drafts are not saved", the catalog's `--no-session`, and test names. Electron's Linux user data path was read from the packaged app (`~/.config` + `Railyard`) | Passed |
 
 ### Not run
 
-- **macOS:** no macOS machine, so the packaged smoke test and every check above were not run there. The macOS data-folder path in the README follows Electron's convention and was not observed.
-- **Ubuntu x64:** this machine is arm64. The Linux checks ran on arm64 only.
-- **G1.3 follow-up answer with real Pi:** not sent, to stay within one cheap real request. Pi did reload the earlier exchange from the same session file.
+- **macOS:** not run in this run. Run later on the user's Mac, including the data-folder path: see *macOS verification and review fixes*.
+- **Ubuntu x64:** not run. The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root.
+- **G1.3 follow-up answer with real Pi:** not sent in this run, to stay within one cheap real request. It passed later on the Mac (below).
 - **Real Pi through the Railyard app:** not possible with Pi 1.0.4, because the app rejects versions below 1.9.1. The real-Pi checks used Railyard's `PiRpc` and argument lists directly.
 - Two earlier real requests (`openai-codex/gpt-5.3-codex-spark` and `openai-codex/gpt-5.5`) were rejected by the provider ("not supported when using Codex with a ChatGPT account") before any completion. The session folders those attempts and the successful check created were deleted afterward. `~/.pi/agent/sessions` was confirmed to match its pre-check file listing.
 
@@ -299,7 +311,7 @@ Run on macOS (Darwin 27.0.0) arm64, Node.js 26.10.0, Pi **1.9.1**, after an inde
   - Pi's session file is `~/.pi/agent/sessions/--private-tmp-…-g13-project--/<timestamp>_<session id>.jsonl`, with the same ID as the Railyard cache entry (state `idle`).
 - **macOS data folder:** the app's default user data folder on macOS was observed as `~/Library/Application Support/Railyard` (the running app's `--user-data-dir`), which matches the README.
 
-**Still not run:** Ubuntu x64.
+**Still not run:** Ubuntu x64 (no x64 machine, qemu or amd64 binfmt on the development machine; installing them needs root) and macOS x64 (no Intel Mac).
 
 ## J: Rename sessions by hand
 
@@ -320,7 +332,8 @@ A session's title came only from its first message. J lets the user name it in p
 - A rename that main refuses (for example, the cache can't be written) puts the old name back and shows the error as the session's notice.
 - Older Railyard clients skip `renamed` events (unknown types move the cursor and are otherwise ignored), so they keep showing the old name.
 
-**Execution record (Linux arm64):**
+**Execution record (Linux arm64 only; J came after the user's Mac run and was not run on macOS):**
 - **Tests written first and seen failing:** `session-store.test.cjs` (three J tests), `relay.test.cjs` (protocol validation; a draft named on the relay, two clients, Pi named once, a stopped Pi named when it starts again), `local-server.test.cjs` (a named draft, a saved session renamed while Pi runs and while it doesn't, a relaunch, the IPC channel and the frame check), `hosts.test.cjs` (remote rename, a second registry catching up and seeing a live rename, an older relay, a disconnected host), and `tests/rename.spec.ts` (header and row, keyboard only, Esc, empty input, a named draft sent, a remote note and a live `renamed` event; all four fail on the old `src/local.tsx`). Fake Pi now writes `session_info` entries to its session file the way Pi does (held until the first message) and reads the last one back when it starts.
 - **Smoke steps:** `smoke.mjs` renames the shown session in the header and another in its row with the keyboard, checks the cache and Pi's session file, relaunches, and sends a message: the name stays and Pi gets it once. `smoke-remote.mjs` renames a remote session from its row, checks the relay's `meta.json`, its event log and `relay.log` (no name), then a second `HostRegistry` with its own cache catches up on the name, and its rename shows live in the app.
 - **Real Pi 1.10.0** (temporary `HOME` and `PI_CODING_AGENT_DIR`, provider variables removed, no prompt sent, through Railyard's own `PiRpc` and worker arguments): `set_session_name` works without a prompt and `get_state` returns it; an empty name is refused. With no conversation yet Pi writes no file (the name is written with the first message, as its code does). For a session with a conversation, the name is appended as a `session_info` entry, `SessionManager.list` (what `pi --resume` shows) lists it, and Pi started again for the session reports it in `get_state`.
+- **Result (commit `985b4a1`):** passed: header and row, local and remote, a relaunch, the first message never replaces a manual name, Pi's session file gets the name, Esc and an empty name keep the old one, keyboard only. Not run: macOS (J came after the user's Mac run), Linux x64 and macOS x64 (see Platforms).

@@ -43,3 +43,34 @@ Add `archivedAt` to the session cache (an additive field, with no version bump; 
 8. The row button, header action and shortcut work with the keyboard alone and have accessible names. The layout is checked at 850×560 with 30 archived sessions.
 
 **Verification:** unit tests for the cache field and the IPC, browser tests for the UI, and steps in `electron/smoke.mjs` (local: archive, relaunch, unarchive, send) and `electron/smoke-remote.mjs` (an archived remote "working" session and auto-reconnect). One commit, passing `typecheck`, `test`, `test:browser`, `package` and `test:app` (`xvfb-run -a` on Linux).
+
+## Execution record
+
+A1 was built in one commit, `9195935`, on `session-archive-impl`, and is part of `macos-fixes-mac`. Decisions beyond the plan are in its commit message: only saved sessions can be archived; opening an archived session doesn't connect its host and hides the side panel; remote terminals are closed only on a connected host; <kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> toggles.
+
+### Platforms
+
+Updated at the end of the final job ([`final-plan.md`](final-plan.md)).
+
+| Platform | Result | Who and how |
+| --- | --- | --- |
+| macOS arm64 | Passed | The user, on a real Mac, branch `macos-fixes-mac` (up to `c309653`): unit and browser tests and the packaged app's smoke tests (local, and remote hosts through the fake `ssh`); screenshot `review/archive-850x560-darwin.png`. |
+| Linux arm64 | Passed | Claude, on the development machine (Ubuntu 24.04.4 LTS arm64): the full gate (`typecheck`, `test`, `test:browser`, `package`, `xvfb-run -a npm run test:app`). |
+| Linux x64 (Ubuntu packaged smoke under qemu) | Not run | The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root. |
+| macOS x64 (darwin-x64) | Not run | No Intel Mac. |
+| A real macOS machine as a remote host over sshd | Not run | No macOS sshd host available. |
+
+### Results
+
+| Criterion | Result | How |
+| --- | --- | --- |
+| A1.1 Archive and Unarchive, both kept after a relaunch | Passed | `tests/archive.spec.ts`; `session-store.test.cjs` (A1); packaged smoke (still archived after a relaunch, unarchive) |
+| A1.2 Pi's session file, the cached transcript and the relay log unchanged | Passed | `local-server.test.cjs` (A1); packaged smoke, local (Pi's session file and cached transcript) and remote (relay log and cached transcript) |
+| A1.3 A working session: Stop and archive after one confirmation; Cancel changes nothing | Passed | `tests/archive.spec.ts`; packaged smoke |
+| A1.4 Undo within 8 seconds | Passed | `tests/archive.spec.ts` |
+| A1.5 Sending unarchives, then runs the message | Passed | `tests/archive.spec.ts`; packaged smoke |
+| A1.6 An archived remote "working" session doesn't reconnect at launch; unarchiving does | Passed | `hosts.test.cjs` (A1); remote packaged smoke |
+| A1.7 Archiving closes the session's terminals (asking first), and the relay then goes idle | Passed | `tests/archive.spec.ts`; `remote-terminals.test.cjs` (A1); packaged smoke, local and remote |
+| A1.8 Keyboard only, accessible names, 850×560 with 30 archived | Passed | `tests/archive.spec.ts` |
+
+Not run: Linux x64, macOS x64 and a real macOS host (see Platforms). Archiving remote sessions was checked with the fake `ssh` only, not on a real host.

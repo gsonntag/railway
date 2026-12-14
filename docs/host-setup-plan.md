@@ -184,6 +184,18 @@ Do the following:
 
 Built goal by goal on `host-setup-impl`, one commit per goal (H0 first; H6 in two parts, code then documentation and real checks). The subsections below record the environment, every acceptance criterion's result, the real checks, and the decisions this plan didn't cover.
 
+### Platforms
+
+Updated at the end of the final job ([`final-plan.md`](final-plan.md)).
+
+| Platform | Result | Who and how |
+| --- | --- | --- |
+| macOS arm64 | Passed | The user, on a real Mac, branch `macos-fixes-mac` (up to `c309653`): unit and browser tests and the packaged app's smoke tests (local, and remote hosts through the fake `ssh`), including the fake-ssh host tests (H1 to H6); the symlinked-home fix `34d6488` was found there |
+| Linux arm64 | Passed | Claude, on the development machine (Ubuntu 24.04.4 LTS arm64): the full gate (`typecheck`, `test`, `test:browser`, `package`, `xvfb-run -a npm run test:app`), real `ssh` to Docker sshd containers, and real Pi 1.10.0 with Azure (below). |
+| Linux x64 (Ubuntu packaged smoke under qemu) | Not run | The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root. |
+| macOS x64 (darwin-x64) | Not run | No Intel Mac. |
+| A real macOS machine as a remote host over sshd | Not run | No macOS sshd host available. |
+
 ### Environment
 
 - **This computer:** Ubuntu 24.04.4 LTS aarch64 (Oracle Cloud VM, 4 cores), Node.js v22.22.2, Electron 45.7.0, OpenSSH 9.6p1, Docker 29.4.2, Xvfb for the packaged app. Local Pi 1.10.0 (npm global).
@@ -219,7 +231,7 @@ Built goal by goal on `host-setup-impl`, one commit per goal (H0 first; H6 in tw
 | H3.5 `~/.pi` never deleted or rewritten | Passed | Fake ssh hashes. Real: `railyard-fresh1`, `~/.pi` hashed before and right after the Pi step. |
 | H4.1 Unknown key: right fingerprint; accept adds it and connects; decline writes nothing | Passed | `electron/host-fixes.test.cjs`, packaged smoke. Real: `railyard-fresh1` and `railyard-fresh2`, fingerprints equal to `ssh-keygen -lf` of the host's key files, temporary `known_hosts`. |
 | H4.2 A changed key is never accepted; only `ssh-keygen -R` is offered | Passed | `electron/host-fixes.test.cjs`. Real: `railyard-fresh1`, temporary `known_hosts` stayed byte-identical. |
-| H4.3 Linger enabled; a refusal falls back to the `sudo` command | Passed | Fake ssh. Real: `railyard-host3` enabled with polkitd; `railyard-host1` refused, and the `sudo` command (run as root in the container) worked. |
+| H4.3 Linger enabled; a refusal falls back to the `sudo` command | Passed | Fake ssh. Real: `railyard-host3` enabled with polkitd; `railyard-host1` refused, and the `sudo` command (run as root in the container) worked. Later (2026-12-14) the assisted `sudo loginctl enable-linger` ran for real in a terminal on `railyard-linger1` and the host connected (*Assisted terminals for real*). |
 | H4.4 Pi not signed in → Connected after the Pi setup copy only | Passed | `electron/host-fixes.test.cjs`, packaged smoke. Real: `railyard-fresh2` in the end-to-end run, with a marker key. |
 | H5.1 Refused key → `ssh-copy-id`, then the host connects | Passed | `electron/host-assist.test.cjs` (real node-pty, fake `ssh-copy-id`), `tests/host-assist.spec.ts`, packaged smoke. Real: password-only user `pwuser` on `railyard-fresh1`. |
 | H5.2 Commands built from validated values, shown exactly as run | Passed | `electron/host-assist.test.cjs` feeds every shown line through `sh` and gets the same array; hostile values are refused. |
@@ -227,7 +239,7 @@ Built goal by goal on `host-setup-impl`, one commit per goal (H0 first; H6 in tw
 | H6.1 Each explain-only case has its own message | Passed | `electron/host-maintenance.test.cjs`, fake ssh (disk space, unsupported OS and CPU, musl, foreign relay folder, relay that won't start with its log lines). Real: Alpine container, `unsupported_musl`. |
 | H6.2 Removal stops the relay, deletes `~/.railyard`, keeps `~/.pi`; adding again starts from scratch | Passed | `electron/host-maintenance.test.cjs`, `tests/host-maintenance.spec.ts`, packaged smoke. Real: `railyard-fresh2` in the end-to-end run. |
 | H6.3 Fresh Ubuntu → Connected with only the host-key accept and the Pi setup copy; a real prompt gets a reply | Passed | Real: `railyard-fresh2`, `tests/real-ssh/host-setup-e2e.cjs` (below, marker key). Real prompt (2026-12-14): `railyard-realpi1`, `tests/real-ssh/real-pi-e2e.cjs` with this computer's real Azure setup, `azure/gpt-6.2-sol` replied (see [Real Pi end-to-end check](#real-pi-end-to-end-check)). |
-| H6.4 The same on a macOS host | Not run | No macOS host was reachable. |
+| H6.4 The same on a macOS host | Not run | No macOS sshd host available. The fake-ssh host tests ran on the user's Mac, where the relay runs on macOS. |
 
 ### Real end-to-end check (H6.3)
 
@@ -341,7 +353,7 @@ Confirmed from Pi's own package and installer, not guessed. Sources: the Pi 1.9.
 
 **Tests:** fake hosts `password-only*` (refuses keys until the fake `ssh-copy-id`, which asks for a password without echo, adds `~/.ssh/authorized_keys`) and `twofactor*`; fake `ssh-add` (`RAILYARD_FAKE_SSH_AGENT`). `electron/host-assist.test.cjs` runs the real `TerminalService` (node-pty) with the fake ssh-copy-id: the test types the password through `terminals:input`, the host then connects, and host setup's calls on the service are exactly one `open`. `tests/host-assist.spec.ts` covers the buttons and the tab; `electron/smoke-remote.mjs` does the same in the packaged app.
 
-**Real check** (`node tests/real-ssh/assist-check.cjs railyard-fresh1 172.29.0.20`): a new user `pwuser` with a random password and no authorized key, and an sshd drop-in allowing passwords for that user only. With a temporary HOME, key pair, ssh config and known_hosts on this computer and no agent: the checks stopped at sign-in (`Permission denied (publickey,password)`), offering `ssh-copy-id -F <temp config> pw-fresh1`. The handler opened the real `ssh-copy-id` in a node-pty terminal; the check script, playing the user, typed the password at its prompt; it exited 0 and the key was in `~pwuser/.ssh/authorized_keys`. Setup then ran again by itself: sign-in passed, Railyard's Node.js and Pi were installed and the relay started, ending at Pi's sign-in step (`pi_no_models`, a fresh Pi). `~/.ssh` on this computer had the same hashes before and after; the user and the drop-in were removed afterwards. Not run for real: `sudo` linger, `pi auth login` and git installs in a terminal (their commands are unit-tested, and the terminal path is the same).
+**Real check** (`node tests/real-ssh/assist-check.cjs railyard-fresh1 172.29.0.20`): a new user `pwuser` with a random password and no authorized key, and an sshd drop-in allowing passwords for that user only. With a temporary HOME, key pair, ssh config and known_hosts on this computer and no agent: the checks stopped at sign-in (`Permission denied (publickey,password)`), offering `ssh-copy-id -F <temp config> pw-fresh1`. The handler opened the real `ssh-copy-id` in a node-pty terminal; the check script, playing the user, typed the password at its prompt; it exited 0 and the key was in `~pwuser/.ssh/authorized_keys`. Setup then ran again by itself: sign-in passed, Railyard's Node.js and Pi were installed and the relay started, ending at Pi's sign-in step (`pi_no_models`, a fresh Pi). `~/.ssh` on this computer had the same hashes before and after; the user and the drop-in were removed afterwards. Not run for real in this check: `sudo` linger, `pi auth login` and git installs in a terminal (their commands are unit-tested, and the terminal path is the same). `sudo` linger and `pi auth login` (opened, then cancelled) were run for real later: see *Assisted terminals for real*. The git install was not.
 
 ### Deviations and decisions
 
@@ -436,7 +448,9 @@ Reported by the review as plausible and **not fixed**:
 
 ### Not run
 
-- **macOS as a host (H6.4).** None was reachable.
+- **macOS as a host (H6.4).** No macOS sshd host available.
+- **Linux x64, as a client or a host.** The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root.
+- **macOS x64.** No Intel Mac.
 - **The real `dev` host.** Its two cases (Node.js v18 first on PATH with nvm's v22, and Azure settings below the `.bashrc` guard) were rebuilt as fake hosts, and the `.bashrc` case also on `railyard-fresh2`.
 - **Assisted git install in a real terminal.** Its command is unit-tested and the terminal path is the one `ssh-copy-id`, `sudo loginctl` and `pi auth login` used for real. `pi auth login` was opened and cancelled, not completed (no sign-in was made).
 - **The assisted sign-in at `pi_no_models`.** A fresh real Pi stops there, not at `pi_signin`, so the app offers only *Copy Pi setup*; see Open problems.
