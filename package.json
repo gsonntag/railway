@@ -8,27 +8,41 @@
   "engines": { "node": ">=22.13.0" },
   "scripts": {
     "dev": "vite --host 127.0.0.1",
+    "desktop": "npm run build && electron .",
+    "postinstall": "node scripts/fix-spawn-helper.cjs",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/state.test.ts",
+    "test": "npm run test:server && tsx --test tests/state.test.ts tests/terminal-early.test.ts tests/terminal-exit.test.ts tests/session-name.test.ts tests/product-name.test.ts tests/slash-commands.test.ts",
+    "test:server": "node --test scripts/fix-spawn-helper.test.cjs scripts/build-relay.test.cjs runner/pi-runner.test.cjs runner/pi-setup.test.cjs relay/relay.test.cjs relay/background.test.cjs electron/ssh-host.test.cjs electron/host-setup.test.cjs electron/host-node.test.cjs electron/host-pi.test.cjs electron/host-fixes.test.cjs electron/host-assist.test.cjs electron/host-maintenance.test.cjs relay/shell-env.test.cjs electron/hosts.test.cjs electron/pi-setup-copy.test.cjs electron/local-server.test.cjs electron/session-store.test.cjs electron/forge-allowlist.test.cjs electron/terminal-handlers.test.cjs electron/navigation-guard.test.cjs electron/git-handlers.test.cjs runner/terminal.test.cjs runner/git.test.cjs runner/commit-message.test.cjs relay/side-panel.test.cjs electron/remote-terminals.test.cjs tests/fixture-cleanup.test.cjs",
     "test:browser": "playwright test",
-    "build": "vite build",
-    "package": "npm run build && electron-forge package --platform=darwin",
-    "test:app": "node electron/smoke.mjs"
+    "build": "npm run build:relay && vite build",
+    "build:relay": "node scripts/build-relay.cjs",
+    "package": "npm run build && electron-forge package",
+    "test:app": "node electron/smoke.mjs && node electron/smoke-remote.mjs"
   },
   "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
     "lucide-react": "^0.577.0",
+    "node-pty": "1.1.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
   "devDependencies": {
     "@electron-forge/cli": "8.0.1",
-    "electron": "45.7.0",
+    "@electron/rebuild": "4.2.1",
     "@playwright/test": "^1.58.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
+    "electron": "45.7.0",
     "tsx": "^4.21.0",
     "typescript": "~5.9.0",
     "vite": "^8.0.0"
+  },
+  "allowScripts": {
+    "electron@45.7.0": true,
+    "esbuild@0.28.2": true,
+    "node-pty@1.1.0": true,
+    "fsevents@2.3.3": true
   }
 }

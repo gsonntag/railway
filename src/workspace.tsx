@@ -3,6 +3,8 @@ import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState }
 import type { Dispatch, FormEvent } from 'react';
 import { activeTurn, efforts, folderLabel, groupSessions, initialWorkspace, models, primary, reducer, runners } from './state';
 import type { Action, RunnerId, Session, Workspace } from './state';
+import { LocalApp } from './local';
+import { PRODUCT_NAME } from './product';
 
 const MIN_SIDEBAR = 188;
 // Leave time to try the queue controls before the simulated turn completes.
@@ -18,6 +20,10 @@ function RailyardMark() {
 }
 
 export function App() {
+  return window.railyard ? <LocalApp /> : <PreviewApp />;
+}
+
+function PreviewApp() {
   const [workspace, dispatch] = useReducer(reducer, undefined, initialWorkspace);
   const session = workspace.sessions.find(({ id }) => id === workspace.selectedId)!;
   const [sidebar, setSidebar] = useState(() => clampSidebar(240));
@@ -123,7 +129,7 @@ export function App() {
             </div>
           </li>)}</ol>
         </div>}
-        <textarea ref={message} aria-label="Message" placeholder="Message Railyard…" value={session.draft} rows={2}
+        <textarea ref={message} aria-label="Message" placeholder={`Message ${PRODUCT_NAME}…`} value={session.draft} rows={2}
           onChange={(event) => dispatch({ type: 'draft', id: session.id, value: event.target.value })}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || event.altKey) return;
@@ -193,7 +199,7 @@ function Sidebar({ workspace, session, onNew, onSelect }: { workspace: Workspace
   }
 
   return <aside id="sidebar" className="sidebar">
-    <div className="brand"><span className="brand-mark"><RailyardMark /></span><span>Railyard</span></div>
+    <div className="brand"><span className="brand-mark"><RailyardMark /></span><span>{PRODUCT_NAME}</span></div>
     <button className="new-session" onClick={onNew}><Plus /><span>New Session</span><kbd title="Command or Control + N">⌘ N</kbd></button>
     <div className="nav-label">Runners</div>
     <nav className="session-nav" aria-label="Sessions">
@@ -331,7 +337,7 @@ function Transcript({ session }: { session: Session }) {
         <div className="assistant-message">
           <div className="assistant-avatar"><RailyardMark /></div>
           <div className="response">
-            <div className="message-meta"><span>Railyard</span><small className="simulated-tag">Simulated</small></div>
+            <div className="message-meta"><span>{PRODUCT_NAME}</span><small className="simulated-tag">Simulated</small></div>
             <div className="activity" role="status">{turn.reply ? <CircleCheck /> : <span className="pending-dot" />}{turn.reply ? turn.activity : turn.id === active?.id ? 'Preparing a mock response…' : 'Received · waiting for the current work to finish'}</div>
             {turn.reply?.map((paragraph, index) => <p key={index}>{paragraph}</p>)}
           </div>
