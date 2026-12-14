@@ -67,7 +67,7 @@ async function openApp(page: Page, { archivedCount = 0, size = { width: 1280, he
   }, { archivedCount });
   await page.goto('/');
   await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
-  await expect(rows(page)).toHaveCount(4);
+  await expect(rows(page)).toHaveCount(3);
 }
 
 const nav = (page: Page) => page.getByRole('navigation', { name: 'Local sessions' });
@@ -82,7 +82,7 @@ const toggle = (page: Page) => nav(page).getByRole('button', { name: /^Archived 
 
 test('the row button archives into a collapsed Archived (n); the archived session is read-only; Unarchive puts it back by last activity', async ({ page }) => {
   await openApp(page);
-  await expect(rows(page)).toHaveText(['New session', 'Alpha', 'Bravo', 'Charlie']);
+  await expect(rows(page)).toHaveText(['Alpha', 'Bravo', 'Charlie']);
   await expect(toggle(page)).toHaveCount(0);
   await row(page, 'Bravo').click();
   await expect(page.getByText('Saved reply for bravo')).toBeVisible();
@@ -95,7 +95,7 @@ test('the row button archives into a collapsed Archived (n); the archived sessio
   expect(await button.evaluate((element) => getComputedStyle(element).opacity)).toBe('1');
   await page.keyboard.press('Enter');
 
-  await expect(rows(page)).toHaveText(['New session', 'Alpha', 'Charlie']);
+  await expect(rows(page)).toHaveText(['Alpha', 'Charlie']);
   await expect(toggle(page)).toHaveText('Archived (1)');
   await expect(toggle(page)).toHaveAttribute('aria-expanded', 'false');
   await expect(page.getByRole('list', { name: 'Archived sessions' })).toHaveCount(0);
@@ -123,7 +123,7 @@ test('the row button archives into a collapsed Archived (n); the archived sessio
   expect((await log(page)).at(-1)).toBe('open:null');
 
   await header(page).getByRole('button', { name: 'Unarchive' }).click();
-  await expect(rows(page)).toHaveText(['New session', 'Alpha', 'Bravo', 'Charlie']);
+  await expect(rows(page)).toHaveText(['Alpha', 'Bravo', 'Charlie']);
   await expect(toggle(page)).toHaveCount(0);
   await expect(nav(page).locator('[aria-current="page"]')).toHaveText('Bravo');
   await expect(header(page).getByRole('button', { name: 'Archive', exact: true })).toBeVisible();
@@ -137,13 +137,13 @@ test('Undo within 8 seconds restores the session and its selection; the toast go
   await page.getByRole('textbox', { name: 'Message' }).focus();
   // ⌘/Ctrl+Shift+A from the composer: focus stays there while typing.
   await page.keyboard.press('Control+Shift+A');
-  await expect(rows(page)).toHaveText(['New session', 'Bravo', 'Charlie']);
+  await expect(rows(page)).toHaveText(['Bravo', 'Charlie']);
   await expect(nav(page).locator('[aria-current="page"]')).toHaveText('Bravo');
   await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
   await page.clock.fastForward(7_500);
   const undo = page.getByRole('button', { name: 'Undo' });
   await undo.click();
-  await expect(rows(page)).toHaveText(['New session', 'Alpha', 'Bravo', 'Charlie']);
+  await expect(rows(page)).toHaveText(['Alpha', 'Bravo', 'Charlie']);
   await expect(nav(page).locator('[aria-current="page"]')).toHaveText('Alpha');
   await expect(undo).toHaveCount(0);
   expect(await archiveLog(page)).toEqual(['archive:alpha', 'unarchive:alpha']);
@@ -184,12 +184,12 @@ test('a working session: Stop and archive asks once, cancelling changes nothing,
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
-  await expect(rows(page)).toHaveText(['New session', 'Alpha', 'Bravo', 'Charlie']);
+  await expect(rows(page)).toHaveText(['Alpha', 'Bravo', 'Charlie']);
   expect(await archiveLog(page)).toEqual(['prompt:alpha:Keep working']);
 
   await action.click();
   await dialog.getByRole('button', { name: 'Stop and archive' }).click();
-  await expect(rows(page)).toHaveText(['New session', 'Bravo', 'Charlie']);
+  await expect(rows(page)).toHaveText(['Bravo', 'Charlie']);
   expect(await archiveLog(page)).toEqual(['prompt:alpha:Keep working', 'stop:alpha', 'archive:alpha']);
 });
 
@@ -209,7 +209,7 @@ test('archiving closes the session\'s terminals, asking first when one is runnin
   expect(await archiveLog(page)).toEqual([]);
   await page.keyboard.press('Control+Shift+A');
   await dialog.getByRole('button', { name: 'Close terminals and archive' }).click();
-  await expect(rows(page)).toHaveText(['New session', 'Bravo', 'Charlie']);
+  await expect(rows(page)).toHaveText(['Bravo', 'Charlie']);
   const closed = (await archiveLog(page)).filter((entry) => entry.startsWith('terminal-close:'));
   expect(closed).toHaveLength(2);
   expect((await archiveLog(page))[0]).toBe('archive:alpha');
@@ -229,7 +229,7 @@ test('sending a message to an archived session unarchives it first, then runs th
   await page.getByRole('textbox', { name: 'Message' }).fill('Pick this up again');
   await page.keyboard.press('Enter');
   await expect(page.locator('.turn', { hasText: 'Pick this up again' })).toBeVisible();
-  await expect(rows(page)).toHaveText(['New session', 'Alpha', 'Bravo', 'Charlie']);
+  await expect(rows(page)).toHaveText(['Alpha', 'Bravo', 'Charlie']);
   await expect(page.getByText('This session is archived.', { exact: false })).toHaveCount(0);
   const entries = await archiveLog(page);
   expect(entries).toEqual(['archive:bravo', 'unarchive:bravo', 'prompt:bravo:Pick this up again']);
@@ -279,7 +279,7 @@ test('keyboard only with accessible names; the layout at 850×560 with 30 archiv
 
   await nav(page).getByRole('button', { name: 'Unarchive all' }).focus();
   await page.keyboard.press('Enter');
-  await expect(rows(page)).toHaveCount(34);
+  await expect(rows(page)).toHaveCount(33);
   await expect(toggle(page)).toHaveCount(0);
   expect((await archiveLog(page)).filter((entry) => entry.startsWith('unarchive:'))).toHaveLength(31);
 });

@@ -86,6 +86,13 @@ const runtimeKey = (session: LocalSession | undefined) => session?.hostId ?? LOC
 const UNDO_MS = 8_000;
 // Only a session in Railyard's session cache can be archived: one that has had a message.
 const archivable = (session: LocalSession) => Boolean(window.railyard?.archiveSession) && (session.saved || session.turns.length > 0);
+// D: a draft is a session with nothing sent yet (its host, folder, model, title and composer
+// text). A window has at most one, and it is never saved: Railyard's session cache gets a
+// session only when Pi accepts its first message.
+const isDraft = (session: LocalSession) => !session.saved && !session.turns.length && !session.queue.length
+  && !session.runnerStarted && !busyPhases.has(session.phase);
+// A draft with text, a chosen folder or a side panel tab is kept when it is left; an empty one is discarded.
+const draftKept = (session: LocalSession, panelState?: PanelState) => Boolean(session.draft.trim() || session.cwd || panelState?.tabs.length);
 type ArchiveConfirm = { sessionId: string; title: string; working: boolean; terminals: boolean; returnFocus: HTMLElement | null };
 type ArchiveToast = { sessionId: string; title: string; wasSelected: boolean };
 
@@ -97,6 +104,10 @@ export function LocalApp() {
     return initial;
   });
   const [selectedId, setSelectedId] = useState(() => sessionsRef.current[0]?.id ?? '');
+  // D: the session a launch opened in place of a draft. Until the user chooses it (or sends,
+  // or opens its panel), a remote one connects nothing: main is told no session is open.
+  const [passiveId, setPassiveId] = useState<string | null>(null);
+  const chosen = useRef(false); // the user chose a session (or the draft) before the list loaded
   const [runtimes, setRuntimes] = useState<Record<string, PiRuntimeInfo>>({ [LOCAL]: { status: 'checking', message: 'Looking for Pi…' } });
   const runtimesRef = useRef(runtimes);
   const runtimeNotices = useRef(new Map<string, string>()); // session ID → the not-ready notice it shows
@@ -280,6 +291,13 @@ export function LocalApp() {
       const next = [...sessionsRef.current, ...restored.map((session) => withKnownModel(session, runtimesRef.current[runtimeKey(session)]?.models))];
       sessionsRef.current = next;
       setSessions(next);
+      // D: a launch opens the most recent session rather than an empty draft, which then goes.
+      const shown = selectedRef.current;
+      const latest = restored.find((session) => !session.archivedAt);
+      if (latest && shown && !chosen.current && isDraft(shown) && !draftKept(shown, panelsRef.current[shown.id])) {
+        setPassiveId(latest.id);
+        setSelectedId(latest.id);
+      }
     }).catch(() => {});
     api.inspect().then((result) => setRuntime(LOCAL, result)).catch((error: unknown) => {
       setRuntime(LOCAL, { status: 'unsupported', message: errorMessage(error) });
@@ -290,11 +308,22 @@ export function LocalApp() {
   // Tells main which session is shown. Opening a remote session connects only its host. An
   // archived session shows its cached transcript and connects nothing: main is told no session is open.
   const selectedArchived = Boolean(selected?.archivedAt);
+  const selectedPassive = Boolean(selected?.hostId && selected.id === passiveId);
   useEffect(() => {
     const api = window.railyard;
     if (!api?.openSession || !selected) return;
-    (selectedArchived ? api.openSession(null) : api.openSession(selected.id, selected.hostId ?? undefined)).catch(() => {});
-  }, [selected?.id, selected?.hostId, selectedArchived]);
+    (selectedArchived || selectedPassive ? api.openSession(null) : api.openSession(selected.id, selected.hostId ?? undefined)).catch(() => {});
+  }, [selected?.id, selected?.hostId, selectedArchived, selectedPassive]);
+
+  // D: an empty draft is discarded when another session is shown.
+  const shownId = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const left = shownId.current;
+    shownId.current = selected?.id;
+    if (!left || left === selected?.id) return;
+    const session = sessionsRef.current.find(({ id }) => id === left);
+    if (session && isDraft(session) && !draftKept(session, panelsRef.current[left])) removeSession(left);
+  }, [selected?.id]);
 
   // A remote session's terminals keep running on its host while Railyard is closed. Once its
   // host is connected, the ones no tab shows yet get their tabs back.
@@ -302,22 +331,22 @@ export function LocalApp() {
   const selectedStarted = Boolean(selected?.saved || selected?.runnerStarted);
   useEffect(() => {
     const terminals = window.railyard?.terminals;
-    if (!terminals?.list || !selected?.hostId || !selectedStarted || selectedArchived || selectedHostStatus !== 'connected') return;
+    if (!terminals?.list || !selected?.hostId || !selectedStarted || selectedArchived || selectedPassive || selectedHostStatus !== 'connected') return;
     const sessionId = selected.id;
     terminals.list(sessionId).then(({ terminals: running }) => {
       const fresh = running.filter(({ terminalId }) => !terminalShown(terminalId));
       if (fresh.length) updatePanel(sessionId, (state) => panel.restoreTerminals(state, fresh));
     }).catch(() => {});
-  }, [selected?.id, selectedHostStatus, selectedStarted, selectedArchived]);
+  }, [selected?.id, selectedHostStatus, selectedStarted, selectedArchived, selectedPassive]);
 
   // A restored remote session that was working when Railyard last saw it.
   useEffect(() => {
-    if (!selected?.hostId || !selected.saved || selected.archivedAt || selected.lastState !== 'working' || busyPhases.has(selected.phase)) return;
+    if (!selected?.hostId || !selected.saved || selected.archivedAt || selectedPassive || selected.lastState !== 'working' || busyPhases.has(selected.phase)) return;
     const host = hostOf(selected);
     if (host?.status === 'connected') return;
     const label = host?.label ?? 'the host';
     updateSession(selected.id, (current) => ({ ...current, notice: `Pi was working on this when you left. Connecting to ${label}…` }));
-  }, [selected?.id, selectedArchived]);
+  }, [selected?.id, selectedArchived, selectedPassive]);
 
   const selectedRuntimeStatus = runtime.status;
   useEffect(() => {
@@ -476,7 +505,7 @@ export function LocalApp() {
       // Selection moves to the next session in the list, or the one before it at the end.
       const next = active[index + 1] ?? active[index - 1];
       if (next) setSelectedId(next.id);
-      else createSession();
+      else createSession(false);
     }
     showToast({ sessionId, title, wasSelected });
   }
@@ -542,6 +571,7 @@ export function LocalApp() {
   function changePanel(update: (state: PanelState) => PanelState) {
     const sessionId = selectedRef.current?.id;
     if (!sessionId || selectedRef.current?.archivedAt) return;
+    setPassiveId(null);
     updatePanel(sessionId, update);
     setPanelFocus((count) => count + 1);
   }
@@ -584,11 +614,56 @@ export function LocalApp() {
     if (hadFocus) requestAnimationFrame(() => composer.current?.focus());
   }
 
-  function createSession() {
+  /** D: shows the window's draft, starting one if there is none. Focus goes to the composer. */
+  function createSession(focus = true) {
+    const existing = sessionsRef.current.find(isDraft);
+    if (focus) {
+      chosen.current = true;
+      requestAnimationFrame(() => composer.current?.focus());
+    }
+    // The draft is shown as it was left: its host, folder, model and text are kept.
+    if (existing) { selectSession(existing.id); return; }
     const session = newSession(selectedRef.current?.hostId ? runtimesRef.current[LOCAL]?.models?.[0]?.id ?? '' : selectedRef.current?.modelId || runtimesRef.current[LOCAL]?.models?.[0]?.id || '');
     sessionsRef.current = [session, ...sessionsRef.current];
     setSessions(sessionsRef.current);
     setSelectedId(session.id);
+  }
+
+  /** The user chose a session: a remote one opened by the launch now connects its host. */
+  function selectSession(sessionId: string) {
+    chosen.current = true;
+    setPassiveId(null);
+    setSelectedId(sessionId);
+  }
+
+  /** Removes a draft from the window. It was never saved, so main has nothing to forget. */
+  function removeSession(sessionId: string) {
+    for (const tab of panelsRef.current[sessionId]?.tabs ?? []) if (tab.kind === 'terminal') closeTerminal(tab.id);
+    if (panelsRef.current[sessionId]) {
+      const { [sessionId]: _removed, ...rest } = panelsRef.current;
+      panelsRef.current = rest;
+      setPanels(rest);
+    }
+    runtimeNotices.current.delete(sessionId);
+    sessionsRef.current = sessionsRef.current.filter(({ id }) => id !== sessionId);
+    setSessions(sessionsRef.current);
+  }
+
+  /** D: the draft's × button. Its text goes too; selection moves to the most recent session. */
+  async function discardDraft(sessionId: string) {
+    const session = sessionsRef.current.find(({ id }) => id === sessionId);
+    if (!session || !isDraft(session)) return;
+    const tabs = (panelsRef.current[sessionId]?.tabs ?? []).filter((tab) => tab.kind === 'terminal');
+    if ((await Promise.all(tabs.map((tab) => terminalBusy(tab.id)))).some(Boolean)
+      && !window.confirm('Discard this draft?\n\nA program is still running in one of its terminals. Discarding closes its terminals and stops it.')) return;
+    const wasSelected = selectedRef.current?.id === sessionId;
+    removeSession(sessionId);
+    if (wasSelected) {
+      const next = sessionsRef.current.find((entry) => !entry.archivedAt);
+      if (next) setSelectedId(next.id);
+      else createSession(false);
+    }
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('.local-session-list .session-row[aria-current="page"]')?.focus());
   }
 
   function chooseHost(sessionId: string, hostId: string | null) {
@@ -706,6 +781,7 @@ export function LocalApp() {
   function submit(mode: 'send' | 'queue' = 'send') {
     if (!selected || !selected.draft.trim()) return;
     const session = selected;
+    setPassiveId(null);
     // A1: sending a message to an archived session unarchives it first. The unarchive request
     // reaches main before the message does.
     if (session.archivedAt) void unarchive(session.id);
@@ -858,14 +934,15 @@ export function LocalApp() {
   }
 
   if (!selected) return null;
-  const activeSessions = sessions.filter((session) => !session.archivedAt);
+  // D: the draft is at the top of the list.
+  const activeSessions = sessions.filter((session) => !session.archivedAt).sort((a, b) => Number(isDraft(b)) - Number(isDraft(a)));
   // Most recently archived first.
   const archivedSessions = sessions.filter((session) => session.archivedAt).sort((a, b) => (b.archivedAt ?? '').localeCompare(a.archivedAt ?? ''));
   const sessionRow = (entry: LocalSession) => {
     const mark = entry.lastState && (entry.lastState !== 'working' || (entry.hostId && !busyPhases.has(entry.phase))) ? stateMarks[entry.lastState] : undefined;
     const label = entry.hostId ? hosts.find(({ id }) => id === entry.hostId)?.label ?? 'Remote host' : null;
-    return <button className="session-row tree-row" aria-current={entry.id === selected.id ? 'page' : undefined}
-      onClick={() => setSelectedId(entry.id)} title={label ? `${entry.title} · ${label}` : entry.title}><MessageSquare /><span>{entry.title}</span>
+    return <button className={`session-row tree-row${isDraft(entry) ? ' is-draft' : ''}`} aria-current={entry.id === selected.id ? 'page' : undefined}
+      onClick={() => selectSession(entry.id)} title={label ? `${entry.title} · ${label}` : entry.title}><MessageSquare /><span>{entry.title}</span>
       {label && <small className="session-host">{label}</small>}
       {mark && <span className={`session-state-mark is-${entry.lastState}`} role="img" aria-label={mark} title={mark} />}
     </button>;
@@ -888,7 +965,7 @@ export function LocalApp() {
   return <div className="workspace local-workspace" style={{ gridTemplateColumns: '240px minmax(0, 1fr)' }}>
     <aside className="sidebar">
       <div className="brand"><span className="brand-mark"><Laptop /></span><span>Railyard</span></div>
-      <button className="new-session" onClick={createSession}><Plus /><span>New Session</span><kbd title="Command or Control + N">⌘ N</kbd></button>
+      <button className="new-session" onClick={() => createSession()}><Plus /><span>New Session</span><kbd title="Command or Control + N">⌘ N</kbd></button>
       {window.railyard?.hosts && <section className="hosts-section" aria-label="Hosts">
         <div className="nav-label hosts-label"><span>Hosts</span>
           <button type="button" className="add-host" onClick={() => setAdding(adding ? null : { alias: '', label: '', busy: false, error: '' })} aria-expanded={Boolean(adding)}><Plus /> Add host</button>
@@ -945,6 +1022,8 @@ export function LocalApp() {
           const working = busyPhases.has(entry.phase);
           const action = working ? 'Stop and archive' : 'Archive';
           return <li key={entry.id} className="session-item">{sessionRow(entry)}
+            {isDraft(entry) && <button type="button" className="session-row-action" aria-label="Discard draft" title="Discard draft"
+              onClick={() => void discardDraft(entry.id)}><X /></button>}
             {archivable(entry) && <button type="button" className="session-row-action" aria-label={`${action} ${entry.title}`} title={`${action} (⌘/Ctrl+Shift+A for the selected session)`}
               onClick={() => void requestArchive(entry.id)}><Archive /></button>}
           </li>;

@@ -508,6 +508,9 @@ select option { background: #24262b; color: var(--text); }
 .archived-all:hover { background: #2a2c31; color: var(--text); }
 .local-archived-list { margin: 2px 0 0; padding: 0; border: 0; }
 .local-archived-list .session-row { padding-left: 8px; color: var(--quiet); }
+/* D: the window's draft (a session with nothing sent yet), at the top of the list. */
+.local-session-list .session-row.is-draft { color: var(--quiet); font-style: italic; }
+.local-session-list .session-row.is-draft[aria-current] { color: var(--muted); }
 .header-action { display: inline-flex; align-items: center; gap: 5px; flex: none; height: 26px; padding: 0 7px; border: 1px solid transparent; border-radius: 5px; background: transparent;
   color: var(--muted); font-size: 12px; white-space: nowrap; }
 .header-action:hover { background: #292b30; color: var(--text); }

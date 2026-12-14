@@ -313,7 +313,8 @@ try {
   const caughtUp = rows(page).filter({ hasText: 'Hello from Railyard' });
   await expect(caughtUp.getByRole('img', { name: 'Last seen working' })).toHaveCount(0, { timeout: 20_000 });
   await expect.poll(async () => JSON.parse(await readFile(join(profile, 'sessions', 'index.json'), 'utf8')).sessions.find((entry) => entry.id === sessionId).state, { timeout: 20_000 }).toBe('idle');
-  await expect(page.locator('.session-row[aria-current=page]')).toHaveText('New session');
+  // D: the launch shows the most recent session, without opening it, and no draft.
+  await expect(rows(page).filter({ hasText: 'New session' })).toHaveCount(0);
   const launchAliases = (await aliases()).slice(callsAtQuit);
   assert.ok(launchAliases.length > 0, 'Remote one was contacted');
   assert.deepEqual([...new Set(launchAliases)], ['dev@remote-one'], 'only the host with the setting on and a working session');
@@ -493,7 +494,7 @@ try {
   const [panelSsh] = sshChildren(app.process().pid);
   if (panelSsh) process.kill(Number(panelSsh.trim().split(/\s+/u)[0]), 'SIGKILL');
   await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
-  await rows(page).filter({ hasText: 'New session' }).click();
+  await page.getByRole('button', { name: /New Session/u }).click();
   await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
   await page.waitForTimeout(6_000);
   assert.equal((await terminalLog()).filter((line) => /opened/u.test(line)).length, openedBefore, 'no shell was started after the exit');
@@ -525,7 +526,7 @@ try {
   const relayBefore = await relayHashes();
   // Archived from its row while another session is shown: its hidden terminal tab is closed too,
   // and the selection stays where it is (no other host is opened).
-  await rows(page).filter({ hasText: 'New session' }).click();
+  await page.getByRole('button', { name: /New Session/u }).click();
   await rows(page).filter({ hasText: 'Hello from Railyard' }).hover();
   await page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button', { name: 'Archive Hello from Railyard', exact: true }).click();
   const confirmRemote = page.getByRole('alertdialog', { name: 'Archive “Hello from Railyard”?' });
@@ -548,6 +549,7 @@ try {
   // H0: a remote turn Pi fails shows Pi's own error under the turn and in the banner, and again
   // from the cache after a relaunch. relay.log and the console never get it.
   page = await launch();
+  await page.getByRole('button', { name: /New Session/u }).click();
   await page.getByLabel('Host', { exact: true }).selectOption({ label: 'Remote one' });
   await page.getByRole('button', { name: 'Choose remote folder' }).click();
   const errorChooser = page.getByRole('dialog', { name: 'Choose a folder on Remote one' });
@@ -695,6 +697,7 @@ try {
   }
 
   // Criterion 1: a prompt on the host gets a reply.
+  await page.getByRole('button', { name: /New Session/u }).click();
   await page.getByLabel('Host', { exact: true }).selectOption({ label: 'Fresh box' });
   await page.getByRole('button', { name: 'Choose remote folder' }).click();
   const freshChooser = page.getByRole('dialog', { name: 'Choose a folder on Fresh box' });

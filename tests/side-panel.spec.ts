@@ -10,7 +10,7 @@ async function openApp(page: Page, size: { width: number; height: number } = { w
       inspect: async () => ({ status: 'ready', version: '1.9.1', models: [{ id: 'test/test-model', name: 'Test Model', provider: 'test' }] }),
       checkAuth: async () => ({ status: 'ready', provider: 'test', source: 'api-key' }),
       thinkingLevels: async () => ['low', 'medium', 'high'],
-      chooseProject: async () => null,
+      chooseProject: async () => ({ id: 'project-1', path: '/home/me/project' }),
       startSession: async ({ sessionId }: { sessionId: string }) => ({ sessionId }),
       prompt: async () => ({ accepted: true }),
       stopSession: async () => ({ stopped: true }),
@@ -92,7 +92,12 @@ test('toolbar buttons and shortcuts open, add and close tabs; the Diff tab is al
 
 test('each session has its own tabs', async ({ page }) => {
   await openApp(page);
-  const rows = page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button');
+  // The window has one draft (D), so the first session gets a message before New Session.
+  await page.getByRole('button', { name: 'Choose project folder' }).click();
+  await page.getByRole('textbox', { name: 'Message' }).fill('First session');
+  await page.keyboard.press('Enter');
+  const rows = page.getByRole('navigation', { name: 'Local sessions' }).locator('.session-row');
+  await expect(rows).toHaveText(['First session']);
   await page.keyboard.press('Control+j');
   await page.keyboard.press('Control+j');
   await header(page).getByRole('button', { name: 'Diff' }).click();

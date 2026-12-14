@@ -376,6 +376,16 @@ try {
   await resize(1280, 800);
   await expect.poll(viewport).toEqual([1280, 800]);
 
+  // D: ⌘/Ctrl+N three times gives one draft, at the top, with Discard draft and no Archive. It is
+  // never saved, and a relaunch shows no draft.
+  for (let press = 0; press < 3; press++) await page.keyboard.press('ControlOrMeta+n');
+  await expect(sessionRows(page)).toHaveText(['New session', 'Write in the other project', 'Write the first fixture']);
+  await expect(page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button', { name: 'Discard draft' })).toHaveCount(1);
+  await expect(message).toBeFocused();
+  await page.keyboard.type('railyard-unsent-draft');
+  await expect(message).toHaveValue('railyard-unsent-draft');
+  assert.deepEqual((await readIndex()).map((entry) => entry.title).sort(), ['Write in the other project', 'Write the first fixture'], 'the draft is not in the cache');
+
   const navigation = await page.evaluate(() => {
     const opened = window.open('about:blank');
     const link = document.createElement('a');
@@ -394,11 +404,16 @@ try {
   assert.equal(first.state, 'idle');
   assert.equal(first.cwd, await realpath(firstProject));
   assert.equal(savedIndex.find((entry) => entry.title === 'Write in the other project')?.state, 'failed');
+
   await quit();
 
   let relaunched = await launch(10_000);
-  await expect(sessionRows(relaunched)).toHaveText(['New session', 'Write in the other project', 'Write the first fixture']);
-  await expect(relaunched.getByRole('heading', { name: 'Choose a project' })).toBeVisible();
+  await expect(sessionRows(relaunched)).toHaveText(['Write in the other project', 'Write the first fixture']);
+  await expect(sessionRows(relaunched).first()).toHaveAttribute('aria-current', 'page');
+  await expect(relaunched.getByRole('navigation', { name: 'Local sessions' }).getByRole('button', { name: 'Discard draft' })).toHaveCount(0);
+  for (const file of await filesUnder(profile)) {
+    assert.ok(!(await readFile(file).catch(() => Buffer.alloc(0))).includes('railyard-unsent-draft'), `${file} holds no draft text`);
+  }
   // H0: after a relaunch, the failed turn shows Pi's error from the cache, and so does the banner.
   await sessionRows(relaunched).filter({ hasText: 'Write in the other project' }).click();
   await expect(relaunched.locator('.turn').last().locator('.turn-error')).toHaveText(`Pi reported: ${azureError}`);
@@ -438,14 +453,25 @@ try {
       createdAt: '2026-01-01T00:00:00.000Z', updatedAt: `2026-01-01T00:00:${String(number).padStart(2, '0')}.000Z`, state: number === 3 ? 'failed' : 'idle',
     });
   }
+  // D: an old cached entry with no turns (written by an older Railyard) is not listed, and goes
+  // from the index. Its transcript file is left where it is.
+  index.sessions.push({
+    id: 'old-empty-entry', host: { kind: 'local' }, title: 'Old entry with no turns', cwd: await realpath(secondProject), modelId: 'test/test-model', effort: 'low',
+    createdAt: '2026-01-02T00:00:00.000Z', updatedAt: '2030-01-01T00:00:00.000Z', state: 'idle',
+  });
+  const emptyTranscript = join(cache, 'old-empty-entry.json');
+  await writeFile(emptyTranscript, JSON.stringify({ version: 1, turns: [] }));
   await writeFile(join(cache, 'index.json'), JSON.stringify(index));
 
   relaunched = await launch(500);
+  await expect(sessionRows(relaunched).filter({ hasText: 'Old entry with no turns' })).toHaveCount(0);
+  assert.equal((await readIndex()).some((entry) => entry.id === 'old-empty-entry'), false, 'the empty entry left the index');
+  assert.equal(await readFile(emptyTranscript, 'utf8'), JSON.stringify({ version: 1, turns: [] }), 'its transcript file is untouched');
   const interruptedRow = sessionRows(relaunched).filter({ hasText: 'Write the first fixture' });
   await expect(interruptedRow.getByRole('img', { name: 'Interrupted' })).toBeVisible();
   await expect(sessionRows(relaunched).filter({ hasText: 'Saved session 3 with' }).getByRole('img', { name: 'Failed' })).toBeVisible();
-  await expect(sessionRows(relaunched)).toHaveCount(23);
-  await expect(sessionRows(relaunched).nth(1)).toHaveText('Write the first fixture', { useInnerText: true });
+  await expect(sessionRows(relaunched)).toHaveCount(22);
+  await expect(sessionRows(relaunched).nth(0)).toHaveText('Write the first fixture', { useInnerText: true });
   await interruptedRow.click();
   const interruptedNotice = relaunched.getByText('Pi was working on this when Railyard closed. That work was stopped.');
   await expect(interruptedNotice).toBeVisible();
@@ -595,7 +621,7 @@ try {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((entry) => entry.title);
   assert.deepEqual(titles.filter((title) => title !== 'New session' && title !== 'Write in the other project'), expectedOrder, 'the unarchived session is back at its place by last activity');
   await quit();
-  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, exit closes the tab, no shell left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged).`);
+  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, exit closes the tab, no shell left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), drafts (D: one draft for three ⌘/Ctrl+N, never saved, none after a relaunch; an old cached entry with no turns is not listed), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged).`);
 } finally {
   try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
 }

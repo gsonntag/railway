@@ -100,8 +100,34 @@ class SessionStore {
       else this.retained.push(entry); // Kept as-is so a rewrite does not drop it.
     }
     this.removeTempFiles();
-    if (this.interruptWorking()) this.writeIndex();
+    const dropped = this.dropEmpty();
+    if (this.interruptWorking() || dropped) this.writeIndex();
     return this.list();
+  }
+
+  // D: a local session whose saved transcript has no turns never had a message recorded (an
+  // older Railyard, or a first turn that was never written). It is dropped from the index; its
+  // transcript file is left where it is, and Pi's own session files are never touched. A missing
+  // or unreadable transcript is not known to be empty, and a remote session's turns come back
+  // from its relay's log, so those are kept.
+  dropEmpty() {
+    let dropped = false;
+    for (const entry of [...this.entries.values()]) {
+      if (entry.host.kind !== 'local' || !this.emptyTranscript(entry.id)) continue;
+      this.entries.delete(entry.id);
+      dropped = true;
+    }
+    return dropped;
+  }
+
+  emptyTranscript(id) {
+    let parsed;
+    try {
+      // An empty transcript is a few bytes; a larger file is not read in full at launch.
+      if (fs.statSync(this.path(id)).size > 4096) return false;
+      parsed = JSON.parse(fs.readFileSync(this.path(id), 'utf8'));
+    } catch { return false; }
+    return isObject(parsed) && parsed.version === VERSION && Array.isArray(parsed.turns) && parsed.turns.length === 0;
   }
 
   list() {

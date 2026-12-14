@@ -118,12 +118,13 @@ test('an unreadable transcript affects only that session', async (t) => {
   const store = new SessionStore({ dir });
   store.load();
   store.createSession(entry('good'));
+  store.addTurn('good', turn('turn-1', { status: 'done' }));
   store.createSession(entry('bad'));
   store.close();
   fs.writeFileSync(join(dir, 'bad.json'), '{broken');
   const next = new SessionStore({ dir });
   assert.equal(next.load().length, 2);
-  assert.deepEqual(next.readTranscript('good').turns, []);
+  assert.deepEqual(next.readTranscript('good').turns.map(({ id }) => id), ['turn-1']);
   assert.throws(() => next.readTranscript('bad'), /could not be read/u);
 });
 
@@ -282,4 +283,53 @@ test('A1: setArchived checks its input, and a failed write leaves the session wh
   fail = true;
   assert.throws(() => store.setArchived('session-1', false), /could not save/u);
   assert.equal(store.isArchived('session-1'), true);
+});
+
+test('D: on load, local entries whose saved transcript has no turns are dropped from the index; their files are left alone', async (t) => {
+  const dir = await folder(t);
+  fs.mkdirSync(dir, { recursive: true });
+  const base = { ...entry('x'), host: { kind: 'local' }, createdAt: 'a', updatedAt: 'b', state: 'idle' };
+  const remote = { ...base, id: 'remote-empty', host: { kind: 'ssh', id: 'host-1' }, lastSeq: 0 };
+  fs.writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: 1, sessions: [
+    { ...base, id: 'real' }, { ...base, id: 'empty' }, { ...base, id: 'empty-archived', archivedAt: '2026-12-01T00:00:00.000Z' },
+    { ...base, id: 'no-file' }, { ...base, id: 'unreadable' }, remote, { id: 'invalid', host: { kind: 'relay' } },
+  ], extra: 'x' }));
+  const empty = JSON.stringify({ version: 1, turns: [] });
+  fs.writeFileSync(join(dir, 'real.json'), JSON.stringify({ version: 1, turns: [turn('t1', { status: 'done' })] }));
+  fs.writeFileSync(join(dir, 'empty.json'), empty);
+  fs.writeFileSync(join(dir, 'empty-archived.json'), empty);
+  fs.writeFileSync(join(dir, 'unreadable.json'), '{broken');
+  fs.writeFileSync(join(dir, 'remote-empty.json'), empty);
+
+  const store = new SessionStore({ dir });
+  const ids = store.load().map(({ id }) => id).sort();
+  // A missing or unreadable transcript is not known to be empty, and a remote session's turns
+  // come back from its relay's log: those are kept.
+  assert.deepEqual(ids, ['no-file', 'real', 'remote-empty', 'unreadable']);
+  assert.equal(store.get('empty'), undefined);
+  const index = readJson(join(dir, 'index.json'));
+  assert.deepEqual(index.sessions.map(({ id }) => id).sort(), ['invalid', 'no-file', 'real', 'remote-empty', 'unreadable']);
+  assert.equal(index.extra, 'x');
+  assert.equal(fs.readFileSync(join(dir, 'empty.json'), 'utf8'), empty, 'the transcript file is not deleted');
+  assert.equal(fs.readFileSync(join(dir, 'empty-archived.json'), 'utf8'), empty);
+  assert.equal(fs.readFileSync(join(dir, 'unreadable.json'), 'utf8'), '{broken');
+  assert.deepEqual(store.readTranscript('real').turns.map(({ id }) => id), ['t1']);
+
+  // Nothing to drop: the index is not rewritten.
+  const before = fs.statSync(join(dir, 'index.json')).mtimeMs;
+  const writes = [];
+  new SessionStore({ dir, write: (path, data) => { writes.push(path); atomicWrite(path, data); } }).load();
+  assert.deepEqual(writes, []);
+  assert.equal(fs.statSync(join(dir, 'index.json')).mtimeMs, before);
+});
+
+test('D: a session whose first turn was never written is gone after a relaunch', async (t) => {
+  const dir = await folder(t);
+  const store = new SessionStore({ dir });
+  store.load();
+  store.createSession(entry('abandoned'));
+  store.createSession(entry('kept'));
+  store.addTurn('kept', turn('t1'));
+  store.close();
+  assert.deepEqual(new SessionStore({ dir }).load().map(({ id }) => id), ['kept']);
 });
