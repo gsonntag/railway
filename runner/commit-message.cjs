@@ -159,6 +159,11 @@ async function askPi({ executable, env, modelId, prompt, signal, timeoutMs = TIM
   if (signal?.aborted) throw cancelled();
   // An empty, owner-only working folder: no project files, settings or context reach Pi.
   const folder = await mkdtemp(join(tmpdir(), 'railyard-commit-'));
+  // A cancel while the folder was made: Pi never starts.
+  if (signal?.aborted) {
+    await rm(folder, { recursive: true, force: true }).catch(() => {});
+    throw cancelled();
+  }
   let settle;
   let failTurn;
   const done = new Promise((resolve, reject) => { settle = resolve; failTurn = reject; });
@@ -194,6 +199,8 @@ async function askPi({ executable, env, modelId, prompt, signal, timeoutMs = TIM
   };
   const onAbort = () => { failTurn(cancelled()); kill(); };
   signal?.addEventListener('abort', onAbort, { once: true });
+  // An abort event fires once: one that came before the listener is caught here.
+  if (signal?.aborted) onAbort();
   const timer = setTimeout(() => { failTurn(new CommitMessageError('timeout', 'Pi took too long to write a message.')); kill(); }, timeoutMs);
   timer.unref?.();
   try {

@@ -354,6 +354,25 @@ test('T6.4 and T6.5: git status, diff, commit and push run in the session folder
   }
 });
 
+test('a commit_message_cancel sent right after its request is not lost', async (t) => {
+  const agent = await fs.promises.mkdtemp(join(require('node:os').tmpdir(), 'railyard-side-agent-'));
+  t.after(() => fs.promises.rm(agent, { recursive: true, force: true }));
+  const { fixture, open } = await setup(t, { PI_CODING_AGENT_DIR: agent, RAILYARD_FAKE_COMMIT_DELAY_MS: '20000' });
+  const one = await open();
+  await session(fixture, one, 'early-cancel');
+  const env = { ...process.env, HOME: fixture.home, GIT_CONFIG_NOSYSTEM: '1' };
+  const project = fs.realpathSync(fixture.project);
+  execFileSync('git', ['init', '-q'], { cwd: project, env });
+  fs.writeFileSync(join(project, 'a.txt'), 'x\n');
+  const started = Date.now();
+  const pending = one.client.request('commit_message', { sessionId: 'early-cancel', requestId: 'request-early-1' }, 30_000);
+  // Sent at once: the relay gets it while it is still looking up the session's folder.
+  const cancel = one.client.request('commit_message_cancel', { requestId: 'request-early-1' });
+  assert.deepEqual(await cancel, { cancelled: true });
+  await assert.rejects(pending, (error) => error.code === 'cancelled');
+  assert.ok(Date.now() - started < 10_000, 'without waiting for Pi');
+});
+
 test('T5.4 via the relay: commit_message runs Pi on the host with the session model, and can be cancelled', async (t) => {
   const agent = await fs.promises.mkdtemp(join(require('node:os').tmpdir(), 'railyard-side-agent-'));
   t.after(() => fs.promises.rm(agent, { recursive: true, force: true }));

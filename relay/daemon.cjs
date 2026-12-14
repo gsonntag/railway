@@ -368,11 +368,12 @@ class RelayDaemon {
     if (this.commitMessages.has(requestId)) throw new RequestError('Invalid request.');
     if ([...this.commitMessages.values()].some((entry) => entry.sessionId === sessionId)) throw new RequestError('A message is already being written for this session.', 'busy');
     if (this.commitMessages.size >= MAX_COMMIT_MESSAGES) throw new RequestError('Too many messages are being written. Try again in a moment.', 'busy');
-    const cwd = await this.sessionFolder(sessionId);
+    // Registered before anything is awaited, so a cancel sent right after the request finds it.
     const controller = new AbortController();
     this.commitMessages.set(requestId, { client, sessionId, controller });
     this.scheduleIdleExit();
     try {
+      const cwd = await this.sessionFolder(sessionId);
       await this.ensureCatalog();
       const modelId = this.sessionLog.meta(sessionId)?.modelId;
       if (!this.runner.models.some(({ id }) => id === modelId)) throw new RequestError('This session’s model is no longer available in Pi on this host. Pick another model in the chat first.', 'model_unavailable');
