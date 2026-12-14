@@ -162,6 +162,10 @@ test('a remote host\'s git replies are checked field by field; a malformed one b
   assert.deepEqual(await remote['git:push'](REMOTE), reply);
   reply = { repo: false, extra: 'dropped' };
   assert.deepEqual(await remote['git:status'](REMOTE), { repo: false });
+  reply = { repo: false, homeRepo: true, extra: 'dropped' };
+  assert.deepEqual(await remote['git:status'](REMOTE), { repo: false, homeRepo: true });
+  reply = { repo: false, homeRepo: 'yes' };
+  assert.deepEqual(await remote['git:status'](REMOTE), { repo: false });
 
   const diff = good.git_diff_uncommitted;
   const file = diff.files[0];

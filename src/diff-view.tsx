@@ -304,7 +304,9 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
   if (!status.repo) {
     return <div className="diff-tab" ref={root} aria-busy={loading}>
       {toolbar}
-      <div className="diff-state"><FileDiff /><h3>Not a git repository</h3><p>This session's folder is not inside a git repository, so there are no changes to show.</p></div>
+      {status.homeRepo
+        ? <div className="diff-state"><FileDiff /><h3>The Diff tab is off for this folder</h3><p>This session's folder is inside the git repository at your home folder (~). That repository would show, commit and send to the model files from all over your home folder, so the Diff tab leaves it alone. Make the project its own repository (git init) to use the Diff tab.</p></div>
+        : <div className="diff-state"><FileDiff /><h3>Not a git repository</h3><p>This session's folder is not inside a git repository, so there are no changes to show.</p></div>}
     </div>;
   }
 

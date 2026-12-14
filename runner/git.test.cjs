@@ -615,3 +615,44 @@ test('a line with a carriage return before "diff --git" does not split the file'
   assert.deepEqual(added, ['x\rdiff --git a/b.txt b/b.txt', '@@ -1 +1 @@', '-real b', '+INJECTED', 'y diff --git a/c c', 'last']);
   assert.equal(file.additions, 6);
 });
+
+test("a repository at the home folder (a dotfiles repo) is not used: its untracked files are never listed, diffed or committed", async (t) => {
+  const f = fixture(t);
+  f.run(f.home, 'init', '-q');
+  f.write(f.home, '.bashrc', 'export PATH\n');
+  f.run(f.home, 'add', '.bashrc');
+  f.run(f.home, 'commit', '-q', '-m', 'dotfiles');
+  f.write(f.home, '.netrc', 'machine example.com password secret-in-home\n');
+  const project = join(f.home, 'projects', 'app');
+  fs.mkdirSync(project, { recursive: true });
+  f.write(project, 'notes.txt', 'hello\n');
+  for (const folder of [project, f.home]) {
+    assert.deepEqual(await git.status(folder, f.options), { repo: false, homeRepo: true });
+    await rejectsWith(git.diff(folder, 'uncommitted', f.options), 'home_repo');
+    await rejectsWith(git.listBranches(folder, f.options), 'home_repo');
+    await rejectsWith(git.commit(folder, 'message', f.options), 'home_repo');
+    await rejectsWith(git.push(folder, f.options), 'home_repo');
+  }
+  assert.equal(f.run(f.home, 'status', '--porcelain', '--untracked-files=all').includes('.netrc'), true);
+  assert.equal(f.run(f.home, 'log', '--oneline').trim().split('\n').length, 1, 'nothing was committed');
+  // A repository of its own inside the home folder is used as before.
+  f.run(project, 'init', '-q');
+  assert.equal((await git.status(project, f.options)).repo, true);
+});
+
+test('status.showUntrackedFiles=no in a repository keeps its untracked files out of the status and the diffs', async (t) => {
+  const f = fixture(t);
+  const { work } = f.clone();
+  f.run(work, 'config', 'status.showUntrackedFiles', 'no');
+  f.write(work, 'secret.env', 'TOKEN=abc\n');
+  f.write(work, 'a.txt', 'changed\n');
+  assert.equal((await git.status(work, f.options)).changes, 1);
+  for (const view of ['uncommitted', 'branch']) {
+    const result = await git.diff(work, view, f.options);
+    assert.deepEqual(result.files.map((file) => file.path), ['a.txt'], view);
+  }
+  // The commit takes what was shown: the change, not the hidden file.
+  assert.equal((await git.commit(work, 'Change a\n', f.options)).result, 'committed');
+  assert.equal(f.run(work, 'show', '--name-only', '--format=', 'HEAD').trim(), 'a.txt');
+  assert.equal(f.run(work, 'ls-files', 'secret.env').trim(), '');
+});

@@ -4,9 +4,9 @@
 // shell), with a 30 s timeout, without prompts and without the user's pager, colors, external
 // diff programs or textconv filters. Diffs and commit messages are never logged.
 const { spawn } = require('node:child_process');
-const { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } = require('node:fs');
-const { tmpdir } = require('node:os');
-const { isAbsolute, join, resolve } = require('node:path');
+const { copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync } = require('node:fs');
+const { homedir, tmpdir } = require('node:os');
+const { isAbsolute, join, relative, resolve } = require('node:path');
 
 const TIMEOUT_MS = 30_000;
 const FILE_LINE_LIMIT = 5_000;
@@ -170,13 +170,32 @@ async function openRepo(cwd, options = {}) {
   const root = firstLine(probe.stdout);
   if (!root) return null;
   const git = (args, more = {}) => runGit(root, args, { env: more.env ?? env, timeoutMs, input: more.input, maxBytes: more.maxBytes });
-  return { root, env, timeoutMs, git };
+  return { root, env, timeoutMs, git, homeRepo: enclosesHome(root, env.HOME || homedir()) };
 }
+
+/**
+ * Whether a repository's top folder is the home folder or one of its parents: a "dotfiles"
+ * repository. A session folder inside one would show, commit and send to the model untracked
+ * files from all over the home folder, so the side panel leaves such a repository alone.
+ */
+function enclosesHome(root, home) {
+  const real = (path) => { try { return realpathSync(path); } catch { return resolve(path); } };
+  const path = relative(real(root), real(home));
+  return path === '' || (!path.startsWith('..') && !isAbsolute(path));
+}
+
+const HOME_REPO_MESSAGE = 'This folder is inside the git repository at your home folder (~), so the Diff tab is off for it.';
 
 async function requireRepo(cwd, options) {
   const repo = await openRepo(cwd, options);
   if (!repo) throw new GitError('not_repo', 'Not a git repository.');
+  if (repo.homeRepo) throw new GitError('home_repo', HOME_REPO_MESSAGE);
   return repo;
+}
+
+/** Whether the repository's own config hides untracked files (status.showUntrackedFiles=no). */
+async function hidesUntracked(repo) {
+  return (await configValue(repo, 'status.showUntrackedFiles'))?.toLowerCase() === 'no';
 }
 
 async function headCommit(repo) {
@@ -300,7 +319,9 @@ async function status(cwd, options = {}) {
   if (options.base !== undefined && options.base !== null && options.base !== '') checkBranchName(options.base);
   const repo = await openRepo(cwd, options);
   if (!repo) return { repo: false };
-  const result = await repo.git(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal']);
+  if (repo.homeRepo) return { repo: false, homeRepo: true };
+  const untracked = await hidesUntracked(repo) ? 'no' : 'normal';
+  const result = await repo.git(['status', '--porcelain=v2', '--branch', '-z', `--untracked-files=${untracked}`]);
   if (result.code !== 0) throw failure(result);
   const info = { repo: true, branch: null, detached: false, empty: false, head: null, upstream: null, upstreamGone: false, ahead: 0, behind: 0, changes: 0, hasOrigin: false, pushBlocked: null, base: null, baseError: null };
   const tokens = text(result.stdout).split('\0');
@@ -527,9 +548,11 @@ function nestedRepository(path) {
  * The working tree, untracked files included, against `from`. Untracked files are added with
  * intent-to-add to a temporary copy of the index (GIT_INDEX_FILE), so the real index is never
  * changed. Ignored files are left out. Untracked nested repositories (listed by git as "dir/")
- * come last, as entries of kind 'repository' without hunks.
+ * come last, as entries of kind 'repository' without hunks. A repository whose config says
+ * status.showUntrackedFiles=no gets no untracked files at all.
  */
 async function worktreeDiff(repo, from) {
+  if (await hidesUntracked(repo)) return diffFiles(repo, [from]);
   const others = await repo.git(['ls-files', '-z', '--others', '--exclude-standard']);
   if (others.code !== 0) throw failure(others);
   if (others.truncated) throw new GitError('too_large', 'There are too many untracked files to show.');
@@ -657,7 +680,7 @@ async function diffView(cwd, view, options) {
 // commit
 
 /**
- * `git add -A`, then `git commit -F -` with the message on stdin, kept byte-for-byte
+ * `git add -A` (`-u` when status.showUntrackedFiles=no), then `git commit -F -` with the message on stdin, kept byte-for-byte
  * (--cleanup=verbatim). Returns { result: 'nothing_to_commit' } when there is nothing to commit.
  */
 async function commit(cwd, message, options = {}) {
@@ -665,7 +688,8 @@ async function commit(cwd, message, options = {}) {
   if (message.includes('\0')) throw new GitError('invalid_message', 'The commit message contains a NUL character.');
   if (Buffer.byteLength(message) > MESSAGE_LIMIT) throw new GitError('invalid_message', 'The commit message is too long.');
   const repo = await requireRepo(cwd, options);
-  const added = await repo.git(['add', '-A']);
+  // Untracked files the panel doesn't show (status.showUntrackedFiles=no) aren't committed.
+  const added = await repo.git(['add', await hidesUntracked(repo) ? '-u' : '-A']);
   if (added.code !== 0) throw failure(added, 'git_failed', 'The changes could not be added.');
   const staged = await repo.git(['diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none']);
   if (staged.code === 0) return { result: 'nothing_to_commit' };
