@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { test } = require('node:test');
-const { APP_URL, guardNavigation } = require('./navigation-guard.cjs');
+const { APP_URL, guardNavigation, onPageGone } = require('./navigation-guard.cjs');
 
 function fakeContents() {
   const contents = new EventEmitter();
@@ -59,4 +59,26 @@ test('a failed reload of the app page is not an unhandled rejection', async () =
   guardNavigation(contents);
   contents.emit('did-navigate', {}, 'about:blank', -1, '');
   await new Promise((resolve) => setImmediate(resolve));
+});
+
+test("the page's terminals are let go only when the page is really gone, not when a navigation is refused", () => {
+  const contents = fakeContents();
+  guardNavigation(contents);
+  let released = 0;
+  onPageGone(contents, () => { released += 1; });
+  // A navigation the guard refuses still starts loading in Chromium.
+  assert.equal(attempt(contents, 'will-navigate', 'https://example.com/'), true);
+  contents.emit('did-start-loading');
+  contents.emit('did-stop-loading');
+  contents.emit('did-navigate-in-page', {}, APP_URL, true, 1, 1);
+  // A subframe committing is not the page going away.
+  contents.emit('did-frame-navigate', {}, 'about:blank', -1, '', false, 1, 2);
+  assert.equal(released, 0);
+  // A reload commits a new main-frame document.
+  contents.emit('did-navigate', {}, APP_URL, 200, 'OK');
+  assert.equal(released, 1);
+  contents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 });
+  assert.equal(released, 2);
+  contents.emit('destroyed');
+  assert.equal(released, 3);
 });

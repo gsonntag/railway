@@ -20,6 +20,8 @@ type FakeTerminals = {
   busy: boolean;
   /** The remote session's terminals the fake host still lists. */
   running: string[];
+  /** The next shell opened exits with this code before its open() reply arrives. */
+  exitBeforeReply: number | null;
   emit: (event: TerminalEvent) => void;
 };
 
@@ -28,7 +30,7 @@ async function openApp(page: Page) {
   await page.addInitScript(({ localId, remoteId, hostId, remoteTerminal }) => {
     let listener: ((event: TerminalEvent) => void) | null = null;
     const running = [remoteTerminal];
-    const fake: FakeTerminals = { opened: [], inputs: [], resizes: [], closed: [], attached: [], hostClosed: [], acked: 0, busy: false, running, emit: (event) => listener?.(event) };
+    const fake: FakeTerminals = { opened: [], inputs: [], resizes: [], closed: [], attached: [], hostClosed: [], acked: 0, busy: false, running, exitBeforeReply: null, emit: (event) => listener?.(event) };
     (window as unknown as { __terminals: FakeTerminals }).__terminals = fake;
     const saved = (id: string, title: string, extra = {}) => ({
       id, title, cwd: '/home/me/project', modelId: 'test/test-model', effort: 'medium', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z', state: 'idle', ...extra,
@@ -60,6 +62,14 @@ async function openApp(page: Page) {
         open: async (sessionId: string, cols: number, rows: number) => {
           const terminalId = `term${String(fake.opened.length + 1).padStart(18, '0')}`;
           fake.opened.push({ sessionId, cols, rows, terminalId });
+          if (fake.exitBeforeReply !== null) {
+            // Main hands the relay's early output and exit on before the open() reply.
+            const exitCode = fake.exitBeforeReply;
+            fake.exitBeforeReply = null;
+            fake.emit({ type: 'data', terminalId, data: 'bash: cannot start\r\n' });
+            fake.emit({ type: 'exit', terminalId, exitCode, signal: null });
+            return { terminalId };
+          }
           setTimeout(() => fake.emit({ type: 'data', terminalId, data: '$ ' }), 0);
           return { terminalId };
         },
@@ -247,6 +257,32 @@ test('C1: a non-zero exit keeps the tab with its code and a Close button', async
   await panelContent.getByRole('button', { name: 'Close' }).click();
   await expect(page.getByRole('region', { name: /^Side panel for / })).toHaveCount(0);
   expect((await fake(page)).opened.length).toBe(1);
+});
+
+test('C1: a shell that exits before its open() reply still ends its tab', async ({ page }) => {
+  await openApp(page);
+  await openSession(page, 'Local project');
+  await header(page).getByRole('button', { name: 'Terminal' }).click();
+  await expect.poll(async () => (await fake(page)).opened.length).toBe(1);
+  // A non-zero exit before the reply: the tab shows what the shell wrote and its code.
+  await page.evaluate(() => { (window as unknown as { __terminals: FakeTerminals }).__terminals.exitBeforeReply = 2; });
+  await page.keyboard.press('Control+j');
+  await expect.poll(async () => (await fake(page)).opened.length).toBe(2);
+  const panelContent = page.getByRole('tabpanel', { name: 'Terminal 2' });
+  await expect(panelContent.getByRole('status')).toHaveText(/Exited with code 2\./u);
+  await expect(visibleScreen(page)).toContainText('bash: cannot start');
+  await expect(visibleScreen(page)).toContainText('[Process exited with code 2]');
+  await panelContent.getByRole('button', { name: 'Close' }).click();
+  await expect(page.getByRole('tab', { name: 'Terminal 2' })).toHaveCount(0);
+  // An exit with 0 before the reply closes the tab.
+  await page.evaluate(() => { (window as unknown as { __terminals: FakeTerminals }).__terminals.exitBeforeReply = 0; });
+  await page.keyboard.press('Control+j');
+  await expect.poll(async () => (await fake(page)).opened.length).toBe(3);
+  await expect(page.getByRole('tab', { name: 'Terminal 3' })).toHaveCount(0);
+  await expect(page.getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true');
+  // Its shell already ended: nothing is closed for it.
+  await page.waitForTimeout(200);
+  expect((await fake(page)).closed).toEqual([]);
 });
 
 test('unstarted sessions show a note instead of a terminal', async ({ page }) => {

@@ -23,6 +23,8 @@ const MAX_COMMIT_MESSAGES = 8;
 // Requests that start Pi or git, which wait until the user's shell environment is resolved.
 const USES_ENV = new Set(['inspect', 'check_auth', 'thinking_levels', 'start_session', 'prompt', 'session_command', 'commit_message', 'test_pi',
   'git_status', 'git_diff', 'git_branches', 'git_commit', 'git_push']);
+// Requests that start Pi work, refused while a Pi update holds the relay (pi_hold).
+const STARTS_PI_WORK = new Set(['start_session', 'prompt', 'session_command', 'commit_message', 'test_pi']);
 const LOCK_START_GRACE_MS = 10_000;
 const envMs = (name, fallback) => {
   const value = Number(process.env[name]);
@@ -95,6 +97,8 @@ class RelayDaemon {
     this.envReady = Promise.resolve();
     this.envLoading = null;
     this.piTests = 0;
+    // The connection of a Pi update in progress on this host (pi_hold), or null.
+    this.piHolder = null;
     this.clients = new Set();
     this.state = new Map(); // sessionId → { busy, pending, piTimer }
     this.terminals = new RelayTerminals({
@@ -241,6 +245,10 @@ class RelayDaemon {
     socket.on('close', () => {
       this.clients.delete(client);
       this.terminals.detachClient(client);
+      if (this.piHolder === client) {
+        this.piHolder = null;
+        this.log('Pi update finished; Pi work may start again');
+      }
       for (const entry of this.commitMessages.values()) if (entry.client === client) entry.controller.abort();
       this.log(`client disconnected (${this.clients.size} connected)`);
       this.scheduleIdleExit();
@@ -268,8 +276,18 @@ class RelayDaemon {
   }
 
   async handle(client, { id: requestId, type, params }) {
+    if (this.piHolder && STARTS_PI_WORK.has(type)) throw new RequestError('Pi is being updated on this host. Try again in a minute.', 'pi_updating');
+    // Registered before anything is awaited (the environment too), so its cancel always finds it.
+    if (type === 'commit_message') return this.commitMessage(client, params);
     if (USES_ENV.has(type)) await this.envReady;
     switch (type) {
+      case 'pi_busy': return { busy: this.piWorking() };
+      case 'pi_hold': {
+        if (this.piHolder || this.piWorking()) return { held: false };
+        this.piHolder = client;
+        this.log('Pi update started; new Pi work waits for it');
+        return { held: true };
+      }
       case 'hello': return this.hello(client, requestId, params);
       case 'ping': return { pong: true };
       case 'reload_pi': return this.reloadPi();
@@ -318,7 +336,6 @@ class RelayDaemon {
         const cwd = await this.sessionFolder(params.sessionId);
         return this.exclusive(cwd, () => git.push(cwd, { env: this.runner.env }));
       });
-      case 'commit_message': return this.commitMessage(client, params);
       case 'commit_message_cancel': {
         const entry = this.commitMessages.get(params.requestId);
         if (!entry || entry.client !== client) return { cancelled: false };
@@ -368,11 +385,13 @@ class RelayDaemon {
     if (this.commitMessages.has(requestId)) throw new RequestError('Invalid request.');
     if ([...this.commitMessages.values()].some((entry) => entry.sessionId === sessionId)) throw new RequestError('A message is already being written for this session.', 'busy');
     if (this.commitMessages.size >= MAX_COMMIT_MESSAGES) throw new RequestError('Too many messages are being written. Try again in a moment.', 'busy');
-    const cwd = await this.sessionFolder(sessionId);
+    // Registered before anything is awaited, so a cancel sent right after the request finds it.
     const controller = new AbortController();
     this.commitMessages.set(requestId, { client, sessionId, controller });
     this.scheduleIdleExit();
     try {
+      await this.envReady;
+      const cwd = await this.sessionFolder(sessionId);
       await this.ensureCatalog();
       const modelId = this.sessionLog.meta(sessionId)?.modelId;
       if (!this.runner.models.some(({ id }) => id === modelId)) throw new RequestError('This session’s model is no longer available in Pi on this host. Pick another model in the chat first.', 'model_unavailable');
@@ -500,11 +519,23 @@ class RelayDaemon {
       const directory = await canonicalDirectory(resolvePath(cwd, this.paths.home)).catch(() => null);
       if (directory !== this.sessionLog.meta(sessionId).cwd) throw new RequestError('A session cannot change its project folder.');
     }
-    if (!this.runner.isAlive(sessionId)) {
+    await this.ensurePi(sessionId, modelId, thinkingLevel);
+    return { sessionId, cwd: this.sessionLog.meta(sessionId).cwd };
+  }
+
+  // Starts the session's Pi if it is not running. Requests that need it at the same moment (a
+  // prompt, a slash command, start_session) share one start instead of the runner refusing the
+  // second as "already starting".
+  ensurePi(sessionId, modelId, thinkingLevel) {
+    if (this.runner.isAlive(sessionId)) return Promise.resolve();
+    const state = this.sessionState(sessionId);
+    if (state.starting) return state.starting;
+    const starting = (async () => {
       await this.runner.releaseSession(sessionId).catch(() => {});
       await this.runner.startSession({ sessionId, modelId, thinkingLevel });
-    }
-    return { sessionId, cwd: this.sessionLog.meta(sessionId).cwd };
+    })().finally(() => { if (state.starting === starting) state.starting = null; });
+    state.starting = starting;
+    return starting;
   }
 
   // J: a name given by hand. It goes into the session's meta, as a `renamed` event to every
@@ -532,23 +563,25 @@ class RelayDaemon {
     const meta = this.sessionLog.meta(sessionId);
     if (!meta) throw new RequestError('This session is not on this host.', 'unknown_session');
     const state = this.sessionState(sessionId);
-    if (command === 'compact' && (state.busy || this.runner.isWorking(sessionId))) throw new RequestError('Pi is working on this session. Try /compact when it finishes.', 'busy');
-    await this.ensureCatalog();
-    const lazy = command === 'model' || command === 'thinking';
-    if (!lazy && !this.runner.isAlive(sessionId)) {
-      await this.runner.releaseSession(sessionId).catch(() => {});
-      await this.runner.startSession({ sessionId, modelId: meta.modelId, thinkingLevel: meta.effort });
+    // /compact holds the session like a prompt from the check on, so a prompt that arrives
+    // while its Pi starts is told Pi is busy instead of running alongside it.
+    const claims = command === 'compact';
+    if (claims) {
+      if (state.busy || this.runner.isWorking(sessionId)) throw new RequestError('Pi is working on this session. Try /compact when it finishes.', 'busy');
+      state.busy = true;
     }
-    const outputPath = command === 'export' ? exportPath(meta.cwd) : undefined;
-    if (command === 'compact') state.busy = true;
     clearTimeout(state.piTimer);
     this.scheduleIdleExit();
     try {
+      await this.ensureCatalog();
+      const lazy = command === 'model' || command === 'thinking';
+      if (!lazy) await this.ensurePi(sessionId, meta.modelId, meta.effort);
+      const outputPath = command === 'export' ? exportPath(meta.cwd) : undefined;
       const result = await this.runner.runCommand(sessionId, command, { ...args, ...(outputPath ? { outputPath } : {}) });
       this.log(`session ${sessionId} command ${command}`);
       return result;
     } finally {
-      if (command === 'compact') state.busy = false;
+      if (claims) state.busy = false;
       this.afterTurn(sessionId);
     }
   }
@@ -565,10 +598,7 @@ class RelayDaemon {
     this.scheduleIdleExit();
     try {
       await this.ensureCatalog();
-      if (!this.runner.isAlive(sessionId)) {
-        await this.runner.releaseSession(sessionId).catch(() => {});
-        await this.runner.startSession({ sessionId, modelId, thinkingLevel });
-      }
+      await this.ensurePi(sessionId, modelId, thinkingLevel);
       state.pending = { turnId, held: [] };
       const startedAt = new Date().toISOString();
       const result = await this.runner.prompt({ sessionId, turnId, message, modelId, thinkingLevel, ...(delivery ? { delivery } : {}) });
@@ -665,7 +695,7 @@ class RelayDaemon {
 
   sessionState(sessionId) {
     let state = this.state.get(sessionId);
-    if (!state) this.state.set(sessionId, state = { busy: false, pending: null, piTimer: null });
+    if (!state) this.state.set(sessionId, state = { busy: false, pending: null, piTimer: null, starting: null });
     return state;
   }
 
@@ -685,6 +715,14 @@ class RelayDaemon {
 
   // Work keeps the relay running: a working Pi session, an open terminal or a commit message
   // being written.
+  // Pi doing something for someone: a session turn (from the moment a prompt is accepted), a
+  // commit message, Test Pi or /compact. Idle Pi processes and terminals don't count.
+  piWorking() {
+    if (this.commitMessages.size > 0 || this.piTests > 0) return true;
+    for (const [id, state] of this.state) if (state.busy || this.runner.isWorking(id)) return true;
+    return this.sessionLog.list().some((session) => session?.state === 'working');
+  }
+
   anyWorking() {
     if (this.terminals.size > 0 || this.commitMessages.size > 0 || this.piTests > 0) return true;
     for (const [id, state] of this.state) if (state.busy || this.runner.isWorking(id)) return true;

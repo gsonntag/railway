@@ -286,7 +286,8 @@ declare global {
   type GitView = 'uncommitted' | 'unpushed' | 'branch';
 
   type GitStatus =
-    | { repo: false }
+    /** homeRepo: the folder is inside a repository at the home folder (or above it), which the panel leaves alone. */
+    | { repo: false; homeRepo?: true }
     | {
       repo: true;
       /** Null when HEAD is detached. */

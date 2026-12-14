@@ -164,6 +164,30 @@ test('cancel kills the Pi process', async (t) => {
   assert.equal(alive(pid), false, 'the Pi process is gone');
 });
 
+test('a cancel that lands while Pi is being started still stops it at once', async (t) => {
+  const { work, pi, env, gitOptions } = setup(t, { RAILYARD_FAKE_COMMIT_DELAY_MS: '30000' });
+  fs.writeFileSync(join(work, 'a.txt'), 'changed\n');
+  const controller = new AbortController();
+  // The cancel arrives while the call makes Pi's empty working folder, before Pi starts.
+  const promises = require('node:fs/promises');
+  const original = promises.mkdtemp;
+  promises.mkdtemp = async (...args) => {
+    if (String(args[0]).includes('railyard-commit-')) controller.abort();
+    return original(...args);
+  };
+  const modulePath = require.resolve('./commit-message.cjs');
+  delete require.cache[modulePath];
+  const fresh = require('./commit-message.cjs');
+  promises.mkdtemp = original;
+  t.after(() => { delete require.cache[modulePath]; });
+  let pid;
+  const started = Date.now();
+  await assert.rejects(fresh.writeCommitMessage({ cwd: work, executable: pi, env, modelId: MODEL, gitOptions, signal: controller.signal, timeoutMs: 20_000, onSpawn: (value) => { pid = value; } }),
+    (error) => error.code === 'cancelled');
+  assert.ok(Date.now() - started < 5000, `cancelled without waiting for Pi (${Date.now() - started} ms)`);
+  assert.ok(!pid || !alive(pid), 'no Pi process is left');
+});
+
 test('failures: a provider error, an empty reply, a timeout, nothing to describe, a missing Pi', async (t) => {
   const { work, pi, env, gitOptions } = setup(t);
   await assert.rejects(writeCommitMessage({ cwd: work, executable: pi, env, modelId: MODEL, gitOptions }), (error) => error.code === 'nothing_to_describe');

@@ -205,6 +205,10 @@ const REQUESTS = {
   subscribe: { sessionId: id, afterSeq: (value) => Number.isSafeInteger(value) && value >= 0 },
   unsubscribe: { sessionId: id },
   ping: {},
+  // H3 updates of Pi in place: whether any Pi work runs here (a turn, a commit message, Test Pi),
+  // and a hold that the update's own connection keeps while it replaces Pi's files.
+  pi_busy: {},
+  pi_hold: {},
   // The Pi setup on this host changed (railyard-relay pi-setup apply): stop idle Pi processes
   // and drop the model catalog, so the next prompt reads the new setup.
   reload_pi: {},

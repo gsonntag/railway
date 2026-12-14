@@ -21,3 +21,15 @@ function guardNavigation(contents) {
 }
 
 module.exports = { APP_URL, guardNavigation };
+
+// Calls release() when the window's page is gone: the main frame committed another load (a
+// reload, or the guard bringing the app page back), the renderer died, or the contents closed.
+// Not on did-start-loading: a navigation that is refused or cancelled starts loading too.
+function onPageGone(contents, release) {
+  // did-navigate is emitted for main-frame commits only (reloads included), never for in-page ones.
+  contents.on('did-navigate', () => release());
+  contents.on('render-process-gone', () => release());
+  contents.once('destroyed', () => release());
+}
+
+module.exports.onPageGone = onPageGone;

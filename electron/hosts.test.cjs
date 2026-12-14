@@ -578,3 +578,87 @@ test('K3: "Load Pi extensions" is validated by host ID, saved per host, and reac
   assert.equal(ctx.registry.local.server.extensions, true);
   assert.equal(ctx.registry.list()[0].extensions, true);
 });
+
+test('K3: "Load Pi extensions" changed while a host is connecting is the one the relay keeps', async (t) => {
+  const argsLog = join(require('node:os').tmpdir(), `railyard-k3-connecting-${process.pid}-${Date.now()}.log`);
+  t.after(() => fs.rmSync(argsLog, { force: true }));
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_ARGS_LOG: argsLog }, hosts: [{ id: HOST_A, kind: 'ssh', label: 'Kilo', alias: 'dev@kilo', autoReconnect: false }] });
+  const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
+  fs.mkdirSync(join(ctx.fixture.home('kilo'), 'work'), { recursive: true });
+  const workers = () => fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.args?.includes('--session-id'));
+  const startPi = async () => {
+    ctx.registry.openSession('k3-connecting', HOST_A);
+    await ctx.registry.startSession({ sessionId: 'k3-connecting', hostId: HOST_A, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+    return workers().at(-1).args.includes('--no-extensions') ? 'off' : 'on';
+  };
+
+  // Turned on while the first connect is on its way: the relay ends up with it on.
+  const connecting = ctx.registry.connect(HOST_A);
+  assert.equal(ctx.registry.list()[0].status, 'connecting');
+  await handlers['hosts:set-extensions'](HOST_A, true);
+  await connecting;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await startPi(), 'on');
+  await ctx.registry.disconnect(HOST_A);
+
+  // Turned off again while connecting, after the relay was already told "on": it ends up off.
+  const host = ctx.registry.hosts.get(HOST_A);
+  const again = ctx.registry.connect(HOST_A);
+  await waitFor(() => host.pending && host.pending.extensions === true);
+  const sent = [];
+  const pendingRequest = host.pending.request.bind(host.pending);
+  host.pending.request = (type, params, timeout) => {
+    const result = pendingRequest(type, params, timeout);
+    if (type === 'set_extensions') {
+      sent.push(params.enabled);
+      // The setting changes just after the relay heard the old one.
+      return result.then(async (value) => { await handlers['hosts:set-extensions'](HOST_A, false); return value; });
+    }
+    return result;
+  };
+  await again;
+  await waitFor(() => sent.length >= 2, 5_000, 'The new setting was never sent.');
+  assert.deepEqual(sent, [true, false]);
+  assert.equal(await startPi(), 'off');
+});
+
+test('a live event during a relay-log reset does not start a second catch-up: synced is sent once', async (t) => {
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '50' } });
+  const added = await ctx.registry.add('dev@lima', 'Lima');
+  const host = ctx.registry.hosts.get(added.id);
+  const sessionId = 'remote-reset-gap';
+  fs.mkdirSync(join(ctx.fixture.home('lima'), 'work'));
+  ctx.registry.openSession(sessionId, added.id);
+  await ctx.registry.startSession({ sessionId, hostId: added.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  await ctx.registry.prompt({ sessionId, turnId: 'turn-1', message: 'First', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => ctx.store.get(sessionId)?.state === 'idle');
+  // The cache has seen seq 20; the host's log (restored) ends at 2. Between the first reply and
+  // the replay from 0, a live event (seq 3) arrives.
+  ctx.store.setCursor(sessionId, 20);
+  ctx.registry.cursors.set(sessionId, 20);
+  const calls = [];
+  const replays = [];
+  const finishReplay = () => { for (const resolve of replays.splice(0)) resolve({ lastSeq: 3, state: 'idle', replayed: 3 }); };
+  const request = host.request;
+  t.after(() => { finishReplay(); host.request = request; });
+  host.request = async (type, params) => {
+    if (type !== 'subscribe') return request.call(host, type, params);
+    calls.push([type, params?.afterSeq]);
+    if (params.afterSeq === 20) return { lastSeq: 2, state: 'idle', replayed: 0 };
+    return new Promise((resolve) => {
+      replays.push(resolve);
+      if (replays.length === 1) setImmediate(() => host.emit('relay-event', { sessionId, seq: 3, event: { type: 'state', state: 'idle' } }));
+    });
+  };
+  const synced = () => ctx.events.filter((event) => event.type === 'synced' && event.sessionId === sessionId).length;
+  const before = synced();
+  ctx.registry.syncing.delete(sessionId);
+  const catchUp = ctx.registry.subscribe(host, sessionId);
+  await waitFor(() => replays.length > 0);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  finishReplay();
+  await catchUp;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(calls.filter(([type]) => type === 'subscribe'), [['subscribe', 20], ['subscribe', 0]], 'one reset, no second catch-up');
+  assert.equal(synced() - before, 1);
+});

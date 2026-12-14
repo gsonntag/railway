@@ -46,10 +46,10 @@ If Pi is not found when Railyard is launched from Finder or the desktop, set `RA
 RAILYARD_PI_PATH="$HOME/.pi/agent/bin/pi" ./out/Railyard-darwin-arm64/Railyard.app/Contents/MacOS/Railyard
 ```
 
-On Ubuntu, launch the unpacked build in the same way:
+On Ubuntu, launch the unpacked build in the same way (the folder is `Railyard-linux-arm64` or `Railyard-linux-x64`, after the machine's CPU):
 
 ```sh
-RAILYARD_PI_PATH="$HOME/.pi/agent/bin/pi" ./out/Railyard-linux-x64/Railyard
+RAILYARD_PI_PATH="$HOME/.pi/agent/bin/pi" ./out/Railyard-linux-arm64/Railyard
 ```
 
 ## Remote hosts
@@ -177,10 +177,13 @@ Rewriting `models.json` drops its comments. The backup keeps them.
 | --- | --- | --- | --- | --- |
 | Ubuntu 24.04.4 arm64, packaged app (Electron 45.7.0) | Ubuntu 24.04.5 LTS aarch64, sshd test container with systemd-logind, `KillUserProcesses=no` | 22.22.2 | Railyard fake Pi (reports 1.9.1) | R3.1, R3.2, R4.1–R4.5, R6.1, R6.2, R6.4 |
 | Ubuntu 24.04.4 arm64 (relay client scripts) | Ubuntu 24.04.5 LTS aarch64, sshd test container, `KillUserProcesses=yes`, with and without linger | 22.22.2 | Railyard fake Pi (reports 1.9.1) | R3.3, R4.5 (linger message) |
-| Ubuntu 24.04.4 arm64 (Railyard's host code, `tests/real-ssh/host-setup-e2e.cjs`) | Ubuntu 24.04.5 LTS aarch64, fresh container with only sshd and curl, no systemd | none: Railyard installed v22.24.0 | none: Railyard installed real Pi 1.10.0 | H6.3 end to end, up to `pi auth check` ready (no real prompt) |
+| Ubuntu 24.04.4 arm64 (Railyard's host code, `tests/real-ssh/host-setup-e2e.cjs`) | Ubuntu 24.04.5 LTS aarch64, fresh container with only sshd and curl, no systemd | none: Railyard installed v22.24.0 | none: Railyard installed real Pi 1.10.0 | H6.3 end to end, up to `pi auth check` ready (marker key, no prompt) |
+| Ubuntu 24.04.4 arm64 (Railyard's host code, `tests/real-ssh/real-pi-e2e.cjs`) | Ubuntu 24.04.5 LTS aarch64, fresh container with only sshd and curl, no systemd | none: Railyard installed v22.24.0 | none: Railyard installed real Pi 1.10.0, then the Pi setup copy gave it this computer's real Azure key and models | H6.3 and S3.2 with a real prompt reply (`azure/gpt-6.2-sol`), T5.4 AI commit message, Pi edit, Diff, commit, push, a terminal across a restart |
+| Ubuntu 24.04.4 arm64 (Railyard's host code, `tests/real-ssh/sudo-linger-check.cjs`) | Ubuntu 24.04.5 LTS aarch64, sshd container with systemd-logind, `KillUserProcesses=yes`, `sudo` | 22.22.2 | Railyard fake Pi | H4.3 assisted `sudo loginctl enable-linger` in a terminal |
 | Ubuntu 24.04.4 arm64 (Railyard's host code) | Alpine 3.25 aarch64, sshd only | none | none | H6.1 musl message |
+| macOS arm64, packaged app and tests (on the user's Mac) | The Mac itself, through the test suite's fake `ssh` (the relay runs on macOS, with node-pty's macOS module for terminals) | the Mac's Node.js | Railyard fake Pi | The remote smoke and unit tests, at `c309653` |
 
-No macOS host and no non-container Linux host have been tested. Real Pi has been installed and started on a remote host, but no real prompt has been answered there, because no API key was available for testing. See the execution records in [`docs/remote-hosts-plan.md`](docs/remote-hosts-plan.md) and [`docs/host-setup-plan.md`](docs/host-setup-plan.md).
+Not tested as a remote host: a real macOS machine over sshd (none was available), a Linux x64 host, and a non-container Linux host. Real Pi has answered real prompts on a remote host (the `real-pi-e2e.cjs` row). See the execution records in [`docs/remote-hosts-plan.md`](docs/remote-hosts-plan.md) and [`docs/host-setup-plan.md`](docs/host-setup-plan.md).
 
 ## Side panel: terminals and the Diff tab
 
@@ -259,4 +262,16 @@ npm 11 runs dependencies' install scripts only for packages approved in `package
 
 ## Scope and platform checks
 
-The local runner targets Pi on macOS and Ubuntu Linux. It uses a small, validated Electron IPC bridge and Pi's stdio JSONL RPC protocol; no local HTTP listener is opened. The packaged app passed its fake-Pi end-to-end smoke test, including saved sessions across relaunches, on macOS arm64 and Ubuntu 24.04 arm64. Ubuntu x64 has not been tested; run the packaged smoke test there before treating it as supported. Remote Linux and macOS hosts over SSH, and how Railyard sets them up, are described above. Other harnesses, Windows, in-app credential setup, and signed installers are not included. Browser-preview screenshots and implementation/verification notes are in [`review/`](review/) and [`docs/implementation-plan.md`](docs/implementation-plan.md).
+The local runner targets Pi on macOS and Ubuntu Linux. It uses a small, validated Electron IPC bridge and Pi's stdio JSONL RPC protocol; no local HTTP listener is opened. Remote Linux and macOS hosts over SSH, and how Railyard sets them up, are described above. Other harnesses, Windows, in-app credential setup, and signed installers are not included. Browser-preview screenshots are in [`review/`](review/); each plan in [`docs/`](docs/) has an execution record.
+
+What has been checked, and where:
+
+| Platform | Result | Who and how |
+| --- | --- | --- |
+| macOS arm64 | Passed | The user, on a real Mac, branch `macos-fixes-mac` (up to `c309653`): the unit and browser tests, and the packaged app's smoke tests (local, and remote hosts through the fake `ssh`). Real Pi with Azure through the packaged app for saved sessions. Screenshots `review/*-darwin.png`. See [`docs/session-persistence-plan.md`](docs/session-persistence-plan.md) and the macOS commits. The work after `c309653` (the final job, [`docs/final-plan.md`](docs/final-plan.md)) has not been run on a Mac. |
+| Linux arm64 | Passed | Claude, on the development machine (Ubuntu 24.04.4 LTS arm64): the full gate (`typecheck`, `test`, `test:browser`, `package`, and `xvfb-run -a npm run test:app`), real `ssh` to Docker sshd containers, and real Pi 1.10.0 with Azure. |
+| Linux x64 (Ubuntu packaged smoke under qemu) | Not run | The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root. |
+| macOS x64 (darwin-x64) | Not run | No Intel Mac. |
+| A real macOS machine as a remote host over sshd | Not run | No macOS sshd host available. |
+
+Run the packaged smoke test on a platform marked "Not run" before treating it as supported.

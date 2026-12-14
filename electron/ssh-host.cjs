@@ -124,6 +124,9 @@ const connectCommand = (nodePath, piPath = null) => relayCommand(nodePath, EXTRA
 const piSetupCommand = (nodePath, op, piPath = null) => relayCommand(nodePath, EXTRA_PATH, ['pi-setup', op], piPath);
 // How often an update waiting for a running Pi turn asks the relay again.
 const PI_WAIT_MS = 5_000;
+// How long it waits in all before giving up with a message (a long turn, or a relay that never
+// answers whether Pi is busy).
+const PI_WAIT_LIMIT_MS = 15 * 60_000;
 const PI_SETUP_OPS = new Set(['summary', 'export', 'apply']);
 const PI_SETUP_TIMEOUT_MS = 60_000;
 const PI_SETUP_MAX_OUTPUT = 4 * 1024 * 1024;
@@ -438,44 +441,81 @@ class SshHost extends EventEmitter {
   // Updates an old self-updating Pi in place, after any running Pi turn on the host has
   // finished; otherwise, or when the update fails, installs Railyard's pinned Pi in
   // ~/.railyard/pi/<version>/. onWait(note) reports the wait for a running turn.
+  // The wait is bounded (PI_WAIT_LIMIT_MS) and ends at once on cancel(), also without a
+  // stopIfCancelled (the Pi setup copy's prepareRelay). The update itself checks again on the
+  // host and holds the relay's new Pi work while it runs; if Pi got busy in between, it waits
+  // again.
   async fixPi(values, { onWait = () => {}, stopIfCancelled = () => {} } = {}) {
     const choice = this.piPlan(values);
     if (choice.use) return this.findPi(values);
     if (choice.update) {
-      await this.waitForIdlePi(onWait, stopIfCancelled);
-      const updated = await this.updatePi(choice.update, choice.release).catch((error) => {
-        if (['cancelled', 'not_folder', 'foreign_folder', 'setup_busy'].includes(error?.code)) throw error;
-        return null;
-      });
+      const stop = () => {
+        if (this.cancelled) throw this.cancelledError();
+        stopIfCancelled();
+      };
+      const limit = Number(this.env?.RAILYARD_PI_WAIT_LIMIT_MS) > 0 ? Number(this.env.RAILYARD_PI_WAIT_LIMIT_MS) : PI_WAIT_LIMIT_MS;
+      const deadline = Date.now() + limit;
+      let updated = null;
+      for (;;) {
+        await this.waitForIdlePi(onWait, stop, deadline);
+        updated = await this.updatePi(choice.update, choice.release).catch((error) => {
+          if (['cancelled', 'not_folder', 'foreign_folder', 'setup_busy', 'pi_busy_again'].includes(error?.code)) throw error;
+          return null;
+        }).catch((error) => {
+          if (error?.code !== 'pi_busy_again') throw error;
+          return 'again';
+        });
+        if (updated !== 'again') break;
+        onWait(`Pi on ${this.alias} started working just before the update, so ${PRODUCT_NAME} waits again.`);
+      }
       if (updated) return updated;
       if (choice.planError) throw choice.planError;
     }
     return this.installPi(choice.plan, choice.release, choice.old?.version ?? null, Boolean(choice.update));
   }
 
-  // Asks the host's relay, if one runs, whether a Pi turn is running there, and waits while
-  // one is. Returns at once when no relay runs.
-  async waitForIdlePi(onWait, stopIfCancelled) {
+  // Asks the host's relay, if one runs, whether Pi works for someone there (a turn, a commit
+  // message, Test Pi), and waits while it does or can't tell, until the deadline. Returns at
+  // once when no relay runs.
+  async waitForIdlePi(onWait, stop, deadline) {
     const wait = Number(this.env?.RAILYARD_PI_WAIT_MS) > 0 ? Number(this.env.RAILYARD_PI_WAIT_MS) : PI_WAIT_MS;
     for (let waited = false; ; waited = true) {
-      stopIfCancelled();
+      stop();
       const { stdout } = await this.run(piHostCommand(this.nodePath(), 'busy', { protocol: require('../relay/protocol.cjs').PROTOCOL_VERSION }), piHostInput(), PI_BUSY_TIMEOUT_MS);
       const busy = parseKeyValues(stdout).busy;
       if (busy === 'no') return waited;
+      if (Date.now() >= deadline) {
+        const minutes = Math.max(1, Math.round((this.env?.RAILYARD_PI_WAIT_LIMIT_MS ? Number(this.env.RAILYARD_PI_WAIT_LIMIT_MS) : PI_WAIT_LIMIT_MS) / 60_000));
+        throw new HostError(`${PRODUCT_NAME} could not update Pi on ${this.alias}: Pi there was still busy, or its relay did not say, after waiting ${minutes === 1 ? 'a minute' : `${minutes} minutes`}. Let it finish (or stop it), then retry.`, 'pi_busy');
+      }
       onWait(`Waiting for the running Pi turn on ${this.alias} to finish before updating Pi.`);
-      await sleep(wait);
+      await this.pause(Math.min(wait, Math.max(0, deadline - Date.now())), stop);
     }
   }
 
+  // Sleeps up to ms, checking stop() every 100 ms, so cancel() ends it at once.
+  async pause(ms, stop) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      stop();
+      await sleep(Math.min(100, end - Date.now()));
+    }
+    stop();
+  }
+
   async updatePi(candidate, release) {
+    // The update asks the host's relay (protocol) to hold new Pi work while it runs.
+    const { PROTOCOL_VERSION: protocol } = require('../relay/protocol.cjs');
     const command = candidate.kind === 'managed'
-      ? piHostCommand(this.nodePath(), 'update-managed', { node: this.nodePath(), pi: candidate.path })
-      : piHostCommand(this.nodePath(), 'update-npm', { node: this.nodePath(), prefix: candidate.prefix, version: release.version, packageSha256: release.packageSha256, lockSha256: release.lockSha256 });
+      ? piHostCommand(this.nodePath(), 'update-managed', { node: this.nodePath(), pi: candidate.path, protocol })
+      : piHostCommand(this.nodePath(), 'update-npm', { node: this.nodePath(), prefix: candidate.prefix, version: release.version, packageSha256: release.packageSha256, lockSha256: release.lockSha256, protocol });
     // The npm update installs Pi's whole release lockfile, like Railyard's own install.
     const { stdout } = await this.run(command, piHostInput(candidate.kind === 'managed' ? null : { packageJson: release.packageJson, packageLock: release.packageLock }), PI_INSTALL_TIMEOUT_MS);
     const result = parseKeyValues(stdout);
     if (result.result === 'unsafe') throw unsafeFolder(this.alias, result);
     if (result.result === 'busy') throw setupBusy(this.alias);
+    // Pi started working after the wait: nothing was changed, and fixPi waits again.
+    if (result.result === 'pi_busy') throw new HostError(`Pi on ${this.alias} is working.`, 'pi_busy_again');
     if (result.result !== 'ok' || !isSupportedVersion(result.version ?? '')) return null;
     this.pi = { path: candidate.path, version: result.version, source: candidate.kind, onPath: candidate.onPath, updated: true, from: candidate.version };
     this.facts = { ...this.facts, pi: this.pi.version, piPath: this.pi.path };

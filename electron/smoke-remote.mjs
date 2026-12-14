@@ -43,6 +43,8 @@ const sshLog = join(root, 'ssh-args.log');
 // This computer's Pi agent folder for every launch, so the real ~/.pi is never read.
 const localAgent = join(root, 'local-agent');
 let app;
+// T6.6: a second Railyard instance, with its own profile, at the same time as `app`.
+let appB;
 // H0: fake Pi's provider error for 'simulate provider error', which must never reach the console.
 const azureError = 'Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.';
 let consoleOutput = '';
@@ -1042,8 +1044,74 @@ try {
   assert.ok(!homeLog.includes('E2-kept'), 'relay.log has no terminal output');
   await quit();
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, a reattached terminal that exits closing its tab with no shell started again (C1, C2), the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6), and archiving remote sessions (A1: an archived session last seen working doesn't reconnect its host at launch and unarchiving does; archiving closes its terminals on the host and the relay then shuts down when idle; the relay's log and the cached transcript unchanged), and renaming a remote session by hand (J: from its row with the keyboard; the relay's meta and event log get it, never relay.log; a second client catches up on it, and its rename shows here live), and host terminals (E2: from the host's page, in the host's home folder; git clone there, then New session on the host in the clone with a reply; two at once; one survives quit and is reattached after a relaunch).`);
+  // T6.6: two Railyard windows on one remote terminal. Railyard opens one window, so this runs
+  // two packaged instances at once (no single-instance lock; each its own --user-data-dir), both
+  // clients of the same relay. A opens a terminal for the session; B opens the session and
+  // reattaches the same terminal from the relay's list. Typing in either reaches the shell and
+  // both see the output; closing it in A closes B's tab.
+  const profileB = join(root, 'profile-b');
+  await mkdir(join(profileB, 'sessions'), { recursive: true });
+  const sharedTitle = 'Renamed by the second client';
+  const sharedEntry = JSON.parse(await readFile(join(profile, 'sessions', 'index.json'), 'utf8')).sessions.find((entry) => entry.id === sessionId);
+  assert.equal(sharedEntry.title, sharedTitle);
+  await writeFile(join(profileB, 'hosts.json'), JSON.stringify({ version: 1, hosts: [{ id: remoteOne.id, kind: 'ssh', label: 'Remote one', alias: 'dev@remote-one', autoReconnect: true }] }));
+  await writeFile(join(profileB, 'sessions', 'index.json'), JSON.stringify({ version: 1, sessions: [{
+    id: sessionId, host: { kind: 'ssh', id: remoteOne.id }, title: sharedTitle, cwd: sharedEntry.cwd, modelId: sharedEntry.modelId, effort: sharedEntry.effort,
+    createdAt: sharedEntry.createdAt, updatedAt: sharedEntry.createdAt, state: 'idle',
+  }] }));
+  page = await launch();
+  await rows(page).filter({ hasText: sharedTitle }).click();
+  await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
+  await panelButtons().getByRole('button', { name: 'Terminal' }).click();
+  await page.locator('.side-panel-content:not([hidden]) .xterm').click();
+  await expect.poll(() => screen(page), { timeout: 20_000 }).toContain('$');
+  const sharedShell = Number(await run(page, 'echo $$'));
+  assert.ok(alive(sharedShell), 'the shell runs on the (fake) host');
+  appB = await electron.launch({ executablePath, args: [`--user-data-dir=${profileB}`], env: baseEnv });
+  appB.process().stdout?.on('data', (chunk) => { consoleOutput += chunk; });
+  appB.process().stderr?.on('data', (chunk) => { consoleOutput += chunk; });
+  const pageB = await appB.firstWindow();
+  pageB.on('console', (entry) => { consoleOutput += `${entry.text()}\n`; });
+  pageB.on('pageerror', (error) => console.error(error));
+  await expect(pageB.getByLabel('Model')).toHaveValue('test/test-model');
+  await rows(pageB).filter({ hasText: sharedTitle }).click();
+  await expect(hostRow(pageB).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
+  const tabB = pageB.getByRole('tab', { name: /^Terminal/u });
+  await expect(tabB).toHaveCount(1, { timeout: 20_000 });
+  await tabB.click();
+  await pageB.locator('.side-panel-content:not([hidden]) .xterm').click();
+  await expect.poll(() => screen(pageB), { timeout: 20_000 }).toContain('$');
+  // Typed in A: both see the output.
+  await page.locator('.side-panel-content:not([hidden]) .xterm').click();
+  await page.keyboard.type('echo "T66-from-A-$((6*7))"');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => screen(page), { timeout: 15_000 }).toContain('T66-from-A-42');
+  await expect.poll(() => screen(pageB), { timeout: 15_000 }).toContain('T66-from-A-42');
+  // Typed in B: it reaches the same shell, and both see the output.
+  await pageB.keyboard.type('echo "T66-from-B-$((7*8))"');
+  await pageB.keyboard.press('Enter');
+  await expect.poll(() => screen(pageB), { timeout: 15_000 }).toContain('T66-from-B-56');
+  await expect.poll(() => screen(page), { timeout: 15_000 }).toContain('T66-from-B-56');
+  assert.equal(Number(await run(pageB, 'echo $$')), sharedShell, 'B types into the same shell');
+  // Closed in A: the shell ends on the host and B's tab closes too.
+  await page.getByRole('tab', { name: 'Terminal 1' }).click();
+  await page.getByRole('button', { name: 'Close Terminal 1' }).click();
+  await expect(page.getByRole('tab', { name: /^Terminal/u })).toHaveCount(0);
+  await expect.poll(() => alive(sharedShell), { timeout: 10_000 }).toBe(false);
+  await expect(tabB).toHaveCount(0, { timeout: 15_000 });
+  assert.ok(!(await readFile(join(relayDir, 'relay.log'), 'utf8')).includes('T66-from'), 'relay.log has no terminal output');
+  {
+    const exitedB = new Promise((resolve) => appB.process().once('exit', resolve));
+    await appB.evaluate(({ app }) => { setTimeout(() => app.quit(), 0); });
+    await exitedB;
+    appB = undefined;
+  }
+  await quit();
+
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, a reattached terminal that exits closing its tab with no shell started again (C1, C2), the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6), and archiving remote sessions (A1: an archived session last seen working doesn't reconnect its host at launch and unarchiving does; archiving closes its terminals on the host and the relay then shuts down when idle; the relay's log and the cached transcript unchanged), and renaming a remote session by hand (J: from its row with the keyboard; the relay's meta and event log get it, never relay.log; a second client catches up on it, and its rename shows here live), and host terminals (E2: from the host's page, in the host's home folder; git clone there, then New session on the host in the clone with a reply; two at once; one survives quit and is reattached after a relaunch), and two app instances on one remote terminal (T6.6: input from either reaches it, both see the output, closing it in one closes the other's tab).`);
 } finally {
+  const childB = appB?.process();
+  try { childB?.kill('SIGKILL'); } catch {}
   const child = app?.process();
   try {
     await Promise.race([app?.close(), new Promise((resolve) => setTimeout(resolve, 10_000))]);

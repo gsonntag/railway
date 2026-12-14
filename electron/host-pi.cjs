@@ -222,11 +222,13 @@ function checkedRelease(release) {
 // The JavaScript sent on stdin to `'<node>' - <op> <base64url JSON>`, run by the Node.js the
 // setup chose. PAYLOAD (Railyard's pinned release files, for `install`) is prepended. Prints
 // key=value lines only, never npm's or Pi's output.
-//   busy            busy=<yes|no|unknown>: whether the relay on this host is running a Pi turn
+//   busy            busy=<yes|no|unknown>: whether Pi works for someone in this host's relay
+//                   (a turn, a commit message, Test Pi)
 //   install         installs the pinned Pi in ~/.railyard/pi/<version> with `npm ci`
 //   update-npm      the pinned Pi and every package of its lockfile (`npm ci`), put in place in
 //                   the npm global prefix it came from
 //   update-managed  Pi's own `pi update --self`
+// Both updates hold the relay (no new Pi work) while they run, or print result=pi_busy.
 const PI_HOST_SCRIPT = String.raw`
 const fs = require('node:fs');
 const path = require('node:path');
@@ -239,15 +241,26 @@ const base = path.join(home, '.railyard', 'pi');
 const out = (values) => { for (const [key, value] of Object.entries(values)) process.stdout.write(key + '=' + value + '\n'); };
 const PACKAGE = '@earendil-works/pi-coding-agent';
 
-function busy() {
+// A conversation with the relay on this host, if one runs: hello, then ask(send, answer) gets
+// each response. done(value) ends it; with keep, the connection stays open (a Pi update holds
+// the relay while it runs) and release() closes it later. No relay: done('none').
+function relay(ask, done) {
   const net = require('node:net');
   const socket = net.createConnection(path.join(home, '.railyard', 'relay', 'relay.sock'));
   let buffer = '';
   let answered = false;
-  const timer = setTimeout(() => done('unknown'), 10000);
+  const timer = setTimeout(() => finish('unknown'), 10000);
   // No process.exit: stdout may be a pipe that is written asynchronously (macOS).
-  function done(value) { if (answered) return; answered = true; clearTimeout(timer); out({ busy: value }); socket.destroy(); }
-  socket.on('error', (error) => done(['ENOENT', 'ECONNREFUSED', 'ENOTSOCK'].includes(error.code) ? 'no' : 'unknown'));
+  function finish(value, keep = false) {
+    if (answered) return;
+    answered = true;
+    clearTimeout(timer);
+    if (!keep) socket.destroy();
+    done(value, () => socket.destroy());
+  }
+  const send = (id, type) => socket.write(JSON.stringify({ id, type }) + '\n');
+  socket.on('error', (error) => finish(['ENOENT', 'ECONNREFUSED', 'ENOTSOCK'].includes(error.code) ? 'none' : 'unknown'));
+  socket.on('close', () => finish('unknown'));
   socket.on('connect', () => socket.write(JSON.stringify({ id: 'hello', type: 'hello', protocol: args.protocol }) + '\n'));
   socket.on('data', (chunk) => {
     buffer += chunk;
@@ -256,12 +269,52 @@ function busy() {
       const line = buffer.slice(0, index);
       buffer = buffer.slice(index + 1);
       let message;
-      try { message = JSON.parse(line); } catch { return done('unknown'); }
+      try { message = JSON.parse(line); } catch { return finish('unknown'); }
       if (message.type !== 'response') continue;
-      if (!message.ok) return done('unknown');
-      if (message.id === 'hello') socket.write(JSON.stringify({ id: 'list', type: 'list_sessions' }) + '\n');
-      else if (message.id === 'list') return done(Array.isArray(message.data?.sessions) && message.data.sessions.some((session) => session?.state === 'working') ? 'yes' : 'no');
+      if (message.id === 'hello') {
+        if (!message.ok) return finish('unknown');
+        ask(send, null, finish);
+      } else ask(send, message, finish);
     }
+  });
+}
+// Whether Pi works for someone (a turn, a commit message, Test Pi). A relay older than pi_busy
+// is asked for its sessions instead.
+function askBusy(send, message, finish) {
+  if (!message) return send('busy', 'pi_busy');
+  if (message.id === 'busy') {
+    if (message.ok) return finish(message.data?.busy === false ? 'no' : 'yes');
+    if (message.code !== 'unknown_request') return finish('unknown');
+    return send('list', 'list_sessions');
+  }
+  if (message.id === 'list') {
+    if (!message.ok || !Array.isArray(message.data?.sessions)) return finish('unknown');
+    return finish(message.data.sessions.some((session) => session?.state === 'working') ? 'yes' : 'no');
+  }
+}
+function busy() {
+  relay(askBusy, (value) => out({ busy: value === 'none' ? 'no' : value }));
+}
+// Before Pi is updated in place: no Pi work may run, and none may start until the update ends.
+// The relay holds new work while this connection is open (pi_hold), so the check and the update
+// can't be raced. A relay older than pi_hold is only asked whether Pi is busy. Otherwise prints
+// result=pi_busy and changes nothing.
+function holdPi(update) {
+  const run = (release) => {
+    try { update(); } catch { out({ result: 'failed' }); }
+    release();
+  };
+  relay((send, message, finish) => {
+    if (!message) return send('hold', 'pi_hold');
+    if (message.id === 'hold') {
+      if (message.ok) return finish(message.data?.held === true ? 'held' : 'busy', message.data?.held === true);
+      if (message.code !== 'unknown_request') return finish('unknown');
+      return askBusy(send, null, finish);
+    }
+    askBusy(send, message, finish);
+  }, (value, release) => {
+    if (value === 'held' || value === 'none' || value === 'no') run(release);
+    else out({ result: 'pi_busy' });
   });
 }
 
@@ -487,8 +540,8 @@ function updateManaged() {
 try {
   if (op === 'busy') busy();
   else if (op === 'install') { watch(); install(); }
-  else if (op === 'update-npm') { watch(); updateNpm(); }
-  else if (op === 'update-managed') { watch(); updateManaged(); }
+  else if (op === 'update-npm') { watch(); holdPi(updateNpm); }
+  else if (op === 'update-managed') { watch(); holdPi(updateManaged); }
   else out({ result: 'failed' });
 } catch {
   out({ result: 'failed' });

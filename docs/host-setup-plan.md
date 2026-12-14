@@ -184,6 +184,18 @@ Do the following:
 
 Built goal by goal on `host-setup-impl`, one commit per goal (H0 first; H6 in two parts, code then documentation and real checks). The subsections below record the environment, every acceptance criterion's result, the real checks, and the decisions this plan didn't cover.
 
+### Platforms
+
+Updated at the end of the final job ([`final-plan.md`](final-plan.md)).
+
+| Platform | Result | Who and how |
+| --- | --- | --- |
+| macOS arm64 | Passed | The user, on a real Mac, branch `macos-fixes-mac` (up to `c309653`): unit and browser tests and the packaged app's smoke tests (local, and remote hosts through the fake `ssh`), including the fake-ssh host tests (H1 to H6); the symlinked-home fix `34d6488` was found there |
+| Linux arm64 | Passed | Claude, on the development machine (Ubuntu 24.04.4 LTS arm64): the full gate (`typecheck`, `test`, `test:browser`, `package`, `xvfb-run -a npm run test:app`), real `ssh` to Docker sshd containers, and real Pi 1.10.0 with Azure (below). |
+| Linux x64 (Ubuntu packaged smoke under qemu) | Not run | The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root. |
+| macOS x64 (darwin-x64) | Not run | No Intel Mac. |
+| A real macOS machine as a remote host over sshd | Not run | No macOS sshd host available. |
+
 ### Environment
 
 - **This computer:** Ubuntu 24.04.4 LTS aarch64 (Oracle Cloud VM, 4 cores), Node.js v22.22.2, Electron 45.7.0, OpenSSH 9.6p1, Docker 29.4.2, Xvfb for the packaged app. Local Pi 1.10.0 (npm global).
@@ -219,15 +231,15 @@ Built goal by goal on `host-setup-impl`, one commit per goal (H0 first; H6 in tw
 | H3.5 `~/.pi` never deleted or rewritten | Passed | Fake ssh hashes. Real: `railyard-fresh1`, `~/.pi` hashed before and right after the Pi step. |
 | H4.1 Unknown key: right fingerprint; accept adds it and connects; decline writes nothing | Passed | `electron/host-fixes.test.cjs`, packaged smoke. Real: `railyard-fresh1` and `railyard-fresh2`, fingerprints equal to `ssh-keygen -lf` of the host's key files, temporary `known_hosts`. |
 | H4.2 A changed key is never accepted; only `ssh-keygen -R` is offered | Passed | `electron/host-fixes.test.cjs`. Real: `railyard-fresh1`, temporary `known_hosts` stayed byte-identical. |
-| H4.3 Linger enabled; a refusal falls back to the `sudo` command | Passed | Fake ssh. Real: `railyard-host3` enabled with polkitd; `railyard-host1` refused, and the `sudo` command (run as root in the container) worked. |
+| H4.3 Linger enabled; a refusal falls back to the `sudo` command | Passed | Fake ssh. Real: `railyard-host3` enabled with polkitd; `railyard-host1` refused, and the `sudo` command (run as root in the container) worked. Later (2026-12-14) the assisted `sudo loginctl enable-linger` ran for real in a terminal on `railyard-linger1` and the host connected (*Assisted terminals for real*). |
 | H4.4 Pi not signed in → Connected after the Pi setup copy only | Passed | `electron/host-fixes.test.cjs`, packaged smoke. Real: `railyard-fresh2` in the end-to-end run, with a marker key. |
 | H5.1 Refused key → `ssh-copy-id`, then the host connects | Passed | `electron/host-assist.test.cjs` (real node-pty, fake `ssh-copy-id`), `tests/host-assist.spec.ts`, packaged smoke. Real: password-only user `pwuser` on `railyard-fresh1`. |
 | H5.2 Commands built from validated values, shown exactly as run | Passed | `electron/host-assist.test.cjs` feeds every shown line through `sh` and gets the same array; hostile values are refused. |
 | H5.3 Railyard never types into the terminal or reads it | Passed | `electron/host-assist.test.cjs`: host setup's only call on the terminal service is one `open`, and it gets only the exit code. |
 | H6.1 Each explain-only case has its own message | Passed | `electron/host-maintenance.test.cjs`, fake ssh (disk space, unsupported OS and CPU, musl, foreign relay folder, relay that won't start with its log lines). Real: Alpine container, `unsupported_musl`. |
 | H6.2 Removal stops the relay, deletes `~/.railyard`, keeps `~/.pi`; adding again starts from scratch | Passed | `electron/host-maintenance.test.cjs`, `tests/host-maintenance.spec.ts`, packaged smoke. Real: `railyard-fresh2` in the end-to-end run. |
-| H6.3 Fresh Ubuntu → Connected with only the host-key accept and the Pi setup copy; a real prompt gets a reply | Passed, except the real prompt: not run | Real: `railyard-fresh2`, `tests/real-ssh/host-setup-e2e.cjs` (below). The real prompt needs a real API key, and none was available. |
-| H6.4 The same on a macOS host | Not run | No macOS host was reachable. |
+| H6.3 Fresh Ubuntu → Connected with only the host-key accept and the Pi setup copy; a real prompt gets a reply | Passed | Real: `railyard-fresh2`, `tests/real-ssh/host-setup-e2e.cjs` (below, marker key). Real prompt (2026-12-14): `railyard-realpi1`, `tests/real-ssh/real-pi-e2e.cjs` with this computer's real Azure setup, `azure/gpt-6.2-sol` replied (see [Real Pi end-to-end check](#real-pi-end-to-end-check)). |
+| H6.4 The same on a macOS host | Not run | No macOS sshd host available. The fake-ssh host tests ran on the user's Mac, where the relay runs on macOS. |
 
 ### Real end-to-end check (H6.3)
 
@@ -245,7 +257,25 @@ Built goal by goal on `host-setup-impl`, one commit per goal (H0 first; H6 in tw
 - **Nothing leaked.** The marker key and the base URL were not in `relay.log`, `hosts.json` or the console output.
 - **Remove Railyard from this host:** `~/.railyard` gone, the relay stopped, `~/.pi` unchanged (hashed). **Connect** then set the host up from scratch in 11 s (Node.js and Pi installed again) and reached Connected.
 - The whole run took 45 s. This computer's `~/.ssh` and `~/.pi` setup files had the same hashes before and after. The container was removed afterwards.
-- **Not run: a real prompt reply.** It needs a real API key. None was available, so the marker key gets only as far as Connected and `pi auth check` ready.
+- **A real prompt reply** was not run in this run (marker key). It was run later with a real key: see the next section.
+
+### Real Pi end-to-end check
+
+`node tests/real-ssh/real-pi-e2e.cjs railyard-realpi1 172.29.0.31`, 2026-12-14, on a new container from `railyard-fresh-host:24.04` on `railyard-test-net` (the first two runs found harness problems: a fresh real Pi says `pi_no_models`, not `pi_signin`, and the harness had no open session, so the 10 s idle disconnect closed the relay during `apt-get install git`; the script now calls `openSession` as the window does). The third run is recorded. It goes through Railyard's own `HostRegistry`, `RemoteTerminals`, `terminals:*`, `git:*`, `git:commit-message` and `hosts:open-fix-terminal` handlers, with a temporary data folder, a new key pair, a throwaway `ssh_config` and an empty `known_hosts` under `/tmp`.
+
+- **This computer's real Pi setup is the source.** The copy's local end is the real `~/.pi/agent` (read only, through `localCopyEnd`), and the registry's environment has only `PATH`, a temporary `HOME`, the ssh config and `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_BASE_URL` (no `ANTHROPIC_*` or other variables). This computer's Pi 1.10.0 ran only inside the copy's own temporary folders. `auth.json`, `settings.json` and `models-store.json` in `~/.pi/agent` (there is no `models.json`) and `~/.ssh` had the same hashes before and after all runs.
+- **Add host → Trust and connect** (fingerprints equal `ssh-keygen -lf` on the container) → automatic, 12 s: Node.js v22.24.0 and Pi 1.10.0 installed, relay started, stopped at Pi sign-in with **`pi_no_models`** (a fresh real Pi has no provider, so it lists no models) and *Copy Pi setup from this computer…*.
+- **Copy.** Plan rows: `azure/key` will_add (checked), `azure/baseUrl` will_add (checked), `openai-codex` account (no checkbox); selection will_add, 3 models. Only the `azure` rows were applied. Result: added `azure`, selection `added`, refresh `connected`; all 11 steps passed, 20 s from Add host. The only user actions were the host-key accept and the copy.
+- **On the host:** `auth.json` holds only `azure`, and its key equals this computer's (compared in memory, never printed); `models.json` has `providers.azure.baseUrl` equal to this computer's `AZURE_OPENAI_BASE_URL` and no model definitions; `settings.json` `enabledModels` is `azure/gpt-6.2-sol`, `azure/gpt-6-luna`. This computer's third entry, `azure/grok-4.7`, and its default `openai/gpt-5.5` were left out, since Pi there doesn't know them. The host's catalog (`inspect`, what the picker lists) is ready with 2 azure models, both selection entries are in it, and no entry names an unknown model. Modes 700 for the folder, 600 for every file. `pi auth check --provider azure`: ready.
+- **Real prompt.** A remote session in a new folder `~/realpi-work-<tag>`, model `azure/gpt-6.2-sol`, thinking low: "Reply with the word ok and nothing else." settled without failure, reply 2 characters, "ok".
+- **Nothing leaked.** The key and the base URL were not in `relay.log`, `hosts.json`, the captured console or the printed results.
+- **Cleanup.** `~/.pi` (with the key) was deleted on the host, then the container (with its volumes) and `railyard-test-net` were removed.
+- Side-panel steps of the same run (edit, Diff, AI message, commit, push, terminal across a restart): `side-panel-plan.md`, *End-to-end check with real Pi*. Real prompts in all runs: at most 5, each one line (run 1: none; run 2: 2, the second cut off by the idle disconnect; run 3: 3, including one AI commit message). Test Pi was not used.
+
+### Assisted terminals for real (2026-12-14)
+
+- **`pi auth login`.** On `railyard-realpi1` at `pi_no_models` the app offers no sign-in (it needs a provider name, which only `pi_signin` gives), so `hosts:open-fix-terminal` refused with "doesn't need this fix now". The script then built the command with the same code (`SshHost.assistedCommand('pi_login', …)` with the recorded Node.js and Pi paths, provider `openai-codex`, the account the copy dialog names) and opened it with `TerminalService.open` on this computer (node-pty, real `ssh -t`): `ssh -t <Railyard's options> -F <temp config> railyard-realpi1 env PATH=/home/railyard/.railyard/node/v22.24.0/bin:/usr/local/bin:/usr/bin:/bin /home/railyard/.railyard/pi/1.10.0/node_modules/.bin/pi auth login openai-codex`. It showed "Open this URL to sign in:", an `https://auth.openai.com/oauth/authorize?…` URL, "A browser window should open. Complete login to finish.", the hint to use `--no-browser` for a device code, and "Complete login in your browser, or paste the authorization code / redirect URL here: (http://localhost:1455/auth/callback):". Nothing was typed; Ctrl-C ended it with exit code 1 and the host's `~/.pi` got no key.
+- **`sudo loginctl enable-linger`** (`node tests/real-ssh/sudo-linger-check.cjs <folder> railyard-linger1`): a container from `tests/real-ssh/host.sh up railyard-linger1 172.29.0.32 kill` (`railyard-test-host:24.04`, KillUserProcesses=yes, no polkit), where root installed `sudo` 1.9.15p5 and added `railyard ALL=(root) NOPASSWD: /usr/bin/loginctl` (neither image has sudo). Add host stopped at `linger`; the one-click fix was refused and offered the sudo command; `hosts:open-fix-terminal` ran `ssh -t <Railyard's options> -F <temp config> railyard-linger1 sudo loginctl enable-linger railyard` in a node-pty terminal (it showed only "Connection to 172.29.0.32 closed."), exit 0. Setup then ran again by itself: linger and every later step passed, Connected, and logind recorded linger for `railyard`. Linger was disabled and the container removed afterwards.
 
 ### Alpine (musl)
 
@@ -323,7 +353,7 @@ Confirmed from Pi's own package and installer, not guessed. Sources: the Pi 1.9.
 
 **Tests:** fake hosts `password-only*` (refuses keys until the fake `ssh-copy-id`, which asks for a password without echo, adds `~/.ssh/authorized_keys`) and `twofactor*`; fake `ssh-add` (`RAILYARD_FAKE_SSH_AGENT`). `electron/host-assist.test.cjs` runs the real `TerminalService` (node-pty) with the fake ssh-copy-id: the test types the password through `terminals:input`, the host then connects, and host setup's calls on the service are exactly one `open`. `tests/host-assist.spec.ts` covers the buttons and the tab; `electron/smoke-remote.mjs` does the same in the packaged app.
 
-**Real check** (`node tests/real-ssh/assist-check.cjs railyard-fresh1 172.29.0.20`): a new user `pwuser` with a random password and no authorized key, and an sshd drop-in allowing passwords for that user only. With a temporary HOME, key pair, ssh config and known_hosts on this computer and no agent: the checks stopped at sign-in (`Permission denied (publickey,password)`), offering `ssh-copy-id -F <temp config> pw-fresh1`. The handler opened the real `ssh-copy-id` in a node-pty terminal; the check script, playing the user, typed the password at its prompt; it exited 0 and the key was in `~pwuser/.ssh/authorized_keys`. Setup then ran again by itself: sign-in passed, Railyard's Node.js and Pi were installed and the relay started, ending at Pi's sign-in step (`pi_no_models`, a fresh Pi). `~/.ssh` on this computer had the same hashes before and after; the user and the drop-in were removed afterwards. Not run for real: `sudo` linger, `pi auth login` and git installs in a terminal (their commands are unit-tested, and the terminal path is the same).
+**Real check** (`node tests/real-ssh/assist-check.cjs railyard-fresh1 172.29.0.20`): a new user `pwuser` with a random password and no authorized key, and an sshd drop-in allowing passwords for that user only. With a temporary HOME, key pair, ssh config and known_hosts on this computer and no agent: the checks stopped at sign-in (`Permission denied (publickey,password)`), offering `ssh-copy-id -F <temp config> pw-fresh1`. The handler opened the real `ssh-copy-id` in a node-pty terminal; the check script, playing the user, typed the password at its prompt; it exited 0 and the key was in `~pwuser/.ssh/authorized_keys`. Setup then ran again by itself: sign-in passed, Railyard's Node.js and Pi were installed and the relay started, ending at Pi's sign-in step (`pi_no_models`, a fresh Pi). `~/.ssh` on this computer had the same hashes before and after; the user and the drop-in were removed afterwards. Not run for real in this check: `sudo` linger, `pi auth login` and git installs in a terminal (their commands are unit-tested, and the terminal path is the same). `sudo` linger and `pi auth login` (opened, then cancelled) were run for real later: see *Assisted terminals for real*. The git install was not.
 
 ### Deviations and decisions
 
@@ -406,16 +436,30 @@ Reported by the review as plausible and **not fixed**:
 - Processes that startup files start with `setsid` escape the environment probe's process-group kill.
 - `pi update --self` (Pi's own installer) is unpinned and writes under `~/.pi/agent/install`.
 
+### Plausible findings: final decision
+
+| Finding | Decision |
+| --- | --- |
+| The busy check before a Pi update is weak | Fixed (101fe05). The relay answers `pi_busy` (a turn from the moment a prompt is accepted, a commit message, Test Pi, `/compact`) and grants `pi_hold` to one connection; while it is open, `start_session`, `prompt`, `session_command`, `commit_message` and `test_pi` are refused (`pi_updating`, "Pi is being updated on this host. Try again in a minute."). The update scripts take the hold right before changing anything (an older relay: the busy check again) and print `result=pi_busy` if Pi got busy, after which main waits again. Main's wait treats "unknown" as busy, gives up after 15 minutes with a message (`pi_busy`), and ends at once on `cancel()`, also on the Pi setup copy's `prepareRelay` path. Tests: `relay/side-panel.test.cjs` (two), `host-pi.test.cjs` (two). |
+| `PI_CODING_AGENT_DIR` set in the login shell is ignored | Not fixed: the Pi setup copy (`railyard-relay pi-setup`) runs without the login shell and must read and write the folder Pi uses, so the relay's own value stays the one both use. |
+| The shell-environment marker is visible to `.bashrc` | Fixed (4bbf4ae): the dump is bracketed by `<marker>{` and `}<marker>`, which printing the marker (echo, env) never produces. Test: `relay/shell-env.test.cjs`; checked in dash, bash, zsh, fish and csh. |
+| Processes that startup files start with `setsid` escape the probe's kill | Not fixed: they leave the probe's process group and session, so the relay can't find them portably; the same files start them in every login shell of that user. |
+| `pi update --self` is unpinned | Not fixed: Pi's own installer takes no version; Railyard checks the result is 1.9.1 or newer (see Open problems). |
+
 ### Not run
 
-- **A real Pi prompt reply on a host (H6.3).** It needs a real API key; none was available. The end-to-end run stops at Connected with `pi auth check` ready for the marker key, and at Test Pi showing Pi's own errors.
-- **macOS as a host (H6.4).** None was reachable.
+- **macOS as a host (H6.4).** No macOS sshd host available.
+- **Linux x64, as a client or a host.** The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root.
+- **macOS x64.** No Intel Mac.
 - **The real `dev` host.** Its two cases (Node.js v18 first on PATH with nvm's v22, and Azure settings below the `.bashrc` guard) were rebuilt as fake hosts, and the `.bashrc` case also on `railyard-fresh2`.
-- **Assisted terminals for real:** `sudo loginctl enable-linger`, `pi auth login` and git installs. Their commands are unit-tested and the terminal path is the one `ssh-copy-id` used for real.
+- **Assisted git install in a real terminal.** Its command is unit-tested and the terminal path is the one `ssh-copy-id`, `sudo loginctl` and `pi auth login` used for real. `pi auth login` was opened and cancelled, not completed (no sign-in was made).
+- **The assisted sign-in at `pi_no_models`.** A fresh real Pi stops there, not at `pi_signin`, so the app offers only *Copy Pi setup*; see Open problems.
 - **Updating a Pi from Pi's own installer** (`pi update --self`) on a real host: fake ssh only.
 - **A real host with too little disk space, a foreign-owned relay folder, or a relay that won't start:** fake ssh only.
 
 ### Open problems
+
+- **No assisted sign-in on a fresh Pi.** Real Pi 1.10.0 with no provider lists no models, so setup stops at `pi_no_models`, which has no provider to name and so no *Sign in…* button; only *Copy Pi setup* is offered. A user with only an account sign-in (no API key here) has to run `pi auth login <provider>` on the host themselves. Offering the account providers from this computer's Pi setup there is a possible follow-up.
 
 - **No offline install for Pi.** Pi is 123 npm packages, some for one platform, so there is no single archive to upload. A host whose npm can't reach the registry gets an explanation.
 - **`pi update --self` can't be pinned.** It goes to pi.dev's latest release with pi.dev's lockfile. Railyard only checks the result is 1.9.1 or newer.

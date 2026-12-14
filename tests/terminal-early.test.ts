@@ -38,3 +38,15 @@ test('the buffer is bounded: per terminal, in terminals, in closed IDs, and in t
   assert.equal(early.add('c1', 'reused', 2000), true, 'the oldest closed ID is forgotten');
   assert.equal(early.add('c4', 'late', 2000), false);
 });
+
+test('an exit before the claim is kept with the output and handed over once', () => {
+  const early = new EarlyOutput<{ exitCode: number }>();
+  early.add('t1', 'cannot start', 0);
+  assert.equal(early.exit('t1', { exitCode: 2 }, 1), true);
+  assert.equal(early.add('t1', 'after exit', 2), false);
+  assert.deepEqual(early.claim('t1', 3), { chunks: ['cannot start'], exit: { exitCode: 2 } });
+  assert.deepEqual(early.claim('t1', 4), { chunks: [] });
+  early.closed('t2');
+  assert.equal(early.exit('t2', { exitCode: 0 }, 5), false, 'a closed terminal keeps no exit');
+  assert.equal(early.size, 0);
+});

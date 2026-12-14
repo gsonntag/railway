@@ -430,6 +430,15 @@ class HostRegistry {
     else delete host.record.extensions;
     this.save();
     if (host.connected && hasFeature(host, 'pi_commands')) await host.request('set_extensions', { enabled }, 30_000).catch(() => {});
+    else if (host.connecting) {
+      // A connect on its way was made with the old setting: it sends this one instead, and if
+      // its relay already heard the old one, it hears this one once connected.
+      if (host.pending) host.pending.extensions = enabled;
+      host.connecting.then(() => {
+        if ((host.record.extensions === true) !== enabled || !host.connected || !hasFeature(host, 'pi_commands')) return undefined;
+        return host.request('set_extensions', { enabled }, 30_000);
+      }).catch(() => {});
+    }
     host.emit('status', host.info());
     return { extensions: enabled };
   }
@@ -975,6 +984,8 @@ class HostRegistry {
     const cursor = this.cursor(sessionId);
     if (seq <= cursor) return; // Already applied.
     if (seq !== cursor + 1) {
+      // A catch-up on its way (a relay-log reset replaying from 0) will bring it, in order.
+      if (this.syncing.has(sessionId)) return;
       // A gap should not happen; resubscribe from what the cache has.
       this.syncing.delete(sessionId);
       this.subscribe(host, sessionId).catch(() => {});

@@ -38,6 +38,9 @@ class RelayClient extends EventEmitter {
       if (!pending) return;
       this.pending.delete(message.id);
       clearTimeout(pending.timer);
+      // Where an attach's reply (a terminal's recent output) sits among the terminal's live
+      // output: emitted here, in stream order, before anything after the reply is handled.
+      if (message.ok && pending.attach) this.emit('terminal', { event: 'attached', ...pending.attach });
       if (message.ok) pending.resolve(message.data);
       else pending.reject(new RelayError(typeof message.error === 'string' ? message.error : 'The relay could not complete that request.', message.code, { restarting: message.restarting === true, relayVersion: message.relayVersion, protocol: message.protocol }));
     } else if (message?.type === 'event' && typeof message.sessionId === 'string' && ID_PATTERN.test(message.sessionId) && Number.isSafeInteger(message.seq) && message.seq >= 1
@@ -68,6 +71,9 @@ class RelayClient extends EventEmitter {
     const id = `r${++this.sequence}`;
     return new Promise((resolve, reject) => {
       const entry = { resolve, reject, type, timer: null };
+      if (type === 'terminal_attach' && typeof params.terminalId === 'string') {
+        entry.attach = { ...(params.home === true ? { home: true } : { sessionId: params.sessionId }), terminalId: params.terminalId };
+      }
       entry.arm = () => {
         clearTimeout(entry.timer);
         entry.timer = setTimeout(() => {

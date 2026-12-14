@@ -225,6 +225,18 @@ One commit per goal, T1 to T7, each passing `npm run typecheck`, `npm test` and 
 
 Implemented on branch `side-panel-impl`, based on `remote-hosts-integration`, December 2026. One commit per goal, T1 to T6, then this documentation (T7).
 
+### Platforms
+
+Updated at the end of the final job ([`final-plan.md`](final-plan.md)).
+
+| Platform | Result | Who and how |
+| --- | --- | --- |
+| macOS arm64 | Passed up to `c309653` | The user, on a real Mac, branch `macos-fixes-mac` (up to `c309653`): unit and browser tests and the packaged app's smoke tests (local, and remote hosts through the fake `ssh`): T1 to T5, T2's local terminals with node-pty, and T6 with the fake `ssh`, where the relay ran on the Mac and found that BSD `script` can't run terminals (`5a124b2`). The final fixes (C1, C2, the A3 fixes, T6.6 in the packaged app) came later and were not run on a Mac |
+| Linux arm64 | Passed | Claude, on the development machine (Ubuntu 24.04.4 LTS arm64): the full gate (`typecheck`, `test`, `test:browser`, `package`, `xvfb-run -a npm run test:app`), real `ssh` to `railyard-host3`, and real Pi 1.10.0 with Azure (*End-to-end check with real Pi*). |
+| Linux x64 (Ubuntu packaged smoke under qemu) | Not run | The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root. |
+| macOS x64 (darwin-x64) | Not run | No Intel Mac. |
+| A real macOS machine as a remote host over sshd | Not run | No macOS sshd host available. |
+
 ### Environment
 
 - Client: Ubuntu 24.04.4 LTS arm64 (aarch64), Node 22.22.2, git 2.43.0.
@@ -243,11 +255,11 @@ Implemented on branch `side-panel-impl`, based on `remote-hosts-integration`, De
 | T1.3 resize within 420px and 360px; width kept after relaunch | Passed | Browser tests, by pointer and keyboard |
 | T1.4 sheet at 850×560 that Esc closes; side by side at 1280×800 | Passed | Browser tests, screenshots `review/side-panel-850x560-linux.png` and `review/side-panel-1280x800-linux.png` (not committed, per repo convention) |
 | T1.5 keyboard only, accessible names | Passed | Browser tests |
-| T2.1 login shell in the session folder | Passed on Linux | Unit tests (`runner/terminal.test.cjs`); packaged smoke on Linux (`pwd`, login shell). macOS not run |
-| T2.2 typing, Ctrl-C, colors, full-screen program, resize, `tput cols` | Passed on Linux, except `top` | Unit tests and packaged smoke on Linux: Ctrl-C, colors, `vi` and quit, `tput cols` following the panel width. **`top` was not run locally** (it was run on the host in T6.1). macOS not run |
+| T2.1 login shell in the session folder | Passed on Linux | Unit tests (`runner/terminal.test.cjs`); packaged smoke on Linux (`pwd`, login shell). Also passed on the user's Mac (unit tests and packaged smoke, up to `c309653`) |
+| T2.2 typing, Ctrl-C, colors, full-screen program, resize, `tput cols` | Passed on Linux, except `top` | Unit tests and packaged smoke on Linux: Ctrl-C, colors, `vi` and quit, `tput cols` following the panel width. **`top` was not run locally** (it was run on the host in T6.1). Also passed on the user's Mac (unit tests and packaged smoke, up to `c309653`) |
 | T2.3 three independent shells; close ends the process group; busy close asks | Passed | Unit tests (`sleep 1000 &` ended with its group); browser tests and packaged smoke (busy close asks) |
-| T2.4 quit ends every local terminal process | Passed on Linux | Packaged smoke: every shell and child PID gone after quit, checked with `ps`. macOS not run |
-| T2.5 a 50 MB flood without freezing; composer takes typing | Passed on Linux | Unit tests (flood paused and delivered complete); packaged smoke (`yes \| head -c 50000000`, the composer took typing within 5 s). macOS not run |
+| T2.4 quit ends every local terminal process | Passed on Linux | Packaged smoke: every shell and child PID gone after quit, checked with `ps`. Also passed on the user's Mac (unit tests and packaged smoke, up to `c309653`) |
+| T2.5 a 50 MB flood without freezing; composer takes typing | Passed on Linux | Unit tests (flood paused and delivered complete); packaged smoke (`yes \| head -c 50000000`, the composer took typing within 5 s). Also passed on the user's Mac (unit tests and packaged smoke, up to `c309653`) |
 | T2.6 terminal data in no log and no Railyard file | Passed | Unit test (the service logs nothing it carries); packaged smoke scanned the profile for a marker |
 | T3.1 every view matches git by hand, including the edge cases | Passed | Unit tests over temporary repositories (`runner/git.test.cjs`): renames, deletions, untracked, binary, empty repository, not a repository, detached HEAD, no upstream |
 | T3.2 commit includes everything but ignored files; message byte-for-byte | Passed | Unit tests (quotes, `$()`, newlines, `#` lines) |
@@ -260,14 +272,14 @@ Implemented on branch `side-panel-impl`, based on `remote-hosts-integration`, De
 | T5.1 the message fills the box; the edited text is committed | Passed | Unit tests, browser tests and packaged smoke, with the fake Pi |
 | T5.2 no Pi session file; nothing added to the chat | Passed | Unit tests (the fake Pi saves a session unless given `--no-session`; transcript and cache unchanged); packaged smoke (no `sessions` folder). Flags checked against real Pi 1.10.0 (run) and 1.9.1 (searched) |
 | T5.3 cancel stops the Pi process | Passed | Unit tests (`runner/commit-message.test.cjs`, `electron/git-handlers.test.cjs`); browser tests |
-| T5.4 a remote session's message comes from Pi on the host | Passed in T6 | Relay unit tests, browser tests and the real-SSH check, through the relay with the fake Pi. Real Pi on a host not run |
+| T5.4 a remote session's message comes from Pi on the host | Passed | Relay unit tests, browser tests and the real-SSH check, through the relay with the fake Pi. Real Pi on a host (2026-12-14, `tests/real-ssh/real-pi-e2e.cjs`): one `commit_message` call through the relay, `azure/gpt-6.2-sol`, first line "docs: shorten the README greeting" |
 | T6.1 terminal in the session folder on the host; T2.1, T2.2 and T2.5 there | Passed | Fake ssh unit tests, packaged smoke and real SSH on `railyard-host3` (including `top`). See [T6 verification](#t6-verification) |
 | T6.2 quit with a counter, reopen, tab back with recent output | Passed | Fake ssh, packaged smoke, and real SSH: 65 s closed, the tab came back with recent output and was still counting |
 | T6.3 idle shutdown held while open; released after; host panel list | Passed | Fake ssh, packaged smoke and real SSH |
 | T6.4 T3 criteria on the host; push with the host's credentials | Passed | Fake ssh, packaged smoke and real SSH (push over ssh with the host's own key) |
 | T6.5 no terminal data or diff in `relay.log`, event log or cache | Passed | Fake ssh, packaged smoke and real SSH (marker scans) |
-| T6.6 two windows on one terminal both see output and type | Passed, except in the packaged app | Unit tests and real SSH (two Railyard registries on one terminal). **Not run in the packaged app**, which opens one window |
-| T6 on a macOS host | Not run | No macOS host was reachable |
+| T6.6 two windows on one terminal both see output and type | Passed | Unit tests, real SSH (two Railyard registries on one terminal) and packaged smoke. Railyard opens one window and has no single-instance lock, so the smoke runs two packaged instances at once, each with its own `--user-data-dir`, both clients of the same fake-ssh host's relay: A opens the session's terminal, B opens the session and reattaches it from `terminal_list`; text typed in either shows in both; closing it in A closes B's tab. That step found a bug, fixed: a closed terminal reached the other window as exit code 129 (the hung-up shell's own exit), so its tab stayed with "Exited with code 129". The relay now reports a terminal it closes as closed (no code, SIGHUP) to every client |
+| T6 on a macOS host | Not run on a real macOS machine over sshd (none available) | The fake-ssh tests and remote smoke ran on the user's Mac, with the relay on macOS; that run found BSD `script` can't run the relay's terminals, fixed with node-pty's macOS module (`5a124b2`) |
 | T7 README, `remote-hosts-plan.md` Security, this record | Passed | README "Side panel: terminals and the Diff tab"; the changed rule in `remote-hosts-plan.md` Security; this section. `npm run typecheck` passed after the docs change. `npm test` passed three times after one run with a single unidentified failure (see Open problems) |
 
 ### Deviations and decisions
@@ -355,7 +367,7 @@ Evidence after building it:
 - `runner/terminal.test.cjs` ("script backend" tests): folder and login shell; resize reaching `tput` and SIGWINCH; Ctrl-C, colors, `vi` on the alternate screen; closing ends the shell, its children and `script`; exit codes; a 10 MB flood paused at the high-water mark and then delivered complete.
 - `tests/real-ssh/side-panel-check.cjs` on the container: see below.
 - **Limits:**
-  - macOS hosts are **not run**: no macOS host was reachable. The BSD argument form follows the macOS man page and is untested.
+  - macOS hosts were **not run** at this point. Later, the fake-ssh tests on the user's Mac showed the BSD form can't work with the relay's piped input, so macOS hosts now use node-pty (the revision above). A real macOS host over sshd is still not run.
   - A host without `script`, `stty` or `ps` gets "Terminals need the script and stty commands on this host (util-linux on Linux)."
   - Busybox `script` lacks `-e`, so on such hosts the exit status would not pass through. This is untested.
 
@@ -378,14 +390,14 @@ Evidence after building it:
 
 ### T6 verification
 
-| Criterion | Fake ssh / local relay (`npm test`) | Packaged smoke (`smoke-remote.mjs`) | Real SSH, `railyard-host3` (Linux aarch64) | macOS host |
+| Criterion | Fake ssh / local relay (`npm test`) | Packaged smoke (`smoke-remote.mjs`) | Real SSH, `railyard-host3` (Linux aarch64) | Real macOS host over sshd |
 |---|---|---|---|---|
-| 1. Terminal in the session folder; T2 criteria 1, 2, 5 on the host | passed (`relay/side-panel.test.cjs` T6.1; `electron/remote-terminals.test.cjs` T6.1) | passed (`pwd`, `$HOME`, `tput cols`) | passed: pwd, `$SHELL` (login), Ctrl-C, colors, `top` and quit, resize 100→57×20, a 50 MB flood (all 25,000,000 lines, 10.8 s and 14.9 s in two runs), shell answering after | not run (none reachable) |
+| 1. Terminal in the session folder; T2 criteria 1, 2, 5 on the host | passed (`relay/side-panel.test.cjs` T6.1; `electron/remote-terminals.test.cjs` T6.1) | passed (`pwd`, `$HOME`, `tput cols`) | passed: pwd, `$SHELL` (login), Ctrl-C, colors, `top` and quit, resize 100→57×20, a 50 MB flood (all 25,000,000 lines, 10.8 s and 14.9 s in two runs), shell answering after | not run (none available) |
 | 2. Quit with a counter, reopen, tab back with recent output, still counting | passed (replay ≤ 256 KiB, then live with no gap or repeat) | passed (quit, 5 s, relaunch, tab back, counted on) | passed (65 s closed: tick 3 at quit, replay up to tick 68 with 256 KiB, still counting) | not run |
 | 3. Idle shutdown held while open, released after the last closes; host panel lists them | passed (T6.3, and a newer relay version does not replace one with a terminal open) | passed (host panel list, close via the tab, "No terminals are open") | passed (relay alive past a 5 s idle timeout for 65 s; listed; exited after the close) | not run |
 | 4. T3 criteria against a repository on the host, push with the host's credentials | passed (status, diffs, commit byte-for-byte with `$()` and quotes, `.gitignore`, push with `-u`, non-fast-forward rejected, bad base rejected; AI message by Pi on the host, cancel) | passed (Diff shows the change; commit, then push to the bare origin) | passed (host git 2.43.0; push over ssh to the host itself with the host's own key; AI message via the relay with the fake Pi) | not run |
 | 5. No terminal data, diff or message in relay.log, event log or cache | passed | passed (profile and relay folder scanned for markers) | passed | not run |
-| 6. Two Railyard windows on one terminal, both see output, both type | passed (two relay clients; two windows in main; two registries) | not run (the packaged app has one window) | passed (two Railyard registries on the same terminal) | not run |
+| 6. Two Railyard windows on one terminal, both see output, both type | passed (two relay clients; two windows in main; two registries) | passed later (A4, `c5346b0`: two packaged instances on one terminal) | passed (two Railyard registries on the same terminal) | not run |
 
 ### Review fixes
 
@@ -407,20 +419,38 @@ Plausible findings, not fixed:
 ### Final fixes
 
 1. **An exited terminal tab never starts a new shell** (C2, 6f40c44). A user's `relay.log` showed a reattached remote terminal end after `exit`, then "terminal opened" for the same session 5 s later, which left a shell that kept the relay from shutting down when idle. It did not reproduce: the packaged app on a fake host went through relaunch, reattach, `exit`, hiding and showing the panel, switching sessions, an ssh drop with reconnect, and the Terminal button, and opened nothing. A relay only opens a terminal for a tab with no terminal ID that starts from the idle state, so the trigger stays unproven. Every path found that could open or re-attach a terminal for an ended tab is closed. The renderer remembers ended and closed terminals and tabs (bounded): a closed tab never gets a new registry entry, an ended terminal is never restored from a host's list reply that raced its exit, and a tab never attaches to a terminal that already ended. Main remembers ended terminals: it refuses to attach them without asking the host, drops them from list replies, and an exit that arrives while a window attaches no longer leaves main tracking a dead terminal. That stale record had kept the host connected, which kept the relay from going idle, and was re-attached on every reconnect. The relay already refused to attach an ID it no longer has. Tests: a Playwright test with a stale list after two exits, session switches and hiding the panel; a fake-ssh test (reattach after a relaunch, `exit`, late attach, reconnect, with no `terminal_open` or `terminal_attach` sent and no terminal left on the relay); a unit test for the attach race; a packaged-app step on the fake host (reattach, `exit`, an ssh drop, session switches, then no new "terminal opened" in `relay.log`).
-2. **A terminal tab closes when its shell exits** (C1). `exit`, Ctrl-D or a shell that dies closes the tab, local or remote, even in a session that isn't shown. When it was the panel's last tab, the panel hides, and focus that was in it goes back to the composer (or to the next tab). Decision on exit codes: a code of 0, or no code (killed, or closed from the host panel), closes the tab. A **non-zero** code keeps the tab with "[Process exited with code N]", plus an "Exited with code N." bar with a **Close** button. Railyard can't tell a typed `exit` from a crash: bash's `exit` and Ctrl-D return the last command's status, so `false` followed by `exit` keeps the tab too. That was judged better than closing a tab whose error the user may want to read. Assisted-fix command tabs (H5) never close by themselves and keep "The command finished…". Tests: unit tests for the rule and for exit codes 0 (exit, Ctrl-D) and 7 through node-pty and the relay's `script`; Playwright tests (exit 0 closes, the last tab hides the panel with focus in the composer, a hidden session's tab closes, non-zero keeps the code and Close works, an assisted tab keeps its result); packaged-app steps (`exit` closes a local tab; a reattached remote tab closes on `exit`).
+2. **A terminal tab closes when its shell exits** (C1, 1c707b3). `exit`, Ctrl-D or a shell that dies closes the tab, local or remote, even in a session that isn't shown. When it was the panel's last tab, the panel hides, and focus that was in it goes back to the composer (or to the next tab). Decision on exit codes: a code of 0, or no code (killed, or closed from the host panel), closes the tab. A **non-zero** code keeps the tab with "[Process exited with code N]", plus an "Exited with code N." bar with a **Close** button. Railyard can't tell a typed `exit` from a crash: bash's `exit` and Ctrl-D return the last command's status, so `false` followed by `exit` keeps the tab too. That was judged better than closing a tab whose error the user may want to read. Assisted-fix command tabs (H5) never close by themselves and keep "The command finished…". Tests: unit tests for the rule and for exit codes 0 (exit, Ctrl-D) and 7 through node-pty and the relay's `script`; Playwright tests (exit 0 closes, the last tab hides the panel with focus in the composer, a hidden session's tab closes, non-zero keeps the code and Close works, an assisted tab keeps its result); packaged-app steps (`exit` closes a local tab; a reattached remote tab closes on `exit`).
+
+### Plausible findings: final decision
+
+All four were fixed, each with a test that failed first:
+
+1. **The enclosing repository is used** (0d01f3f). A repository whose top folder is the home folder or one of its parents (a dotfiles repo) is left alone: `status` answers `{ repo: false, homeRepo: true }`, the Diff tab says "The Diff tab is off for this folder", and diff, branches, commit, push and "Let AI write it" refuse it (`home_repo`). There is no opt-in: making the project its own repository (`git init`) is the way to use the Diff tab there. A repository with `status.showUntrackedFiles=no` gets no untracked files in its status or diffs, and its commit adds tracked changes only (`git add -u`). Tests: `runner/git.test.cjs` (two), `git-handlers.test.cjs`, `diff.spec.ts`.
+2. **An early cancel can be lost** (7fe6a2c, d0d0e9d). `askPi` checks the signal after making Pi's folder and after adding its listener; the relay registers a `commit_message` before it awaits anything (the environment, the session folder). Tests: `commit-message.test.cjs` (a cancel during the folder's creation), `relay/side-panel.test.cjs` (a cancel sent right after the request).
+3. **Output can be lost on reattach** (44f35d4). The relay client emits an `attached` mark where an attach reply sits in the stream; main holds that terminal's output after the mark until the reply is handled, so it follows the replay (a second window, and the redraw after a reconnect). Tests: two in `remote-terminals.test.cjs`.
+4. **Relay terminals need `ps`** (32924c0). The script backend looks for `ps` first and refuses at once: "Terminals need the ps command on this host (procps on Linux)." Test: `runner/terminal.test.cjs`.
+
+Two more found during this work:
+
+5. **A refused navigation closed the window's terminals** (22ddc3e). Main closed them on `did-start-loading`, which Chromium also emits for a navigation that is then refused. They now end on a main-frame `did-navigate` (a reload, or the guard restoring the page), `render-process-gone` or `destroyed` (`onPageGone` in `electron/navigation-guard.cjs`). Test: `navigation-guard.test.cjs` with the fake webContents.
+6. **Test runs left fake-host terminals running** (edda04f, 61d300b). A remote terminal's `script` and shell run in their own process groups, and a shell busy with a command never reads the end of input that `script` passes on when the relay is killed, so fixture cleanup (which killed only `relay.pid`) left them. Cleanup now kills every process naming the fixture's folder (command line, working folder or environment) with its group, and a watchdog per fixture does the same when the test process ends without cleaning up (a failed cleanup step, a killed or hung test, Ctrl-C). Test: `tests/fixture-cleanup.test.cjs` runs a child `node --test` that fails with a busy terminal open (three ways) and checks nothing of its fixture is left.
 
 ### End-to-end check with real Pi
 
-**Not run.** It needs a throwaway or low-limit API key to copy to the host with the Pi setup copy, and none was available. The pieces it would chain were each checked on the real-SSH container (Pi setup copy in `pi-setup-sync-plan.md`; terminals, Diff, commit and push in T6), with a fake Pi standing in for the model.
+**Passed** (2026-12-14), `node tests/real-ssh/real-pi-e2e.cjs railyard-realpi1 172.29.0.31`, on a fresh container set up end to end and given this computer's real Azure Pi setup by the Pi setup copy (`host-setup-plan.md`, *Real Pi end-to-end check*). Through Railyard's own `HostRegistry`, `RemoteTerminals`, `terminals:*`, `git:*` and `git:commit-message` handlers, session model `azure/gpt-6.2-sol`, thinking low:
+
+- **A Pi edit.** In the session's folder, a git repository (host git 2.43.0, installed by root with `apt-get`) with `README.md` "hello from the host" and a bare origin `~/realpi-origin-<tag>.git` on the host. One prompt, "In README.md, change the word hello to hi. Change nothing else, then reply with the word ok.": the file became "hi from the host", Pi replied "ok".
+- **Diff tab data** via the relay: `git:status` repo, branch `main`, upstream `origin/main`, 1 change; `git:diff uncommitted` listed `README.md` with both lines.
+- **Let AI write it:** one `git:commit-message` call, written by Pi on the host: "docs: shorten the README greeting" (one line). **Commit** with it (`committed`, `git log -1` matches), `git:diff unpushed` 1 commit, **Push** `pushed`, origin's `main` equals `HEAD`.
+- **Terminal across a restart.** A remote terminal in the session ran a 1 s counter; at tick 3 the window stopped and the registry closed (quit). 10 s later a new registry on the same data folder connected, `terminals:list` listed it, `terminals:attach` replayed up to tick 13, and live output reached tick 15: still counting. The terminal was closed afterwards.
+- **Nothing leaked:** the key and base URL were not in `relay.log`, `hosts.json`, the console or the results. The key was deleted with `~/.pi` on the host, and the container removed.
 
 ### Not run
 
-- **A macOS host**, and with it the BSD form of `script`. No macOS host was reachable.
+- **A real macOS machine as a host over sshd.** None was available. (macOS hosts now use node-pty, not BSD `script`; the fake-ssh tests ran that path on the user's Mac.)
 - **`top` in a local terminal.** `vi` was checked instead. `top` was run in a remote terminal on `railyard-host3`.
-- **T2 on macOS.** Local terminals were checked on Linux only (unit tests and packaged smoke).
-- **T6.6 in the packaged app.** It opens one window. Two windows were checked in unit tests and with two Railyard registries on the real host.
-- **Real Pi on a host** for the commit message. The host's Pi is not signed in, so the fake Pi was used.
-- **The final end-to-end check with real Pi** is pending and done separately.
+- **The final fixes on macOS** (C1, C2, the A3 fixes, T6.6 in the packaged app, E2 host terminals): they came after the user's Mac run at `c309653`. T2 itself passed on the Mac.
+- **Linux x64 and macOS x64:** see Platforms.
 
 ### Open problems
 

@@ -29,6 +29,9 @@ class RemoteTerminals {
     // Terminals that ended (exited, or closed), with how: never attached again, and dropped from
     // a list reply that was on its way when they ended. terminalId → { exitCode, signal }
     this.ended = new Map();
+    // Attaches on their way: output after the reply (the client's 'attached' mark) is held until
+    // the reply is handled, so it follows the replay. terminalId → { hostId, replied, after }
+    this.attaching = new Map();
     // A host stays connected while a window shows one of its terminals, so output keeps coming.
     hosts.panelWants = (hostId) => [...this.terminals.values()].some((record) => record.hostId === hostId && record.owners.size > 0);
     hosts.panel.on('terminal', (host, message) => this.onTerminal(host, message));
@@ -76,16 +79,51 @@ class RemoteTerminals {
     const host = this.hosts.panelHost(sessionId);
     const existing = this.terminals.get(terminalId);
     if (this.ended.has(terminalId) || existing && existing.sessionId !== sessionId) throw new Error('This terminal has closed.');
-    const result = await this.hosts.panelRequest(sessionId, 'terminal_attach', { sessionId, terminalId });
-    return this.attached(owner, host, sessionId, terminalId, result);
+    return this.attachVia(host, terminalId, async () => {
+      const result = await this.hosts.panelRequest(sessionId, 'terminal_attach', { sessionId, terminalId });
+      return this.attached(owner, host, sessionId, terminalId, result);
+    });
+  }
+
+  // While an attach is on its way, output after its reply waits for it. A second attach of the
+  // same terminal at the same moment goes without (its window may see such output first).
+  async attachVia(host, terminalId, run) {
+    if (this.attaching.has(terminalId)) {
+      const result = await run();
+      const record = this.terminals.get(terminalId);
+      if (record) setImmediate(() => this.takeEarly(record));
+      return result;
+    }
+    const entry = { hostId: host?.id, replied: false, after: [] };
+    this.attaching.set(terminalId, entry);
+    try {
+      const result = await run();
+      // Delivered after the reply, so the window writes the replay first.
+      setImmediate(() => this.releaseAttach(terminalId, entry));
+      return result;
+    } catch (error) {
+      this.releaseAttach(terminalId, entry);
+      throw error;
+    }
+  }
+
+  /** The attach is handled: output held back for it goes on now. */
+  releaseAttach(terminalId, entry, host) {
+    if (this.attaching.get(terminalId) !== entry) return;
+    this.attaching.delete(terminalId);
+    const record = this.terminals.get(terminalId);
+    if (record && !host) this.takeEarly(record);
+    for (const message of entry.after) this.onTerminal(host ?? record?.host ?? { id: entry.hostId, connected: false }, message);
   }
 
   /** E2: attaches a window to a host terminal still running on the host. */
   async attachHome(owner, hostId, terminalId) {
     const existing = this.terminals.get(terminalId);
     if (this.ended.has(terminalId) || existing && (existing.sessionId !== null || existing.hostId !== hostId)) throw new Error('This terminal has closed.');
-    const { host, result } = await this.hosts.homeRequest(hostId, 'terminal_attach', { terminalId });
-    return this.attached(owner, host, null, terminalId, result);
+    return this.attachVia({ id: hostId }, terminalId, async () => {
+      const { host, result } = await this.hosts.homeRequest(hostId, 'terminal_attach', { terminalId });
+      return this.attached(owner, host, null, terminalId, result);
+    });
   }
 
   attached(owner, host, sessionId, terminalId, result) {
@@ -99,8 +137,7 @@ class RemoteTerminals {
     }
     const record = this.track(host, sessionId, terminalId);
     record.owners.set(owner, 0);
-    // Delivered after the reply, so the window writes the replay first.
-    setImmediate(() => this.takeEarly(record));
+    // Early output and output after the reply go to the window once attachVia releases them.
     return { terminalId, data: typeof result?.data === 'string' ? result.data : '' };
   }
 
@@ -203,6 +240,12 @@ class RemoteTerminals {
   }
 
   onTerminal(host, message) {
+    const pending = this.attaching.get(message.terminalId);
+    if (pending && pending.hostId === host.id) {
+      if (message.event === 'attached') { pending.replied = true; return; }
+      if (pending.replied) { pending.after.push(message); return; }
+    }
+    if (message.event === 'attached') return;
     const record = this.terminals.get(message.terminalId);
     const sessionId = messageOwner(message);
     // A host's exit counts only for its own terminals.
@@ -263,14 +306,20 @@ class RemoteTerminals {
     for (const [terminalId, record] of this.terminals) {
       if (record.hostId !== host.id) continue;
       record.host = host;
+      // Output after the reply waits for the replay, which replaces what the window has.
+      const entry = { hostId: host.id, replied: false, after: [] };
+      // An attach still on its way was on the old connection; the replay covers what it held.
+      this.attaching.set(terminalId, entry);
       this.hosts.hostRequest(host, 'terminal_attach', { ...ownerOf(record), terminalId }).then((result) => {
-        if (this.terminals.get(terminalId) !== record) return;
+        if (this.terminals.get(terminalId) !== record) return this.releaseAttach(terminalId, entry, host);
         record.outstanding = 0;
         for (const owner of record.owners.keys()) {
           record.owners.set(owner, 0);
           this.emit(owner, { type: 'replay', terminalId, data: typeof result?.data === 'string' ? result.data : '' });
         }
+        this.releaseAttach(terminalId, entry, host);
       }, (error) => {
+        this.releaseAttach(terminalId, entry, host);
         if (error?.code !== 'unknown_terminal' || this.terminals.get(terminalId) !== record) return;
         this.terminals.delete(terminalId);
         this.markEnded(terminalId);

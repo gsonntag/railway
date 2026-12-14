@@ -65,10 +65,32 @@ Extend the existing Forge packaging and desktop smoke scripts to the native host
 ## Execution record
 
 - macOS arm64: packaged app built and passed the end-to-end fake-Pi smoke test, including separate project folders, a context-preserving follow-up, queue pausing/resume after failure, renderer isolation, and the minimum window size.
-- The installed Pi 1.9.1 CLI was exercised without making a model request: RPC model discovery returned the three models in Pi's current scope, and a selected scoped model returned five thinking levels. No real provider request or account sign-in was tested.
-- Ubuntu x64: the Electron package was cross-built on macOS and its Linux executable and bundled application files were inspected. The app has **not** been launched on Ubuntu; native Ubuntu smoke verification is still needed.
+- The installed Pi 1.9.1 CLI was exercised without making a model request: RPC model discovery returned the three models in Pi's current scope, and a selected scoped model returned five thinking levels. No account sign-in was tested; a real provider request was made later (last item).
+- Ubuntu x64: the Electron package was cross-built on macOS and its Linux executable and bundled application files were inspected. The app was **not** launched on Ubuntu x64, and still has not been (see Platforms). The packaged smoke later passed natively on Ubuntu 24.04 arm64.
 - Automated checks on macOS: type-check, local-runner and workspace-state tests, browser-preview tests, production build, and packaged Electron smoke all passed.
 - Follow-up UI changes after first use: the in-app trust banner was removed at the user's request (the README still states that the project folder is not a sandbox); a reply's progress line says "Working…" instead of "Starting Pi…", because Pi starts only once per session; and the duplicate "Complete" badge was removed. A real Pi request through the local backend (GPT-6.2 Sol via an Azure API key, thinking level low) edited a file in a throwaway project and answered a context-dependent follow-up.
+
+### Results by goal
+
+| Goal | Result |
+| --- | --- |
+| G1 Local backend and desktop bridge | Passed on macOS arm64 and Linux arm64 (unit tests, packaged smoke: renderer isolation, sandbox, navigation guard) |
+| G2 Installed Pi and its credentials | Passed (RPC model discovery and thinking levels with real Pi 1.9.1 on the Mac; credential states with the fake Pi). Account sign-in: not run, no account sign-in was tested |
+| G3 Live conversations in chosen folders | Passed (fake-Pi smoke on both platforms; a real Azure request on the Mac edited a file and answered a follow-up) |
+| G4 Honest live and preview modes | Passed (browser tests, packaged smoke at the minimum window size) |
+| G5 Package and verify on macOS and Ubuntu | Passed on macOS arm64 and Ubuntu 24.04 arm64. Ubuntu x64: not run (see Platforms) |
+
+### Platforms
+
+Updated at the end of the final job ([`final-plan.md`](final-plan.md)).
+
+| Platform | Result | Who and how |
+| --- | --- | --- |
+| macOS arm64 | Passed | The user, on a real Mac: the packaged app's fake-Pi smoke and a real Pi request (above); later every suite again on `macos-fixes-mac` (up to `c309653`) |
+| Linux arm64 | Passed | Claude, on the development machine (Ubuntu 24.04.4 LTS arm64): the full gate (`typecheck`, `test`, `test:browser`, `package`, `xvfb-run -a npm run test:app`). |
+| Linux x64 (Ubuntu packaged smoke under qemu) | Not run | The development machine is arm64 with no qemu or amd64 binfmt, and installing them needs root. |
+| macOS x64 (darwin-x64) | Not run | No Intel Mac. |
+| A real macOS machine as a remote host over sshd | Not run | No macOS sshd host available. |
 
 ## References
 

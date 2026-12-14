@@ -7,7 +7,7 @@ const LOCAL_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
 const REMOTE_ID = '16fd2706-8baf-433b-82eb-8c7fada847da';
 const HOST_ID = '11111111-1111-4111-8111-111111111111';
 
-type Scenario = 'not_repo' | 'clean' | 'changes' | 'large';
+type Scenario = 'not_repo' | 'clean' | 'changes' | 'large' | 'home_repo';
 type FakeGit = {
   calls: [string, ...unknown[]][];
   status: GitStatus;
@@ -44,7 +44,7 @@ async function openApp(page: Page, scenario: Scenario, size = { width: 1280, hei
     let listener: ((event: PiEvent) => void) | null = null;
     const cancels = new Map<string, () => void>();
     const fake: FakeGit = {
-      calls: [], status: kind === 'not_repo' ? { repo: false } : repo(),
+      calls: [], status: kind === 'not_repo' ? { repo: false } : kind === 'home_repo' ? { repo: false, homeRepo: true } : repo(),
       diffs: { uncommitted: empty('uncommitted'), unpushed: empty('unpushed', { commits: [], upstream: null }), branch: empty('branch', { base: { name: 'origin/main', source: 'origin_head' } }) },
       branches: { local: ['feature', 'main', 'release'], remote: ['origin/main'], truncated: false },
       commitResult: 'committed', pushError: '', statusError: '',
@@ -186,6 +186,14 @@ const blockedTime = (page: Page) => page.evaluate(() => {
   for (const entry of timer.observer.takeRecords()) timer.total += entry.duration;
   timer.observer.disconnect();
   return timer.total;
+});
+
+test('a folder inside a repository at the home folder says the Diff tab is off for it', async ({ page }) => {
+  await openApp(page, 'home_repo');
+  await openDiff(page);
+  await expect(diffPanel(page).getByRole('heading', { name: 'The Diff tab is off for this folder' })).toBeVisible();
+  await expect(diffPanel(page).getByText('inside the git repository at your home folder (~)')).toBeVisible();
+  expect((await git(page)).calls).toEqual([['status', LOCAL_ID, undefined]]);
 });
 
 test('a folder outside git says "Not a git repository"', async ({ page }) => {

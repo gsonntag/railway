@@ -88,14 +88,21 @@ const READY_TIMEOUT_MS = 5_000;
  * on the PTY's device (`-F` on Linux, `-f` on macOS), which also sends SIGWINCH.
  * spawn() returns at once; `ready` resolves once the shell's process ID and terminal are known.
  */
-function scriptBackend({ platform = process.platform, ps = runPs, script, stty } = {}) {
+function scriptBackend({ platform = process.platform, ps, script, stty, find = findProgram } = {}) {
   return {
     name: 'script',
     spawn(file, args, { cwd, env, cols, rows }) {
       if (args.some((arg) => arg !== '-l')) throw new Error('The script backend starts a shell with -l or no arguments.');
-      const scriptPath = script ?? findProgram('script', env);
-      const sttyPath = stty ?? findProgram('stty', env);
+      const scriptPath = script ?? find('script', env);
+      const sttyPath = stty ?? find('stty', env);
       if (!scriptPath || !sttyPath) throw new Error('Terminals need the script and stty commands on this host (util-linux on Linux).');
+      // ps finds the shell and its terminal device; without it every terminal would time out.
+      let listProcesses = ps;
+      if (!listProcesses) {
+        const psPath = find('ps', env);
+        if (!psPath) throw new Error('Terminals need the ps command on this host (procps on Linux). Install it, then open the terminal again.');
+        listProcesses = (psArgs) => runPs(psArgs, psPath);
+      }
       const childEnv = { ...env, SHELL: '/bin/sh', RAILYARD_PTY_SHELL: file, RAILYARD_PTY_COLS: String(cols), RAILYARD_PTY_ROWS: String(rows), RAILYARD_PTY_LOGIN: args.includes('-l') ? '1' : '' };
       const scriptArgs = platform === 'darwin' ? ['-q', '/dev/null', '/bin/sh', '-c', SCRIPT_BOOTSTRAP] : ['-qfec', SCRIPT_BOOTSTRAP, '/dev/null'];
       // Its own process group, so ending a terminal never signals the relay's group.
@@ -152,7 +159,7 @@ function scriptBackend({ platform = process.platform, ps = runPs, script, stty }
         const deadline = Date.now() + READY_TIMEOUT_MS;
         while (Date.now() < deadline && !exited) {
           try {
-            const rows = (await ps(['-A', '-o', 'pid=,ppid=,tty='])).split('\n').map((line) => line.trim().split(/\s+/u));
+            const rows = (await listProcesses(['-A', '-o', 'pid=,ppid=,tty='])).split('\n').map((line) => line.trim().split(/\s+/u));
             const row = rows.find(([, ppid, tty]) => Number(ppid) === child.pid && tty && !/^\?+$/u.test(tty) && tty !== '-');
             if (row) {
               handle.pid = Number(row[0]);
@@ -194,9 +201,9 @@ function shellEnvironment(env, shell) {
   return { ...result, SHELL: shell, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
 }
 
-function runPs(args) {
+function runPs(args, program = 'ps') {
   return new Promise((resolve, reject) => {
-    execFile('ps', args, { timeout: 5000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+    execFile(program, args, { timeout: 5000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
       // ps exits 1 when -p matches nothing; that is an answer, not a failure.
       if (error && !(error.code === 1 && !stdout)) reject(error);
       else resolve(String(stdout));

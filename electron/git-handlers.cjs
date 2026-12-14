@@ -148,7 +148,7 @@ const baseRef = (value) => record(value, { name: (name) => isText(name, 300), so
 const optionalBase = (value) => (value === null ? null : baseRef(value));
 
 function checkStatus(value) {
-  if (isRecord(value) && value.repo === false) return { repo: false };
+  if (isRecord(value) && value.repo === false) return value.homeRepo === true ? { repo: false, homeRepo: true } : { repo: false };
   const result = record(value, {
     repo: (repo) => repo === true, branch: orNull((v) => isText(v, 300)), detached: isFlag, empty: isFlag, head: orNull((v) => isText(v, 100)),
     upstream: orNull((v) => isText(v, 600)), upstreamGone: isFlag, ahead: isCount, behind: isCount, changes: isCount, hasOrigin: isFlag,
