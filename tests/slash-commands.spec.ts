@@ -184,6 +184,7 @@ for (const [label, title, sessionId] of [['local', 'Alpha', 'alpha'], ['remote',
 test('the list fits the window at 850×560, above the composer, and keeps the chosen entry in view', async ({ page }) => {
   await openApp(page, { width: 850, height: 560 });
   await page.keyboard.press('ControlOrMeta+n');
+  await expect(composer(page)).toBeFocused();
   await page.keyboard.type('/');
   await expect(menu(page)).toBeVisible();
   const list = await menu(page).boundingBox();
@@ -199,7 +200,7 @@ test('the list fits the window at 850×560, above the composer, and keeps the ch
   expect(await active(page)).toBe('/copy');
   const last = await options(page).last().boundingBox();
   expect(last && last.y >= list.y - 1 && last.y + last.height <= list.y + list.height + 1).toBe(true);
-  await page.screenshot({ path: 'review/slash-commands-850x560-linux.png' });
+  await page.screenshot({ path: `review/slash-commands-850x560-${process.platform}.png` });
 });
 
 // ---- K2: the app's commands run through Pi's RPC ------------------------------------------
