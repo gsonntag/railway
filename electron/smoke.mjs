@@ -386,16 +386,43 @@ try {
   await expect(message).toHaveValue('railyard-unsent-draft');
   assert.deepEqual((await readIndex()).map((entry) => entry.title).sort(), ['Write in the other project', 'Write the first fixture'], 'the draft is not in the cache');
 
-  const navigation = await page.evaluate(() => {
-    const opened = window.open('about:blank');
-    const link = document.createElement('a');
-    link.href = 'about:blank';
-    link.click();
-    return opened === null;
-  });
-  assert.equal(navigation, true);
-  assert.equal(page.url(), 'railyard://workspace/');
-  assert.equal(app.windows().length, 1);
+  // Nothing in the page can take the window off Railyard's page, or open another window. Each
+  // attempt gets a second to land; then the window is still on the app page, the unsent draft is
+  // still there (no reload), and the bridge still answers.
+  const navigations = {
+    'link to about:blank': () => Object.assign(document.createElement('a'), { href: 'about:blank' }).click(),
+    'link to a website': () => Object.assign(document.createElement('a'), { href: 'https://example.com/' }).click(),
+    'link to another app path': () => Object.assign(document.createElement('a'), { href: 'railyard://workspace/assets/' }).click(),
+    'link with target _blank': () => Object.assign(document.createElement('a'), { href: 'https://example.com/', target: '_blank' }).click(),
+    'location.assign': () => location.assign('about:blank'),
+    'location.reload': () => location.reload(),
+    'form submit': () => {
+      const form = Object.assign(document.createElement('form'), { action: 'https://example.com/', method: 'get' });
+      document.body.append(form);
+      form.submit();
+      form.remove();
+    },
+    'window.open': () => {
+      if (window.open('about:blank') !== null) throw new Error('window.open returned a window');
+    },
+    'meta refresh': () => {
+      const holder = document.createElement('div');
+      holder.innerHTML = '<meta http-equiv="refresh" content="0;url=about:blank">';
+      document.body.append(holder);
+      setTimeout(() => holder.remove(), 1500);
+    },
+    'location.hash': () => { location.hash = 'elsewhere'; },
+    'history.pushState': () => history.pushState(null, '', '/elsewhere'),
+  };
+  for (const [vector, attempt] of Object.entries(navigations)) {
+    await page.evaluate(`(${attempt})()`);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.getURL()), 'railyard://workspace/', `${vector}: the window stays on the app page`);
+    assert.equal(app.windows().length, 1, `${vector}: no other window`);
+    // inputValue, not expect(): Playwright's expect waits for the navigation it saw requested.
+    assert.equal(await message.inputValue(), 'railyard-unsent-draft', `${vector}: the page did not reload`);
+    assert.ok(Array.isArray(await page.evaluate(() => window.railyard.listSessions())), `${vector}: the bridge still answers`);
+  }
 
   // Saved sessions, criterion 1: quit, relaunch, and the conversation is in the sidebar.
   const savedIndex = await readIndex();

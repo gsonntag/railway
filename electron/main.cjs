@@ -12,8 +12,8 @@ const { createGitHandlers, registerGitHandlers, createCommitMessageHandlers, reg
 const { TerminalService } = require('../runner/terminal.cjs');
 const { RemoteTerminals } = require('./remote-terminals.cjs');
 const { createAssistHandlers } = require('./host-assist.cjs');
+const { APP_URL, guardNavigation } = require('./navigation-guard.cjs');
 
-const origin = 'railyard://workspace';
 // xterm.js sets its theme and cell sizes in <style> elements, hence style-src-elem. default-src
 // 'none' still blocks every font, image and connection a style could load.
 const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -72,9 +72,7 @@ function createWindow() {
   const [width, height] = window.getSize();
   const [contentWidth, contentHeight] = window.getContentSize();
   window.setMinimumSize(850 + width - contentWidth, 560 + height - contentHeight);
-  window.webContents.on('will-frame-navigate', (event) => event.preventDefault());
-  window.webContents.on('will-attach-webview', (event) => event.preventDefault());
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  guardNavigation(window.webContents);
   // A window's terminals end with it, and when its page loads again (they could not be reached).
   const contents = window.webContents;
   // A window's remote terminals keep running on their hosts; the window only lets go of them.
@@ -89,7 +87,7 @@ function createWindow() {
     commitMessages?.cancelOwner(contents);
   });
   window.once('ready-to-show', () => window.show());
-  return window.loadURL(`${origin}/`);
+  return window.loadURL(APP_URL);
 }
 
 app.whenReady().then(async () => {

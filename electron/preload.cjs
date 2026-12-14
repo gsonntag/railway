@@ -77,3 +77,11 @@ const api = Object.freeze({
 });
 
 contextBridge.exposeInMainWorld('railyard', api);
+
+// Railyard is one page and never navigates, not even within the page. Cancel every navigation the
+// page starts (link, form, script, meta refresh, hash or history change) before it begins: Chromium
+// commits about:blank without asking main. This listener lives in the preload's isolated world, so
+// the page's scripts cannot remove it. Main still refuses and undoes navigations on its side.
+navigation.addEventListener('navigate', (event) => {
+  if (event.cancelable) event.preventDefault();
+});
