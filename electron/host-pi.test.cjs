@@ -490,3 +490,52 @@ test('Review fix: Pi is never installed or staged through a ~/.railyard or ~/.ra
   assert.match(update, /^result=unsafe$/mu);
   assert.deepEqual(fs.readdirSync(join(home, '.railyard')), [], 'nothing staged');
 });
+
+// A relay socket that answers nonsense: whether Pi is busy there can't be known.
+async function confusedRelay(t, fixture, name) {
+  const relayDir = join(fixture.home(name), '.railyard', 'relay');
+  fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(join(fixture.home(name), '.railyard'), 0o700);
+  const server = require('node:net').createServer((socket) => { socket.on('error', () => {}); socket.end('not json\n'); });
+  await new Promise((resolve) => server.listen(join(relayDir, 'relay.sock'), resolve));
+  server.unref();
+  t.after(() => server.close());
+}
+
+function within(promise, ms, what) {
+  let timer;
+  const late = new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error(`${what} did not end within ${ms} ms`)), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+test('Final fix: an update gives up after a bounded wait when the host never says Pi is idle, and says why', async (t) => {
+  const fixture = await makeSshFixture({ RAILYARD_PI_WAIT_MS: '100', RAILYARD_PI_WAIT_LIMIT_MS: '1500' });
+  t.after(() => fixture.cleanup());
+  const name = 'oldpi-npm-unknown';
+  await confusedRelay(t, fixture, name);
+  const ssh = sshHost(fixture, `dev@${name}`);
+  t.after(() => ssh.close());
+  const error = await within(ssh.connect().then(() => null, (failure) => failure), 15_000, 'the connect');
+  assert.equal(error?.code, 'pi_busy', error?.message);
+  assert.match(error.message, /could not update Pi on dev@oldpi-npm-unknown: Pi there was still busy, or its relay did not say, after waiting/u);
+  const pkg = join(fixture.home(name), '.nvm', 'versions', 'node', 'v22.22.2', 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json');
+  assert.equal(readVersion(pkg), '1.0.4', 'nothing changed');
+});
+
+test('Final fix: the wait before an update ends at once when the connect is cancelled (the Pi setup copy path too)', async (t) => {
+  const fixture = await makeSshFixture({ RAILYARD_PI_WAIT_MS: '60000' });
+  t.after(() => fixture.cleanup());
+  const name = 'oldpi-npm-cancel';
+  await confusedRelay(t, fixture, name);
+  const ssh = sshHost(fixture, `dev@${name}`);
+  t.after(() => ssh.close());
+  // prepareRelay is what the Pi setup copy runs: no stopIfCancelled of its own.
+  const preparing = ssh.prepareRelay().then(() => null, (failure) => failure);
+  for (let i = 0; !piOps(remoteCommands(fixture)).includes('busy'); i++) { assert.ok(i < 400, 'the busy check ran'); await sleep(25); }
+  await sleep(500);
+  const started = Date.now();
+  ssh.cancel();
+  const error = await within(preparing, 5_000, 'the cancelled wait');
+  assert.equal(error?.code, 'cancelled');
+  assert.ok(Date.now() - started < 2_000, `ended in ${Date.now() - started} ms`);
+});

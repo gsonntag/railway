@@ -23,6 +23,8 @@ const MAX_COMMIT_MESSAGES = 8;
 // Requests that start Pi or git, which wait until the user's shell environment is resolved.
 const USES_ENV = new Set(['inspect', 'check_auth', 'thinking_levels', 'start_session', 'prompt', 'session_command', 'commit_message', 'test_pi',
   'git_status', 'git_diff', 'git_branches', 'git_commit', 'git_push']);
+// Requests that start Pi work, refused while a Pi update holds the relay (pi_hold).
+const STARTS_PI_WORK = new Set(['start_session', 'prompt', 'session_command', 'commit_message', 'test_pi']);
 const LOCK_START_GRACE_MS = 10_000;
 const envMs = (name, fallback) => {
   const value = Number(process.env[name]);
@@ -95,6 +97,8 @@ class RelayDaemon {
     this.envReady = Promise.resolve();
     this.envLoading = null;
     this.piTests = 0;
+    // The connection of a Pi update in progress on this host (pi_hold), or null.
+    this.piHolder = null;
     this.clients = new Set();
     this.state = new Map(); // sessionId → { busy, pending, piTimer }
     this.terminals = new RelayTerminals({
@@ -241,6 +245,10 @@ class RelayDaemon {
     socket.on('close', () => {
       this.clients.delete(client);
       this.terminals.detachClient(client);
+      if (this.piHolder === client) {
+        this.piHolder = null;
+        this.log('Pi update finished; Pi work may start again');
+      }
       for (const entry of this.commitMessages.values()) if (entry.client === client) entry.controller.abort();
       this.log(`client disconnected (${this.clients.size} connected)`);
       this.scheduleIdleExit();
@@ -268,8 +276,16 @@ class RelayDaemon {
   }
 
   async handle(client, { id: requestId, type, params }) {
+    if (this.piHolder && STARTS_PI_WORK.has(type)) throw new RequestError('Pi is being updated on this host. Try again in a minute.', 'pi_updating');
     if (USES_ENV.has(type)) await this.envReady;
     switch (type) {
+      case 'pi_busy': return { busy: this.piWorking() };
+      case 'pi_hold': {
+        if (this.piHolder || this.piWorking()) return { held: false };
+        this.piHolder = client;
+        this.log('Pi update started; new Pi work waits for it');
+        return { held: true };
+      }
       case 'hello': return this.hello(client, requestId, params);
       case 'ping': return { pong: true };
       case 'reload_pi': return this.reloadPi();
@@ -686,6 +702,14 @@ class RelayDaemon {
 
   // Work keeps the relay running: a working Pi session, an open terminal or a commit message
   // being written.
+  // Pi doing something for someone: a session turn (from the moment a prompt is accepted), a
+  // commit message, Test Pi or /compact. Idle Pi processes and terminals don't count.
+  piWorking() {
+    if (this.commitMessages.size > 0 || this.piTests > 0) return true;
+    for (const [id, state] of this.state) if (state.busy || this.runner.isWorking(id)) return true;
+    return this.sessionLog.list().some((session) => session?.state === 'working');
+  }
+
   anyWorking() {
     if (this.terminals.size > 0 || this.commitMessages.size > 0 || this.piTests > 0) return true;
     for (const [id, state] of this.state) if (state.busy || this.runner.isWorking(id)) return true;

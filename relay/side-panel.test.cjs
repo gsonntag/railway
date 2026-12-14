@@ -354,6 +354,77 @@ test('T6.4 and T6.5: git status, diff, commit and push run in the session folder
   }
 });
 
+test('a Pi update holds the relay: refused while any Pi work runs, and no Pi work starts while held', async (t) => {
+  const agent = await fs.promises.mkdtemp(join(require('node:os').tmpdir(), 'railyard-side-agent-'));
+  t.after(() => fs.promises.rm(agent, { recursive: true, force: true }));
+  const { fixture, open } = await setup(t, { PI_CODING_AGENT_DIR: agent, RAILYARD_FAKE_COMMIT_DELAY_MS: '1500' });
+  const one = await open();
+  await session(fixture, one, 'hold-session');
+  const env = { ...process.env, HOME: fixture.home, GIT_CONFIG_NOSYSTEM: '1' };
+  execFileSync('git', ['init', '-q'], { cwd: fs.realpathSync(fixture.project), env });
+  fs.writeFileSync(join(fixture.project, 'a.txt'), 'x\n');
+  // A commit message being written is Pi at work, though no session turn runs.
+  const writing = one.client.request('commit_message', { sessionId: 'hold-session', requestId: 'request-hold-1' }, 30_000);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(await one.client.request('pi_busy'), { busy: true });
+  const updater = await open();
+  assert.deepEqual(await updater.client.request('pi_hold'), { held: false });
+  await writing;
+  assert.deepEqual(await one.client.request('pi_busy'), { busy: false });
+  assert.deepEqual(await updater.client.request('pi_hold'), { held: true });
+  // While held, nothing starts Pi work.
+  const refused = (error) => error.code === 'pi_updating' && /Pi is being updated on this host/u.test(error.message);
+  await assert.rejects(one.client.request('prompt', { sessionId: 'hold-session', turnId: 'turn-h1', message: 'Hello', modelId: MODEL, thinkingLevel: 'low' }), refused);
+  await assert.rejects(one.client.request('commit_message', { sessionId: 'hold-session', requestId: 'request-hold-2' }), refused);
+  await assert.rejects(one.client.request('test_pi', {}), refused);
+  assert.deepEqual(await one.client.request('pi_hold'), { held: false }, 'one holder at a time');
+  // The update's connection closing lets go.
+  await updater.close();
+  await waitFor(async () => (await one.client.request('pi_hold').catch(() => null))?.held === true, { message: 'the hold ends with its connection' });
+  await one.close();
+  const two = await open();
+  assert.deepEqual(await two.client.request('prompt', { sessionId: 'hold-session', turnId: 'turn-h2', message: 'Hello', modelId: MODEL, thinkingLevel: 'low' }), { accepted: true });
+});
+
+test("Pi's host script: busy counts a commit message, and an update in place waits for Pi work and holds the relay while it runs", async (t) => {
+  const { piHostInput } = require('../electron/host-pi.cjs');
+  const { PROTOCOL_VERSION } = require('./protocol.cjs');
+  const agent = await fs.promises.mkdtemp(join(require('node:os').tmpdir(), 'railyard-side-agent-'));
+  t.after(() => fs.promises.rm(agent, { recursive: true, force: true }));
+  const { fixture, open } = await setup(t, { PI_CODING_AGENT_DIR: agent, RAILYARD_FAKE_COMMIT_DELAY_MS: '2000' });
+  const one = await open();
+  await session(fixture, one, 'update-session');
+  execFileSync('git', ['init', '-q'], { cwd: fs.realpathSync(fixture.project), env: { ...process.env, HOME: fixture.home, GIT_CONFIG_NOSYSTEM: '1' } });
+  fs.writeFileSync(join(fixture.project, 'a.txt'), 'x\n');
+  // A Pi that updates itself: `update --self` takes a moment and leaves a mark.
+  const managed = join(fixture.root, 'managed-pi');
+  const mark = join(fixture.root, 'updated');
+  fs.writeFileSync(managed, `#!/bin/sh\nif [ "$1" = --version ]; then echo 1.99.0; exit 0; fi\nsleep 1.5\necho updated > '${mark}'\n`, { mode: 0o755 });
+  const { spawn } = require('node:child_process');
+  const hostScript = (op, args) => new Promise((resolve) => {
+    const child = spawn(process.execPath, ['-', op, Buffer.from(JSON.stringify(args)).toString('base64url')], { env: { HOME: fixture.home, PATH: process.env.PATH }, stdio: ['pipe', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', (chunk) => { out += chunk; });
+    child.on('close', () => resolve(out));
+    child.stdin.end(piHostInput());
+  });
+  const writing = one.client.request('commit_message', { sessionId: 'update-session', requestId: 'request-upd-1' }, 30_000);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.match(await hostScript('busy', { protocol: PROTOCOL_VERSION }), /^busy=yes$/mu);
+  // Checked again by the update itself, right before it changes anything.
+  assert.match(await hostScript('update-managed', { node: process.execPath, pi: managed, protocol: PROTOCOL_VERSION }), /^result=pi_busy$/mu);
+  assert.equal(fs.existsSync(mark), false, 'Pi was not updated while it worked');
+  await writing;
+  assert.match(await hostScript('busy', { protocol: PROTOCOL_VERSION }), /^busy=no$/mu);
+  const updating = hostScript('update-managed', { node: process.execPath, pi: managed, protocol: PROTOCOL_VERSION });
+  const relayLog = () => fs.readFileSync(join(fixture.home, '.railyard', 'relay', 'relay.log'), 'utf8');
+  await waitFor(() => relayLog().includes('Pi update started'), { message: 'the update holds the relay' });
+  await assert.rejects(one.client.request('prompt', { sessionId: 'update-session', turnId: 'turn-u1', message: 'Hello', modelId: MODEL, thinkingLevel: 'low' }), (error) => error.code === 'pi_updating');
+  assert.match(await updating, /^result=ok$/mu);
+  assert.equal(fs.existsSync(mark), true);
+  await waitFor(async () => (await one.client.request('prompt', { sessionId: 'update-session', turnId: 'turn-u2', message: 'Hello', modelId: MODEL, thinkingLevel: 'low' }).catch(() => null))?.accepted === true, { message: 'Pi work starts again after the update' });
+});
+
 test('a commit_message_cancel sent right after its request is not lost', async (t) => {
   const agent = await fs.promises.mkdtemp(join(require('node:os').tmpdir(), 'railyard-side-agent-'));
   t.after(() => fs.promises.rm(agent, { recursive: true, force: true }));
