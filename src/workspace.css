@@ -58,6 +58,10 @@ kbd { font: inherit; }
 .no-sessions { padding: 5px 8px 5px 23px; color: var(--quiet); font-size: 12px; }
 .sidebar-status { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 14px; border-top: 1px solid #27292e; color: var(--muted); font-size: 11px; white-space: nowrap; }
 .sidebar-status svg { width: 13px; height: 13px; }
+.sidebar-warning { display: flex; flex: none; align-items: center; gap: 8px; width: 100%; min-height: 38px; padding: 0 14px; border: 0; border-top: 1px solid #27292e; background: transparent; color: #e0cf98; font: inherit; font-size: 11px; text-align: left; white-space: nowrap; cursor: pointer; }
+.sidebar-warning:hover { background: #24221c; }
+.sidebar-warning svg { flex: none; width: 13px; height: 13px; color: #e0b66f; }
+.sidebar-warning span { overflow: hidden; text-overflow: ellipsis; }
 .status-dot { width: 6px; height: 6px; margin-left: auto; background: var(--accent); border-radius: 100%; }
 .resizer { position: absolute; z-index: 5; top: 0; bottom: 0; left: 0; width: 8px; transform: translateX(-50%); grid-column: 2; cursor: col-resize; touch-action: none; }
 .resizer:hover, .resizer:focus-visible, .is-dragging .resizer { background: #d2d2d240; }
@@ -226,6 +230,8 @@ select option { background: #24262b; color: var(--text); }
 .host-row { min-height: 27px; font-size: 12px; color: #c4c7cf; }
 .host-row svg { flex: none; width: 13px; height: 13px; color: var(--quiet); }
 .host-status { flex: none; width: 7px; height: 7px; margin-left: auto; border-radius: 50%; background: #5d616b; }
+.host-pi { flex: none; margin-left: auto; color: var(--quiet); font-size: 10px; white-space: nowrap; }
+.host-pi + .host-status { margin-left: 6px; }
 .host-status.is-connected { background: #7fbf8e; }
 .host-status.is-connecting { background: #d5c896; }
 .host-status.is-attention { background: #d59a90; }

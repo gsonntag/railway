@@ -105,3 +105,58 @@ test('F1: a failed first check shows the chip', async ({ page }) => {
   await expect(chip(page)).toHaveText('Check Pi sign-in');
   await expect(chip(page)).toBeEnabled();
 });
+
+const hostsRegion = (page: Page) => page.getByRole('region', { name: 'Hosts' });
+const localRow = (page: Page) => hostsRegion(page).getByRole('button', { name: /^This computer/u });
+const piWarning = (page: Page) => sidebar(page).getByRole('button', { name: /^Pi isn’t ready on this computer/u });
+const twoHosts: Options['hosts'] = [
+  { id: '11111111-1111-4111-8111-111111111111', label: 'Dev box', status: 'connected', runtime: { status: 'ready', version: '1.10.0', models } },
+  { id: '22222222-2222-4222-8222-222222222222', label: 'Old box', status: 'disconnected' },
+];
+
+test('F2: with Pi ready here the sidebar has no footer, and each host row shows its own Pi', async ({ page }) => {
+  await openApp(page, { hosts: twoHosts });
+  await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
+  await expect(sidebar(page).locator('.sidebar-status')).toHaveCount(0);
+  await expect(piWarning(page)).toHaveCount(0);
+  await expect(sidebar(page).getByText('Pi 1.9.1 ●')).toHaveCount(0);
+  await expect(localRow(page).locator('.host-pi')).toHaveText('Pi 1.9.1');
+  await expect(localRow(page).getByRole('img', { name: 'Pi ready' })).toBeVisible();
+  const dev = hostsRegion(page).getByRole('button', { name: /^Dev box/u });
+  await expect(dev.locator('.host-pi')).toHaveText('Pi 1.10.0');
+  await expect(dev.getByRole('img', { name: 'Connected' })).toBeVisible();
+  // A disconnected host's Pi is unknown until it connects.
+  await expect(hostsRegion(page).getByRole('button', { name: /^Old box/u }).locator('.host-pi')).toHaveCount(0);
+  // The host panel says the same.
+  await dev.click();
+  await expect(hostsRegion(page).locator('.host-panel').getByText('Pi 1.10.0 is ready.')).toBeVisible();
+  await localRow(page).click();
+  await expect(hostsRegion(page).locator('.host-panel').getByText('Pi 1.9.1 is ready.')).toBeVisible();
+});
+
+test('F2: with Pi missing here the footer warns, and the warning opens This computer', async ({ page }) => {
+  const message = 'Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart.';
+  await openApp(page, { local: { status: 'missing', message }, hosts: twoHosts });
+  await expect(piWarning(page)).toBeVisible();
+  await expect(localRow(page).locator('.host-pi')).toHaveText('Pi not ready');
+  await expect(localRow(page).getByRole('img', { name: 'Pi not ready' })).toBeVisible();
+  await expect(localRow(page)).toHaveAttribute('aria-expanded', 'false');
+  await piWarning(page).click();
+  await expect(localRow(page)).toHaveAttribute('aria-expanded', 'true');
+  await expect(localRow(page)).toBeFocused();
+  const panel = hostsRegion(page).locator('.host-panel');
+  await expect(panel.getByText(message)).toBeVisible();
+  // Once Pi is installed, Check again finds it and the warning goes away.
+  await page.evaluate((info) => { (window as unknown as { __fake: Fake }).__fake.local = info; }, { status: 'ready', version: '1.10.0', models } as PiRuntimeInfo);
+  await panel.getByRole('button', { name: 'Check again' }).click();
+  await expect(localRow(page).locator('.host-pi')).toHaveText('Pi 1.10.0');
+  await expect(piWarning(page)).toHaveCount(0);
+});
+
+test('F2: the warning and This computer fit at 850 × 560', async ({ page }) => {
+  await openApp(page, { local: { status: 'no-models', version: '1.9.1', models: [], message: 'Pi has no models in its current scope.' }, hosts: twoHosts });
+  await page.setViewportSize({ width: 850, height: 560 });
+  await expect(piWarning(page)).toBeInViewport({ ratio: 1 });
+  await piWarning(page).click();
+  await expect(localRow(page)).toBeInViewport();
+});

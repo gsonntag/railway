@@ -137,6 +137,8 @@ try {
   await page.getByLabel('Host label').fill('Remote one');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
+  // F2: the host's row shows the host's Pi.
+  await expect(hostRow(page).locator('.host-pi')).toHaveText(/^Pi \d+\.\d+\.\d+$/u);
   assert.ok((await stat(join(relayDir, 'current'))).isDirectory(), 'the relay was installed');
   await mkdir(join(hostHome, 'work', 'nested'), { recursive: true });
 
@@ -246,7 +248,7 @@ try {
   const layout = await page.evaluate(() => ({
     scrollWidth: document.documentElement.scrollWidth,
     hosts: document.querySelector('.hosts-section').getBoundingClientRect().bottom,
-    status: document.querySelector('.sidebar-status').getBoundingClientRect().bottom,
+    status: document.querySelector('.session-nav').getBoundingClientRect().bottom,
   }));
   assert.equal(layout.scrollWidth, 850);
   assert.ok(layout.status <= 560 && layout.hosts <= 560);

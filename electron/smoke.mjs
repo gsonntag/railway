@@ -281,6 +281,9 @@ try {
   // F1: Pi is signed in, so the composer shows no credential chip.
   await expect(page.getByLabel('Model')).toBeEnabled();
   await expect(page.locator('.credential-status')).toHaveCount(0);
+  // F2: Pi here is ready, so the sidebar has no footer; This computer's row shows its Pi.
+  await expect(page.locator('.sidebar-warning')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Hosts' }).getByRole('button', { name: /^This computer/u }).locator('.host-pi')).toHaveText('Pi 1.9.1');
 
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
   assert.deepEqual(bridgeKeys, ['archiveSession', 'checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'renameSession', 'startSession', 'stopSession', 'terminals', 'thinkingLevels', 'unarchiveSession']);
@@ -517,7 +520,7 @@ try {
   await expect.poll(() => relaunched.evaluate(() => [innerWidth, innerHeight])).toEqual([850, 560]);
   const layout = await relaunched.evaluate(() => {
     const nav = document.querySelector('.session-nav');
-    const status = document.querySelector('.sidebar-status').getBoundingClientRect();
+    const status = document.querySelector('.session-nav').getBoundingClientRect();
     return { scrollWidth: document.documentElement.scrollWidth, navScrolls: nav.scrollHeight > nav.clientHeight, statusBottom: status.bottom };
   });
   assert.equal(layout.scrollWidth, 850);

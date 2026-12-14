@@ -1,4 +1,4 @@
-import { Archive, ArchiveRestore, ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, CircleCheck, Clock3, FileDiff, Folder, FolderUp, Laptop, LoaderCircle, MessageSquare, Pencil, Play, Plus, Radio, RotateCw, Server, Square, SquareTerminal, TriangleAlert, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, CircleCheck, Clock3, FileDiff, Folder, FolderUp, Laptop, LoaderCircle, MessageSquare, Pencil, Play, Plus, RotateCw, Server, Square, SquareTerminal, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
@@ -91,6 +91,8 @@ const restoredNotice = (notice: string, state: SavedSessionState | null, turns: 
 const stateMarks: Partial<Record<SavedSessionState, string>> = { interrupted: 'Interrupted', failed: 'Failed', working: 'Last seen working' };
 const displayPath = (path: string) => path.replace(/\/$/u, '').split('/').at(-1) || path;
 const hostMarks: Record<HostStatus, string> = { connected: 'Connected', connecting: 'Connecting', disconnected: 'Disconnected', attention: 'Needs attention' };
+// A host row's Pi: its version when ready, "Pi not ready" once checked, nothing while checking.
+const piLabel = (info: PiRuntimeInfo | undefined) => !info || info.status === 'checking' ? null : info.status === 'ready' ? `Pi ${info.version}` : 'Pi not ready';
 const runtimeKey = (session: LocalSession | undefined) => session?.hostId ?? LOCAL;
 // A1: how long the Undo toast stays after archiving.
 const UNDO_MS = 8_000;
@@ -186,6 +188,24 @@ export function LocalApp() {
       sessionsRef.current = next;
       setSessions(next);
     }
+  }
+
+  // Opens a host's view: for now its panel in the Hosts list, focused and scrolled into view.
+  // LOCAL is This computer. (E turns this into the host page.)
+  function openHostView(hostId: string) {
+    setHostPanel(hostId);
+    requestAnimationFrame(() => {
+      const row = document.querySelector<HTMLElement>(`[data-host-row="${hostId}"]`);
+      row?.focus();
+      row?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function recheckLocalPi() {
+    const api = window.railyard;
+    if (!api) return;
+    setRuntime(LOCAL, { status: 'checking', message: 'Looking for Pi…' });
+    api.inspect().then((result) => setRuntime(LOCAL, result)).catch((error: unknown) => setRuntime(LOCAL, { status: 'unsupported', message: errorMessage(error) }));
   }
 
   function updateHost(host: RailyardHost) {
@@ -305,7 +325,12 @@ export function LocalApp() {
     const api = window.railyard;
     if (!api) return;
     const unsubscribe = api.onEvent((event) => eventHandler.current(event));
-    const loadHosts = api.hosts ? api.hosts.list().then((list) => { hostsRef.current = list; setHosts(list); }).catch(() => {}) : Promise.resolve();
+    const loadHosts = api.hosts ? api.hosts.list().then((list) => {
+      hostsRef.current = list;
+      setHosts(list);
+      // A host already connected (the page reloaded) shows its Pi in its row too.
+      for (const host of list) if (host.status === 'connected') api.inspect(host.id).then((result) => setRuntime(host.id, result)).catch(() => {});
+    }).catch(() => {}) : Promise.resolve();
     loadHosts.then(() => api.listSessions()).then((saved) => {
       const known = new Set(sessionsRef.current.map(({ id }) => id));
       const restored = saved.filter(({ id }) => !known.has(id))
@@ -1050,6 +1075,8 @@ export function LocalApp() {
   };
   const archived = Boolean(selected.archivedAt);
   const isBusy = busyPhases.has(selected.phase);
+  const localPiMark = localRuntime?.status === 'ready' ? { status: 'connected', label: 'Pi ready' }
+    : !localRuntime || localRuntime.status === 'checking' ? { status: 'connecting', label: 'Checking Pi' } : { status: 'attention', label: 'Pi not ready' };
   const currentAuth = auth.key === `${runtimeKey(selected)}:${selected.modelId}` ? auth : null;
   // F1: the credential chip shows only when something is wrong (not signed in, a missing or
   // rejected key, a failed check), and while a click on it checks again. Nothing when ready.
@@ -1088,13 +1115,29 @@ export function LocalApp() {
           </div>
         </form>}
         <ul className="host-list">
+          <li key={LOCAL}>
+            <button className="tree-row host-row" data-host-row={LOCAL} aria-expanded={hostPanel === LOCAL} onClick={() => setHostPanel(hostPanel === LOCAL ? null : LOCAL)} title="Pi on this computer">
+              <Laptop /><span>This computer</span>
+              {piLabel(localRuntime) && <small className="host-pi">{piLabel(localRuntime)}</small>}
+              <span className={`host-status is-${localPiMark.status}`} role="img" aria-label={localPiMark.label} title={localRuntime?.status === 'ready' ? localPiMark.label : localRuntime?.message ?? localPiMark.label} />
+            </button>
+            {hostPanel === LOCAL && <div className="host-panel">
+              {localRuntime?.status === 'ready' ? <p className="host-message">Pi {localRuntime.version} is ready.</p>
+                : <p className={localRuntime?.status === 'checking' ? 'host-message' : 'host-error'}>{localRuntime?.message ?? 'Looking for Pi…'}</p>}
+              <div className="host-actions">
+                <button type="button" disabled={!localRuntime || localRuntime.status === 'checking'} onClick={recheckLocalPi}>Check again</button>
+              </div>
+            </div>}
+          </li>
           {hosts.map((host) => <li key={host.id}>
-            <button className="tree-row host-row" aria-expanded={hostPanel === host.id} onClick={() => setHostPanel(hostPanel === host.id ? null : host.id)} title={host.alias}>
+            <button className="tree-row host-row" data-host-row={host.id} aria-expanded={hostPanel === host.id} onClick={() => setHostPanel(hostPanel === host.id ? null : host.id)} title={host.alias}>
               <Server /><span>{host.label}</span>
+              {host.status === 'connected' && piLabel(runtimes[host.id]) && <small className="host-pi">{piLabel(runtimes[host.id])}</small>}
               <span className={`host-status is-${host.status}`} role="img" aria-label={hostMarks[host.status]} title={hostMarks[host.status]} />
             </button>
             {hostPanel === host.id && <div className="host-panel">
               <p className="host-alias">{host.alias}</p>
+              {host.status === 'connected' && runtimes[host.id]?.status === 'ready' && <p className="host-message">Pi {runtimes[host.id].version} is ready.</p>}
               {host.steps && <HostChecklist host={host} steps={host.steps}
                 onCopyPiSetup={window.railyard?.hosts.planPiSetupCopy ? () => setCopySetup({ hostId: host.id, direction: 'to_host' }) : undefined}
                 onRetry={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})} onHost={updateHost}
@@ -1149,7 +1192,8 @@ export function LocalApp() {
         </ul>}
       </div>}
       </nav>
-      <div className="sidebar-status"><Radio /><span>{localRuntime?.status === 'ready' ? `Pi ${localRuntime.version}` : 'Pi not ready'}</span><span className={`status-dot${localRuntime?.status === 'ready' ? '' : ' is-offline'}`} /></div>
+      {localRuntime && localRuntime.status !== 'ready' && localRuntime.status !== 'checking' && <button type="button" className="sidebar-warning"
+        title={localRuntime.message} onClick={() => openHostView(LOCAL)}><TriangleAlert /><span>Pi isn’t ready on this computer</span></button>}
     </aside>
     <div className="chat-area" ref={chatArea}>
     <main className="chat local-chat" inert={panelOpen && panelLayout.sheet}>

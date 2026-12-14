@@ -45,6 +45,8 @@ Railyard can also run Pi sessions on a Linux or macOS machine you reach over SSH
 
 Add a host under **Hosts** in the sidebar with an SSH alias from `~/.ssh/config` or `user@host`. Railyard connects once, checks the machine step by step and sets it up (see [Host setup](#host-setup)). Railyard connects to a host only when you open one of its sessions, connect by hand, or turn on "Reconnect automatically when sessions were working" for that host. It disconnects again when none of the host's sessions are open or working.
 
+The Hosts list starts with **This computer**. Each row shows the version of Pi on that machine once it is known (a remote host's after it connects), or "Pi not ready". Click a row to see the details. When Pi on this computer is missing or not ready, a warning at the bottom of the sidebar opens This computer, which says what is wrong and has **Check again**. When Pi is ready, the bottom of the sidebar is empty.
+
 **What Railyard installs, and where**
 
 Everything is in `~/.railyard/` on the host, which is readable only by your user. The relay is in `~/.railyard/relay/`:

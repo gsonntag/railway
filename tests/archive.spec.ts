@@ -257,14 +257,14 @@ test('keyboard only with accessible names; the layout at 850×560 with 30 archiv
       scrollWidth: document.documentElement.scrollWidth,
       scrollHeight: document.documentElement.scrollHeight,
       navScrolls: navigation.scrollHeight > navigation.clientHeight,
-      statusBottom: document.querySelector('.sidebar-status')!.getBoundingClientRect().bottom,
+      sidebarBottom: document.querySelector('.session-nav')!.getBoundingClientRect().bottom,
       composerBottom: document.querySelector('.composer')!.getBoundingClientRect().bottom,
     };
   });
   expect(layout.scrollWidth).toBe(850);
   expect(layout.scrollHeight).toBe(560);
   expect(layout.navScrolls).toBe(true);
-  expect(layout.statusBottom).toBeLessThanOrEqual(560);
+  expect(layout.sidebarBottom).toBeLessThanOrEqual(560);
   expect(layout.composerBottom).toBeLessThanOrEqual(560);
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeInViewport();
   // Archive with the header action from the keyboard, then show the list scrolled to Archived.
