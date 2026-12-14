@@ -59,7 +59,7 @@ for (const [title, sessionId] of [['Local project', LOCAL_ID], ['Remote project'
   test(`a failed turn in the ${title.split(' ')[0].toLowerCase()} session shows Pi's error under the turn and in the banner`, async ({ page }) => {
     await openApp(page);
     await selectSession(page, title);
-    const message = page.getByRole('textbox', { name: 'Message' });
+    const message = page.getByRole('combobox', { name: 'Message' });
     await message.fill('hello');
     await message.press('Enter');
     await expect.poll(() => page.evaluate(() => (window as unknown as { __fake: Fake }).__fake.prompts.length)).toBe(1);
@@ -76,7 +76,7 @@ for (const [title, sessionId] of [['Local project', LOCAL_ID], ['Remote project'
 test('a failed turn without a message from Pi keeps the general notice', async ({ page }) => {
   await openApp(page);
   await selectSession(page, 'Local project');
-  const message = page.getByRole('textbox', { name: 'Message' });
+  const message = page.getByRole('combobox', { name: 'Message' });
   await message.fill('hello');
   await message.press('Enter');
   await expect.poll(() => page.evaluate(() => (window as unknown as { __fake: Fake }).__fake.prompts.length)).toBe(1);

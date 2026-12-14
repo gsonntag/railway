@@ -20,6 +20,15 @@ declare global {
     source?: 'sign-in' | 'api-key';
   }
 
+  /** K: one of Pi's own commands. Run by sending "/name args" as a message. */
+  interface PiCommand {
+    name: string;
+    description: string;
+    source: 'prompt' | 'skill' | 'extension';
+    /** K3: a project-local template or skill Pi needs approval to load. Shown, never offered. */
+    needsApproval?: boolean;
+  }
+
   type SavedSessionState = 'idle' | 'working' | 'stopped' | 'failed' | 'interrupted';
 
   type HostStatus = 'disconnected' | 'connecting' | 'connected' | 'attention';
@@ -365,6 +374,9 @@ declare global {
       /** J: names a session by hand. Main cleans the name (one line, at most 200 characters),
        *  saves it, and gives it to Pi. A session must be saved or running. */
       renameSession?(sessionId: string, name: string): Promise<RenameResult>;
+      /** K: Pi's own commands (prompt templates, skills, extension commands) for a session whose
+       *  Pi has started, as Pi's get_commands listed them when it started. */
+      listCommands?(sessionId: string): Promise<{ commands: PiCommand[] }>;
       hosts: {
         list(): Promise<RailyardHost[]>;
         add(alias: string, label?: string): Promise<RailyardHost>;

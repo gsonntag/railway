@@ -134,12 +134,12 @@ test('Undo within 8 seconds restores the session and its selection; the toast go
   await page.clock.install();
   await openApp(page);
   await row(page, 'Alpha').click();
-  await page.getByRole('textbox', { name: 'Message' }).focus();
+  await page.getByRole('combobox', { name: 'Message' }).focus();
   // ⌘/Ctrl+Shift+A from the composer: focus stays there while typing.
   await page.keyboard.press('Control+Shift+A');
   await expect(rows(page)).toHaveText(['Bravo', 'Charlie']);
   await expect(nav(page).locator('[aria-current="page"]')).toHaveText('Bravo');
-  await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+  await expect(page.getByRole('combobox', { name: 'Message' })).toBeFocused();
   await page.clock.fastForward(7_500);
   const undo = page.getByRole('button', { name: 'Undo' });
   await undo.click();
@@ -166,7 +166,7 @@ test('Undo within 8 seconds restores the session and its selection; the toast go
 test('a working session: Stop and archive asks once, cancelling changes nothing, confirming stops Pi first', async ({ page }) => {
   await openApp(page);
   await row(page, 'Alpha').click();
-  await page.getByRole('textbox', { name: 'Message' }).fill('Keep working');
+  await page.getByRole('combobox', { name: 'Message' }).fill('Keep working');
   await page.keyboard.press('Enter');
   await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
   await expect(nav(page).getByRole('button', { name: 'Stop and archive Alpha' })).toHaveCount(1);
@@ -226,7 +226,7 @@ test('sending a message to an archived session unarchives it first, then runs th
   await toggle(page).click();
   await archivedRows(page).filter({ hasText: 'Bravo' }).click();
   await expect(page.getByText('This session is archived.', { exact: false })).toBeVisible();
-  await page.getByRole('textbox', { name: 'Message' }).fill('Pick this up again');
+  await page.getByRole('combobox', { name: 'Message' }).fill('Pick this up again');
   await page.keyboard.press('Enter');
   await expect(page.locator('.turn', { hasText: 'Pick this up again' })).toBeVisible();
   await expect(rows(page)).toHaveText(['Alpha', 'Bravo', 'Charlie']);

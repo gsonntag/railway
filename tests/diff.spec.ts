@@ -393,7 +393,7 @@ test('a 10,000-line diff renders without freezing, drawn in steps, with the cut-
   await one.getByRole('button', { name: 'Show 1,000 more lines of 4,000 lines left' }).click();
   await expect(one.locator('.diff-line')).toHaveCount(2000);
   // The composer still takes typing at once.
-  const composer = page.getByRole('textbox', { name: 'Message', exact: true });
+  const composer = page.getByRole('combobox', { name: 'Message', exact: true });
   await startBlockedTime(page);
   await composer.fill('still responsive');
   await expect(composer).toHaveValue('still responsive');

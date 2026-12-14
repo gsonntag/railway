@@ -146,7 +146,7 @@ async function checkTerminals(page, folder) {
   // Criterion 5: a 50 MB flood streams while the composer keeps taking input.
   await page.keyboard.type('yes | head -c 50000000; echo "FLOOD"-DONE');
   await page.keyboard.press('Enter');
-  const message = page.getByRole('textbox', { name: 'Message', exact: true });
+  const message = page.getByRole('combobox', { name: 'Message', exact: true });
   const started = Date.now();
   await message.click();
   await page.keyboard.type('typing during the flood');
@@ -231,7 +231,7 @@ async function checkDiff(page, setFolder) {
   await page.getByRole('button', { name: /^New Session/u }).click();
   await setFolder(work);
   await page.getByRole('button', { name: 'Choose project folder' }).click();
-  const message = page.getByRole('textbox', { name: 'Message', exact: true });
+  const message = page.getByRole('combobox', { name: 'Message', exact: true });
   await message.fill('Change the repository');
   await page.keyboard.press('Enter');
   await expect(page.getByText('Fake Pi completed: Change the repository (turn 1)')).toBeVisible();
@@ -344,7 +344,7 @@ try {
   }, folder);
   await setFolderDialogResult(firstProject);
   await page.getByRole('button', { name: 'Choose project folder' }).click();
-  const message = page.getByRole('textbox', { name: 'Message', exact: true });
+  const message = page.getByRole('combobox', { name: 'Message', exact: true });
   await expect(page.getByText('Pi is ready to work in', { exact: false })).toBeVisible();
   await message.fill('Write the first fixture');
   await page.keyboard.press('Enter');
@@ -490,7 +490,7 @@ try {
   await expect(relaunched.getByLabel('Effort')).toHaveValue(first.effort);
 
   // Criterion 2: a follow-up goes to the same Pi session, in the same folder, with no projectId.
-  const relaunchMessage = relaunched.getByRole('textbox', { name: 'Message', exact: true });
+  const relaunchMessage = relaunched.getByRole('combobox', { name: 'Message', exact: true });
   await relaunchMessage.fill('Follow up after relaunch');
   await relaunched.keyboard.press('Enter');
   await expect(relaunched.getByText('Fake Pi completed: Follow up after relaunch (turn 1)')).toBeVisible();
@@ -555,7 +555,7 @@ try {
   await relaunched.screenshot({ path: join(import.meta.dirname, '..', 'review', `saved-sessions-850x560-${platform}.png`), caret: 'hide' });
 
   // The notice clears when the next message is sent.
-  const finalMessage = relaunched.getByRole('textbox', { name: 'Message', exact: true });
+  const finalMessage = relaunched.getByRole('combobox', { name: 'Message', exact: true });
   await finalMessage.fill('Continue after the interruption');
   await relaunched.keyboard.press('Enter');
   await expect(interruptedNotice).toHaveCount(0);
@@ -593,7 +593,7 @@ try {
   let archivePage = await launch(1500, { RAILYARD_FAKE_SESSION_FILES: '1' });
   const other = (await readIndex()).find((entry) => entry.title === 'Write in the other project');
   await sessionRows(archivePage).filter({ hasText: 'Write in the other project' }).click();
-  let archiveMessage = archivePage.getByRole('textbox', { name: 'Message', exact: true });
+  let archiveMessage = archivePage.getByRole('combobox', { name: 'Message', exact: true });
   await archiveMessage.fill('Before archiving');
   await archivePage.keyboard.press('Enter');
   await expect(archivePage.locator('.turn', { hasText: 'Before archiving' }).locator('.activity')).toContainText('Completed', { timeout: 20_000 });
@@ -624,7 +624,7 @@ try {
   await archivePage.keyboard.type('sleep 1000');
   await archivePage.keyboard.press('Enter');
   await new Promise((resolve) => setTimeout(resolve, 300));
-  archiveMessage = archivePage.getByRole('textbox', { name: 'Message', exact: true });
+  archiveMessage = archivePage.getByRole('combobox', { name: 'Message', exact: true });
   await archiveMessage.fill('Working when archived');
   await archivePage.keyboard.press('Enter');
   await expect(archivePage.locator('.turn', { hasText: 'Working when archived' }).locator('.response p')).toHaveText(/^Fake Pi/u, { timeout: 15_000 });
@@ -670,7 +670,7 @@ try {
   await expect(archivedToggle(archivePage)).toHaveText('Archived (1)');
   // Criterion 5: sending to the archived session unarchives it and runs the message.
   assert.deepEqual(await hashes(), beforeArchive, 'opening an archived session changes nothing');
-  archiveMessage = archivePage.getByRole('textbox', { name: 'Message', exact: true });
+  archiveMessage = archivePage.getByRole('combobox', { name: 'Message', exact: true });
   await archiveMessage.fill('After unarchiving');
   await archivePage.keyboard.press('Enter');
   await expect(archivePage.locator('.turn', { hasText: 'After unarchiving' }).locator('.activity')).toContainText('Completed', { timeout: 20_000 });
@@ -723,7 +723,7 @@ try {
   await sessionRows(renamedPage).filter({ hasText: 'Renamed in the row' }).focus();
   await renamedPage.keyboard.press('Enter');
   await expect(renamedPage.getByRole('heading', { level: 1 })).toHaveText('Renamed in the row');
-  await renamedPage.getByRole('textbox', { name: 'Message', exact: true }).focus();
+  await renamedPage.getByRole('combobox', { name: 'Message', exact: true }).focus();
   await renamedPage.keyboard.type('After renaming');
   await renamedPage.keyboard.press('Enter');
   await expect(renamedPage.locator('.turn', { hasText: 'After renaming' }).locator('.activity')).toContainText('Completed', { timeout: 20_000 });

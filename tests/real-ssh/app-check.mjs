@@ -58,7 +58,7 @@ try {
   await chooser.getByRole('button', { name: 'work' }).click();
   await expect(chooser.getByRole('button', { name: 'nested' })).toBeVisible();
   await chooser.getByRole('button', { name: 'Use this folder' }).click();
-  const message = page.getByRole('textbox', { name: 'Message', exact: true });
+  const message = page.getByRole('combobox', { name: 'Message', exact: true });
   const turnFor = (prompt) => page.locator('.turn', { hasText: prompt });
   await message.fill('Real host hello');
   await page.keyboard.press('Enter');

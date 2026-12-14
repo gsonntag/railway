@@ -59,7 +59,7 @@ const rows = (page: Page) => nav(page).locator('.local-session-list .session-row
 const row = (page: Page, title: string) => rows(page).filter({ hasText: title });
 const current = (page: Page) => nav(page).locator('.local-session-list [aria-current="page"]');
 const discard = (page: Page) => nav(page).getByRole('button', { name: 'Discard draft' });
-const message = (page: Page) => page.getByRole('textbox', { name: 'Message', exact: true });
+const message = (page: Page) => page.getByRole('combobox', { name: 'Message', exact: true });
 const toggle = (page: Page) => nav(page).getByRole('button', { name: /^Archived \(\d+\)$/u });
 const log = (page: Page) => page.evaluate(() => (window as unknown as { __fake: Fake }).__fake.log);
 const sent = async (page: Page) => (await log(page)).filter((entry) => /^(start|prompt|archive|unarchive):/u.test(entry));

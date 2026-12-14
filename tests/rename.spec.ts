@@ -151,7 +151,7 @@ test('a draft named before its first message keeps the name when sent, and its n
   await page.getByRole('button', { name: 'Choose project folder' }).focus();
   await page.keyboard.press('Enter');
   await expect(page.locator('.local-folder')).toContainText('new-project');
-  await page.getByRole('textbox', { name: 'Message', exact: true }).focus();
+  await page.getByRole('combobox', { name: 'Message', exact: true }).focus();
   await page.keyboard.type('Write the first fixture');
   await page.keyboard.press('Enter');
   await expect(page.locator('.prompt', { hasText: 'Write the first fixture' })).toBeVisible();

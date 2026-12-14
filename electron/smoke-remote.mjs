@@ -157,7 +157,7 @@ try {
   await expect(page.getByLabel('Model')).toBeEnabled({ timeout: 20_000 });
   await expect(page.locator('.credential-status')).toHaveCount(0);
 
-  const message = page.getByRole('textbox', { name: 'Message', exact: true });
+  const message = page.getByRole('combobox', { name: 'Message', exact: true });
   await message.fill('Hello from Railyard');
   await page.keyboard.press('Enter');
   const turnFor = (prompt) => page.locator('.turn', { hasText: prompt });
@@ -267,7 +267,7 @@ try {
   await writeFile(slowMark, '');
   page = await launch();
   await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
-  const composer = page.getByRole('textbox', { name: 'Message', exact: true });
+  const composer = page.getByRole('combobox', { name: 'Message', exact: true });
   await composer.fill('Sent while connecting');
   await page.keyboard.press('Enter');
   const banner2 = page.locator('.local-banner');
@@ -294,7 +294,7 @@ try {
   assert.equal(savedHosts.hosts[0].autoReconnect, true);
   await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
   await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
-  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Catch up without opening');
+  await page.getByRole('combobox', { name: 'Message', exact: true }).fill('Catch up without opening');
   await page.keyboard.press('Enter');
   await expect(page.locator('.turn', { hasText: 'Catch up without opening' }).locator('.response p')).toHaveText(/^Fake Pi/u, { timeout: 15_000 });
   const settledNow = (await relayEvents(sessionId)).filter((record) => record.event.type === 'settled').length;
@@ -346,7 +346,7 @@ try {
   page = await launch();
   await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
   await expect(hostRow(page).getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 20_000 });
-  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Archived while last seen working');
+  await page.getByRole('combobox', { name: 'Message', exact: true }).fill('Archived while last seen working');
   await page.keyboard.press('Enter');
   await expect(page.locator('.turn', { hasText: 'Archived while last seen working' }).locator('.response p')).toHaveText(/^Fake Pi/u, { timeout: 15_000 });
   const settledA1 = (await relayEvents(sessionId)).filter((record) => record.event.type === 'settled').length;
@@ -564,7 +564,7 @@ try {
   await errorChooser.getByRole('button', { name: 'Use this folder' }).click();
   await expect(page.getByLabel('Model')).toBeEnabled({ timeout: 20_000 });
   await expect(page.locator('.credential-status')).toHaveCount(0);
-  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('simulate provider error');
+  await page.getByRole('combobox', { name: 'Message', exact: true }).fill('simulate provider error');
   await page.keyboard.press('Enter');
   const failedTurn = page.locator('.turn', { hasText: 'simulate provider error' });
   await expect(failedTurn.locator('.turn-error')).toHaveText(`Pi reported: ${azureError}`, { timeout: 20_000 });
@@ -712,7 +712,7 @@ try {
   await freshChooser.getByRole('button', { name: 'work' }).click();
   await expect(freshChooser.getByRole('textbox', { name: 'Remote folder path' })).toHaveValue(join(freshHome, 'work'));
   await freshChooser.getByRole('button', { name: 'Use this folder' }).click();
-  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Hello after the copy');
+  await page.getByRole('combobox', { name: 'Message', exact: true }).fill('Hello after the copy');
   await page.keyboard.press('Enter');
   await expect(page.getByText('Fake Pi completed: Hello after the copy (turn 1)')).toBeVisible({ timeout: 20_000 });
 
@@ -1001,7 +1001,7 @@ try {
   await projChooser.getByRole('button', { name: 'proj', exact: true }).click();
   await expect(projChooser.getByRole('textbox', { name: 'Remote folder path' })).toHaveValue(join(hostHome, 'proj'));
   await projChooser.getByRole('button', { name: 'Use this folder' }).click();
-  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Hello in the clone');
+  await page.getByRole('combobox', { name: 'Message', exact: true }).fill('Hello in the clone');
   await page.keyboard.press('Enter');
   await expect(page.getByText('Fake Pi completed: Hello in the clone (turn 1)')).toBeVisible({ timeout: 20_000 });
   const cloneEntry = JSON.parse(await readFile(join(profile, 'sessions', 'index.json'), 'utf8')).sessions.find((entry) => entry.title === 'Hello in the clone');

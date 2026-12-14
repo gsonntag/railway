@@ -59,7 +59,7 @@ test('toolbar buttons and shortcuts open, add and close tabs; the Diff tab is al
   await expect(tabs(page)).toHaveText(['Diff', 'Terminal 1', 'Terminal 2', 'Terminal 3']);
 
   // Ctrl+\ hides and shows the panel with its tabs, from the composer too.
-  await page.getByRole('textbox', { name: 'Message' }).focus();
+  await page.getByRole('combobox', { name: 'Message' }).focus();
   await page.keyboard.press('Control+\\');
   await expect(sidePanel(page)).toHaveCount(0);
   await page.keyboard.press('Control+\\');
@@ -85,7 +85,7 @@ test('toolbar buttons and shortcuts open, add and close tabs; the Diff tab is al
   // Closing every tab hides the panel; Ctrl+\ with no tabs shows the Diff tab.
   for (const name of ['Diff', 'Terminal 1', 'Server logs', 'Terminal 3', 'Terminal 4']) await sidePanel(page).getByRole('button', { name: `Close ${name}` }).click();
   await expect(sidePanel(page)).toHaveCount(0);
-  await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+  await expect(page.getByRole('combobox', { name: 'Message' })).toBeFocused();
   await page.keyboard.press('Control+\\');
   await expect(tabs(page)).toHaveText(['Diff']);
 });
@@ -94,7 +94,7 @@ test('each session has its own tabs', async ({ page }) => {
   await openApp(page);
   // The window has one draft (D), so the first session gets a message before New Session.
   await page.getByRole('button', { name: 'Choose project folder' }).click();
-  await page.getByRole('textbox', { name: 'Message' }).fill('First session');
+  await page.getByRole('combobox', { name: 'Message' }).fill('First session');
   await page.keyboard.press('Enter');
   const rows = page.getByRole('navigation', { name: 'Local sessions' }).locator('.session-row');
   await expect(rows).toHaveText(['First session']);
@@ -193,12 +193,12 @@ test('at 850 × 560 the panel is a sheet over the chat that Esc closes; at 1280 
 
   await page.keyboard.press('Escape');
   await expect(sidePanel(page)).toHaveCount(0);
-  await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+  await expect(page.getByRole('combobox', { name: 'Message' })).toBeFocused();
   // The close button closes it too.
   await page.keyboard.press('Control+\\');
   await sidePanel(page).getByRole('button', { name: 'Close panel' }).click();
   await expect(sidePanel(page)).toHaveCount(0);
-  await page.getByRole('textbox', { name: 'Message' }).fill('still here');
+  await page.getByRole('combobox', { name: 'Message' }).fill('still here');
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.keyboard.press('Control+\\');
@@ -210,7 +210,7 @@ test('at 850 × 560 the panel is a sheet over the chat that Esc closes; at 1280 
   // Esc does nothing to a docked panel.
   await page.keyboard.press('Escape');
   await expect(sidePanel(page)).toBeVisible();
-  await expect(page.getByRole('textbox', { name: 'Message' })).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('combobox', { name: 'Message' })).toBeInViewport({ ratio: 1 });
   await page.screenshot({ path: `review/side-panel-1280x800-${process.platform}.png`, caret: 'hide' });
 });
 
@@ -279,7 +279,7 @@ test('keyboard only: tabs, + and close buttons work and have accessible names', 
   await page.keyboard.press('Tab');
   await page.keyboard.press('Enter');
   await expect(sidePanel(page)).toHaveCount(0);
-  await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+  await expect(page.getByRole('combobox', { name: 'Message' })).toBeFocused();
 
   // The resize handle is in the tab order with a name.
   await page.keyboard.press('Control+\\');

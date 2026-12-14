@@ -207,7 +207,7 @@ test('C1: a shell that exits with 0 closes its tab; the last one hides the panel
   await page.locator('.side-panel-content:not([hidden]) .xterm').click();
   await emit(page, { type: 'exit', terminalId: first.terminalId, exitCode: 0, signal: null });
   await expect(page.getByRole('region', { name: /^Side panel for / })).toHaveCount(0);
-  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused();
+  await expect(page.getByRole('combobox', { name: 'Message', exact: true })).toBeFocused();
   // Its shell already ended: nothing is closed or opened for it.
   await page.waitForTimeout(200);
   expect((await fake(page)).closed).toEqual([]);

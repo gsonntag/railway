@@ -94,7 +94,7 @@ async function openApp(page: Page, options: Options = {}, size = { width: 1280, 
 const hostsRegion = (page: Page) => page.getByRole('region', { name: 'Hosts' });
 const hostRow = (page: Page, name: RegExp) => hostsRegion(page).getByRole('button', { name });
 const hostPage = (page: Page, name: string) => page.getByRole('main', { name });
-const composer = (page: Page) => page.getByRole('textbox', { name: 'Message' });
+const composer = (page: Page) => page.getByRole('combobox', { name: 'Message' });
 const log = (page: Page) => page.evaluate(() => (window as unknown as { __fake: Fake }).__fake.log);
 
 test('a remote host row opens its page in place of the chat, with its status, Pi, setup, settings and sessions', async ({ page }) => {

@@ -8,6 +8,8 @@ import { closeTerminal, focusTerminal, onTerminalEnded, terminalBusy, terminalSh
 import { HostTerminalTabs } from './host-terminals';
 import { MAX_SESSION_NAME, cleanSessionName } from './session-name';
 import { PRODUCT_NAME } from './product';
+import { BUILTIN_COMMANDS, commandQuery, completeCommand, matchCommands, mergeCommands, nextEnabled, sourceLabel } from './slash-commands';
+import type { SlashEntry } from './slash-commands';
 
 type TurnStatus = 'active' | 'done' | 'error' | 'stopped';
 type LocalTurn = {
@@ -158,6 +160,12 @@ export function LocalApp() {
   const [renaming, setRenaming] = useState<{ sessionId: string; where: 'header' | 'row'; value: string } | null>(null);
   const renamingRef = useRef(renaming);
   renamingRef.current = renaming;
+  // K1: Pi's own commands per session ID, read once its Pi has started; the composer's slash
+  // list (the entry chosen for a query, and the text Esc closed it at) and whether it has focus.
+  const [piCommands, setPiCommands] = useState<Record<string, SlashEntry[]>>({});
+  const [slashPick, setSlashPick] = useState<{ sessionId: string; query: string; index: number } | null>(null);
+  const [slashClosedAt, setSlashClosedAt] = useState<string | null>(null);
+  const [composerFocused, setComposerFocused] = useState(false);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const undoButton = useRef<HTMLButtonElement>(null);
   const chatArea = useRef<HTMLDivElement>(null);
@@ -448,6 +456,20 @@ export function LocalApp() {
     });
     return () => { current = false; };
   }, [selected?.id, selected?.modelId, selected?.hostId, selectedRuntimeStatus]);
+
+  // K1: once a session's Pi has started, its own commands join the slash list. Read again each
+  // time its Pi starts (after an exit, or a relaunch).
+  const selectedRunning = Boolean(selected?.runnerStarted);
+  useEffect(() => {
+    const api = window.railyard;
+    if (!api?.listCommands || !selected || !selectedRunning) return;
+    const sessionId = selected.id;
+    let current = true;
+    api.listCommands(sessionId).then(({ commands }) => {
+      if (current) setPiCommands((known) => ({ ...known, [sessionId]: commands.map((command) => ({ ...command, description: command.description ?? '' })) }));
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [selected?.id, selectedRunning]);
 
   useEffect(() => {
     const api = window.railyard;
@@ -1180,6 +1202,17 @@ export function LocalApp() {
   const activeTab = panelOpen ? panelState.tabs.find(({ id }) => id === panelState.activeId) : undefined;
   // E: the host whose page is shown: null for This computer, undefined for none (the chat).
   const pageHost = hostView === LOCAL ? null : hostView ? hosts.find(({ id }) => id === hostView) : undefined;
+  // K1: the slash list while "/name" is typed at the start of the message: the app's commands,
+  // and Pi's once its Pi has started for this session.
+  const slashQuery = commandQuery(selected.draft);
+  const slashEntries = slashQuery === null ? [] : matchCommands(mergeCommands(BUILTIN_COMMANDS, selected.runnerStarted ? piCommands[selected.id] ?? [] : []), slashQuery);
+  const slashOpen = composerFocused && slashEntries.length > 0 && slashClosedAt !== selected.draft;
+  const pickedIndex = slashPick && slashPick.sessionId === selected.id && slashPick.query === slashQuery ? slashPick.index : -1;
+  const slashActive = slashOpen ? (slashEntries[pickedIndex] && !slashEntries[pickedIndex].needsApproval ? pickedIndex : nextEnabled(slashEntries, -1, 1)) : -1;
+  const chooseSlash = (entry: SlashEntry) => {
+    const draft = completeCommand(entry);
+    updateSession(selected.id, (current) => ({ ...current, draft }));
+  };
 
   return <div className="workspace local-workspace" style={{ gridTemplateColumns: '240px minmax(0, 1fr)' }}>
     <aside className="sidebar">
@@ -1340,10 +1373,41 @@ export function LocalApp() {
             </div>
           </li>)}</ol>
         </div>}
+        {slashOpen && <ul className="slash-menu" id="slash-commands" role="listbox" aria-label="Commands">
+          {slashEntries.map((entry, index) => <li key={entry.name} id={`slash-option-${index}`} role="option" aria-selected={index === slashActive}
+            aria-disabled={entry.needsApproval ? true : undefined} ref={index === slashActive ? (element) => element?.scrollIntoView({ block: 'nearest' }) : undefined}
+            onMouseDown={(event) => event.preventDefault()} onClick={() => { if (!entry.needsApproval) chooseSlash(entry); }}>
+            <span className="slash-label"><span className="slash-name">/{entry.name}</span>{entry.argumentHint && <span className="slash-hint">{entry.argumentHint}</span>}</span>
+            <span className="slash-description">{entry.needsApproval ? 'needs approval in Pi' : entry.description}</span>
+            <span className="slash-source">{sourceLabel(entry.source)}</span>
+          </li>)}
+        </ul>}
         <textarea ref={composer} aria-label="Message" placeholder={remote ? `Message Pi on ${machineName}…` : 'Message Pi…'} value={selected.draft} rows={2}
+          role="combobox" aria-autocomplete="list" aria-expanded={slashOpen} aria-controls={slashOpen ? 'slash-commands' : undefined}
+          aria-activedescendant={slashActive >= 0 ? `slash-option-${slashActive}` : undefined}
+          onFocus={() => setComposerFocused(true)} onBlur={() => setComposerFocused(false)}
           onChange={(event) => updateSession(selected.id, (current) => ({ ...current, draft: event.target.value }))}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || event.altKey) return;
+            // K1: the slash list takes the arrows, Tab, Enter and Esc while it is open.
+            if (slashOpen && !event.metaKey && !event.ctrlKey) {
+              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                const next = nextEnabled(slashEntries, slashActive, event.key === 'ArrowDown' ? 1 : -1);
+                if (next >= 0) setSlashPick({ sessionId: selected.id, query: slashQuery ?? '', index: next });
+                return;
+              }
+              if ((event.key === 'Tab' || event.key === 'Enter') && !event.shiftKey && slashActive >= 0) {
+                event.preventDefault();
+                chooseSlash(slashEntries[slashActive]);
+                return;
+              }
+              if (event.key === 'Escape' && !event.shiftKey) {
+                event.preventDefault();
+                setSlashClosedAt(selected.draft);
+                return;
+              }
+            }
             if (event.key === 'Tab' && isBusy && selected.draft.trim() && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
               event.preventDefault();
               if (!event.repeat) submit('queue');
