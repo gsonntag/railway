@@ -1526,7 +1526,11 @@ export function LocalApp() {
           role="combobox" aria-autocomplete="list" aria-expanded={slashOpen} aria-controls={slashOpen ? 'slash-commands' : undefined}
           aria-activedescendant={slashActive >= 0 ? `slash-option-${slashActive}` : undefined}
           onFocus={() => setComposerFocused(true)} onBlur={() => setComposerFocused(false)}
-          onChange={(event) => updateSession(selected.id, (current) => ({ ...current, draft: event.target.value }))}
+          onChange={(event) => {
+            // Esc keeps the list closed only until the text changes: deleting the "/" and typing it again opens it.
+            setSlashClosedAt(null);
+            updateSession(selected.id, (current) => ({ ...current, draft: event.target.value }));
+          }}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || event.altKey) return;
             // K1: the slash list takes the arrows, Tab, Enter and Esc while it is open.

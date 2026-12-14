@@ -133,6 +133,15 @@ test('"/" in a draft lists the built-in commands; typing filters, arrows move, T
   await expect(composer(page)).toHaveValue('/st');
   await page.keyboard.type('a');
   expect(await optionNames(page)).toEqual(['/stats']);
+  // Esc on "/", then deleting it and typing "/" again, opens the list again.
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('/');
+  await page.keyboard.press('Escape');
+  await expect(menu(page)).toHaveCount(0);
+  await page.keyboard.press('Backspace');
+  await page.keyboard.type('/');
+  await expect(menu(page)).toBeVisible();
+  await page.keyboard.type('sta');
   // Enter completes too, and does not send.
   await page.keyboard.press('Enter');
   await expect(composer(page)).toHaveValue('/stats ');
