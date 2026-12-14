@@ -579,6 +579,49 @@ test('K3: "Load Pi extensions" is validated by host ID, saved per host, and reac
   assert.equal(ctx.registry.list()[0].extensions, true);
 });
 
+test('K3: "Load Pi extensions" changed while a host is connecting is the one the relay keeps', async (t) => {
+  const argsLog = join(require('node:os').tmpdir(), `railyard-k3-connecting-${process.pid}-${Date.now()}.log`);
+  t.after(() => fs.rmSync(argsLog, { force: true }));
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_ARGS_LOG: argsLog }, hosts: [{ id: HOST_A, kind: 'ssh', label: 'Kilo', alias: 'dev@kilo', autoReconnect: false }] });
+  const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
+  fs.mkdirSync(join(ctx.fixture.home('kilo'), 'work'), { recursive: true });
+  const workers = () => fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.args?.includes('--session-id'));
+  const startPi = async () => {
+    ctx.registry.openSession('k3-connecting', HOST_A);
+    await ctx.registry.startSession({ sessionId: 'k3-connecting', hostId: HOST_A, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+    return workers().at(-1).args.includes('--no-extensions') ? 'off' : 'on';
+  };
+
+  // Turned on while the first connect is on its way: the relay ends up with it on.
+  const connecting = ctx.registry.connect(HOST_A);
+  assert.equal(ctx.registry.list()[0].status, 'connecting');
+  await handlers['hosts:set-extensions'](HOST_A, true);
+  await connecting;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await startPi(), 'on');
+  await ctx.registry.disconnect(HOST_A);
+
+  // Turned off again while connecting, after the relay was already told "on": it ends up off.
+  const host = ctx.registry.hosts.get(HOST_A);
+  const again = ctx.registry.connect(HOST_A);
+  await waitFor(() => host.pending && host.pending.extensions === true);
+  const sent = [];
+  const pendingRequest = host.pending.request.bind(host.pending);
+  host.pending.request = (type, params, timeout) => {
+    const result = pendingRequest(type, params, timeout);
+    if (type === 'set_extensions') {
+      sent.push(params.enabled);
+      // The setting changes just after the relay heard the old one.
+      return result.then(async (value) => { await handlers['hosts:set-extensions'](HOST_A, false); return value; });
+    }
+    return result;
+  };
+  await again;
+  await waitFor(() => sent.length >= 2, 5_000, 'The new setting was never sent.');
+  assert.deepEqual(sent, [true, false]);
+  assert.equal(await startPi(), 'off');
+});
+
 test('a live event during a relay-log reset does not start a second catch-up: synced is sent once', async (t) => {
   const ctx = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '50' } });
   const added = await ctx.registry.add('dev@lima', 'Lima');

@@ -430,6 +430,15 @@ class HostRegistry {
     else delete host.record.extensions;
     this.save();
     if (host.connected && hasFeature(host, 'pi_commands')) await host.request('set_extensions', { enabled }, 30_000).catch(() => {});
+    else if (host.connecting) {
+      // A connect on its way was made with the old setting: it sends this one instead, and if
+      // its relay already heard the old one, it hears this one once connected.
+      if (host.pending) host.pending.extensions = enabled;
+      host.connecting.then(() => {
+        if ((host.record.extensions === true) !== enabled || !host.connected || !hasFeature(host, 'pi_commands')) return undefined;
+        return host.request('set_extensions', { enabled }, 30_000);
+      }).catch(() => {});
+    }
     host.emit('status', host.info());
     return { extensions: enabled };
   }
