@@ -1,6 +1,6 @@
 // Test helpers for Railyard's SSH transport: the fake ssh first on PATH, a root folder
 // holding each fake host's home, and freshly built relay bundles.
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const { mkdtemp, rm } = require('node:fs/promises');
@@ -112,7 +112,7 @@ async function makeSshFixture(extraEnv = {}) {
   const piDist = makePiDist(join(root, 'pi-dist'));
   const env = { ...withoutProviderEnv(process.env), PATH: `${bin}:${process.env.PATH}`, RAILYARD_FAKE_SSH_ROOT: root, RAILYARD_FAKE_SSH_PI: join(__dirname, 'fake-pi.cjs'), RAILYARD_FAKE_DELAY_MS: '50', RAILYARD_TEST_NODE_DIST: nodeDist, RAILYARD_TEST_PI_DIST: piDist, RAILYARD_PI_WAIT_MS: '200', ...extraEnv };
   const relay = buildRelay();
-  return {
+  const fixture = {
     root, bin, env, relay, nodeDist, piDist,
     knownHosts: join(root, 'known_hosts'),
     home: (alias) => join(root, 'hosts', alias.replace(/^[^@]*@/u, ''), 'home'),
@@ -121,12 +121,71 @@ async function makeSshFixture(extraEnv = {}) {
       try { return fs.readFileSync(join(root, 'ssh-args.log'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line).args); } catch { return []; }
     },
     async cleanup() {
-      for (const pidFile of findPidFiles(join(root, 'hosts'))) {
-        try { process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch {}
-      }
+      killFixture(root);
       await rm(root, { recursive: true, force: true });
     },
   };
+  watchFixture(root);
+  return fixture;
+}
+
+// Ends everything a fixture started: each fake host's relay daemon (by relay.pid), and every
+// process naming the fixture's folder with its process group. A relay's terminals run in their
+// own groups and outlive a killed relay while their shell is busy (it never reads the end of
+// input `script` passes on), so they are killed here too.
+function killFixture(root) {
+  const kill = (pid) => {
+    try { process.kill(-pid, 'SIGKILL'); } catch {}
+    try { process.kill(pid, 'SIGKILL'); } catch {}
+  };
+  for (const pidFile of findPidFiles(join(root, 'hosts'))) {
+    const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    if (Number.isInteger(pid) && pid > 1) kill(pid);
+  }
+  // A few rounds: a process may start one more while the last ones are killed.
+  for (let round = 0; round < 5; round += 1) {
+    const pids = processesUnder(root);
+    if (!pids.length) break;
+    for (const pid of pids) kill(pid);
+  }
+}
+
+// A watchdog for a fixture: once the test process is gone (it failed before its cleanup, an
+// earlier cleanup step threw, it hung and was killed) while the fixture's folder is still
+// there, tests/fixture-reaper.cjs ends what the fixture started and removes the folder. The
+// fixture's own cleanup kills the watchdog too (its command line names the folder).
+function watchFixture(root) {
+  const loop = 'while kill -0 "$1" 2>/dev/null && [ -d "$2" ]; do sleep 1; done; [ -d "$2" ] && exec "$3" "$4" "$2"';
+  const child = spawn('/bin/sh', ['-c', loop, 'railyard-fixture-watchdog', String(process.pid), root, process.execPath, join(__dirname, 'fixture-reaper.cjs')], { detached: true, stdio: 'ignore' });
+  child.unref();
+}
+
+// The process IDs of everything a fixture started: any process (but this one) whose command
+// line, working folder or environment names the fixture's root folder. A fake host's relay
+// daemon, its Pi and its terminals' `script` and shells all do (their HOME is under it).
+function processesUnder(root) {
+  const found = [];
+  if (process.platform === 'linux') {
+    let pids = [];
+    try { pids = fs.readdirSync('/proc').filter((name) => /^\d+$/u.test(name)).map(Number); } catch {}
+    for (const pid of pids) {
+      if (pid === process.pid) continue;
+      const read = (file) => { try { return fs.readFileSync(`/proc/${pid}/${file}`, 'latin1'); } catch { return ''; } };
+      let cwd = '';
+      try { cwd = fs.readlinkSync(`/proc/${pid}/cwd`); } catch {}
+      const names = (text) => text.includes(`${root}/`) || text.includes(`${root}\0`);
+      if (cwd === root || cwd.startsWith(`${root}/`) || names(read('cmdline')) || names(read('environ'))) found.push(pid);
+    }
+    return found;
+  }
+  // macOS: command lines only (ps can't show another process's working folder or environment).
+  let listing = '';
+  try { listing = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }); } catch {}
+  for (const line of listing.split('\n')) {
+    const match = /^\s*(\d+)\s(.*)$/u.exec(line);
+    if (match && Number(match[1]) !== process.pid && (match[2].includes(`${root}/`) || match[2].endsWith(root))) found.push(Number(match[1]));
+  }
+  return found;
 }
 
 function findPidFiles(dir) {
@@ -148,4 +207,4 @@ function withoutProviderEnv(env) {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !PROVIDER_ENV_NAMES.includes(name)));
 }
 
-module.exports = { makeSshFixture, makeNodeDist, makePiDist, buildRelay, testRelay, withoutProviderEnv, FAKE_DEP };
+module.exports = { makeSshFixture, processesUnder, killFixture, makeNodeDist, makePiDist, buildRelay, testRelay, withoutProviderEnv, FAKE_DEP };
