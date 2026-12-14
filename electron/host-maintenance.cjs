@@ -4,6 +4,7 @@
 // field by field, since the host is not trusted.
 const { cleanErrorMessage } = require('../relay/protocol.cjs');
 const { RAILYARD_SESSION } = require('./host-node.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 // ---- Relay folder ----------------------------------------------------------------------
 
@@ -71,7 +72,7 @@ function environmentMessage(environment, label) {
     spawn: `your login shell (${shell}) could not be started.`,
     timeout: `your login shell (${shell}) did not finish starting within 10 seconds. Check that ${test} finishes quickly on ${label}.`,
     exit: `your login shell (${shell}) exited with an error while starting. Check that ${test} works on ${label}.`,
-    no_markers: `Railyard could not read the environment from your login shell (${shell}). Check that ${test} works on ${label}.`,
+    no_markers: `${PRODUCT_NAME} could not read the environment from your login shell (${shell}). Check that ${test} works on ${label}.`,
     empty: `your login shell (${shell}) reported no environment.`,
     too_large: `your login shell's environment (${shell}) is larger than 4 MB.`,
     not_resolved: 'the relay has not read your shell environment.',
@@ -141,14 +142,14 @@ echo "result=ok"
 // The message for each outcome of REMOVE_SCRIPT that removed nothing.
 function removeFailure(result, label) {
   const failures = {
-    link: `~/.railyard on ${label} is a symbolic link, so Railyard deleted nothing there: it never follows a link it didn't make. Check where it points, then remove it yourself if it is Railyard's.`,
-    notdir: `~/.railyard on ${label} is not a folder, so Railyard deleted nothing there. Check what it is, then remove it yourself if it is Railyard's.`,
-    foreign: `~/.railyard on ${label} belongs to another user, which can mean someone tampered with it. Railyard deleted nothing there. Check who owns it (ls -ld ~/.railyard) before you remove it.`,
-    running: `The relay on ${label} did not stop, so Railyard deleted nothing there. Retry in a moment.`,
-    busy: `A Railyard setup is still running on ${label} (from another computer, or a connection that just closed), so Railyard deleted nothing there. Retry in a minute.`,
-    failed: `Railyard stopped the relay on ${label} but could not delete all of ~/.railyard there. Check that folder's permissions, then retry.`,
+    link: `~/.railyard on ${label} is a symbolic link, so ${PRODUCT_NAME} deleted nothing there: it never follows a link it didn't make. Check where it points, then remove it yourself if it is ${PRODUCT_NAME}'s.`,
+    notdir: `~/.railyard on ${label} is not a folder, so ${PRODUCT_NAME} deleted nothing there. Check what it is, then remove it yourself if it is ${PRODUCT_NAME}'s.`,
+    foreign: `~/.railyard on ${label} belongs to another user, which can mean someone tampered with it. ${PRODUCT_NAME} deleted nothing there. Check who owns it (ls -ld ~/.railyard) before you remove it.`,
+    running: `The relay on ${label} did not stop, so ${PRODUCT_NAME} deleted nothing there. Retry in a moment.`,
+    busy: `A ${PRODUCT_NAME} setup is still running on ${label} (from another computer, or a connection that just closed), so ${PRODUCT_NAME} deleted nothing there. Retry in a minute.`,
+    failed: `${PRODUCT_NAME} stopped the relay on ${label} but could not delete all of ~/.railyard there. Check that folder's permissions, then retry.`,
   };
-  return failures[result] ?? `Railyard could not remove itself from ${label}. Check that "ssh ${label}" works in a terminal, then retry.`;
+  return failures[result] ?? `${PRODUCT_NAME} could not remove itself from ${label}. Check that "ssh ${label}" works in a terminal, then retry.`;
 }
 
 module.exports = {

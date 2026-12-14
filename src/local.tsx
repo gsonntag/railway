@@ -6,6 +6,7 @@ import { SidePanel, emptyPanel, panel, usePanelLayout } from './side-panel';
 import type { PanelState } from './side-panel';
 import { closeTerminal, onTerminalEnded, terminalBusy, terminalShown } from './terminal-view';
 import { MAX_SESSION_NAME, cleanSessionName } from './session-name';
+import { PRODUCT_NAME } from './product';
 
 type TurnStatus = 'active' | 'done' | 'error' | 'stopped';
 type LocalTurn = {
@@ -62,7 +63,7 @@ const newSession = (modelId = '', hostId: string | null = null): LocalSession =>
   turns: [], queue: [], queuePaused: false, activeTurnId: null, phase: 'idle', notice: '',
   saved: false, transcript: 'loaded', lastState: null, updatedAt: '', archivedAt: null,
 });
-const interruptedNotice = 'Pi was working on this when Railyard closed. That work was stopped.';
+const interruptedNotice = `Pi was working on this when ${PRODUCT_NAME} closed. That work was stopped.`;
 const remoteInterruptedNotice = 'The relay on this host stopped while Pi was working. That work was stopped.';
 const stoppedSession = 'This Pi session has stopped. Send your message again to restart it.';
 const unreadableNotice = 'This session’s saved transcript could not be read.';
@@ -103,7 +104,7 @@ const isDraft = (session: LocalSession) => !session.saved && !session.turns.leng
 // A draft with text, a chosen folder, a name given by hand or a side panel tab is kept when it is left; an empty one is discarded.
 const draftKept = (session: LocalSession, panelState?: PanelState) => Boolean(session.draft.trim() || session.cwd || session.titleManual || panelState?.tabs.length);
 // J: a remote session's name kept on this computer only, and why.
-const renameNote = (reason?: RenameResult['reason']) => reason === 'disconnected' ? 'Name saved here; the host gets it when Railyard reconnects.'
+const renameNote = (reason?: RenameResult['reason']) => reason === 'disconnected' ? `Name saved here; the host gets it when ${PRODUCT_NAME} reconnects.`
   : reason === 'relay_outdated' ? 'Name saved on this computer only: the host’s relay is an older version.'
   : 'Name saved on this computer only for now.';
 type ArchiveConfirm = { sessionId: string; title: string; working: boolean; terminals: boolean; returnFocus: HTMLElement | null };
@@ -1064,7 +1065,7 @@ export function LocalApp() {
 
   return <div className="workspace local-workspace" style={{ gridTemplateColumns: '240px minmax(0, 1fr)' }}>
     <aside className="sidebar">
-      <div className="brand"><span className="brand-mark"><Laptop /></span><span>Railyard</span></div>
+      <div className="brand"><span>{PRODUCT_NAME}</span></div>
       <button className="new-session" onClick={() => createSession()}><Plus /><span>New Session</span><kbd title="Command or Control + N">⌘ N</kbd></button>
       {window.railyard?.hosts && <section className="hosts-section" aria-label="Hosts">
         <div className="nav-label hosts-label"><span>Hosts</span>
@@ -1191,7 +1192,7 @@ export function LocalApp() {
           {selected.transcript === 'loading' || selected.transcript === 'unloaded' ? <p>Loading the saved conversation…</p> : <p>No saved messages to show.</p>}
         </div> : !selected.turns.length ? <div className="empty-state">
           <div className="empty-mark">{remote ? <Server /> : <Laptop />}</div><h2>{selected.cwd ? 'Start a conversation' : remote ? `Choose a folder on ${machineName}` : 'Choose a project'}</h2>
-          <p>{selected.cwd ? <>Pi is ready to work in <strong title={selected.cwd}>{displayPath(selected.cwd)}</strong>{remote ? <> on {machineName}</> : null}.</> : remote ? `Pi will run on ${machineName} and keep working if Railyard disconnects.` : 'Choose a local project folder to give Pi a working directory.'}</p>
+          <p>{selected.cwd ? <>Pi is ready to work in <strong title={selected.cwd}>{displayPath(selected.cwd)}</strong>{remote ? <> on {machineName}</> : null}.</> : remote ? `Pi will run on ${machineName} and keep working if ${PRODUCT_NAME} disconnects.` : 'Choose a local project folder to give Pi a working directory.'}</p>
           {selected.cwd ? <span className="empty-meta"><ArrowDownRight /> Your first message starts a Pi session.</span>
             : <button className="inline-action" disabled={hostDown} onClick={() => void chooseProject(selected.id)}><Folder /> {remote ? 'Choose remote folder' : 'Choose project folder'}</button>}
         </div> : <div className="conversation" role="log" aria-label="Conversation messages">
@@ -1265,7 +1266,7 @@ export function LocalApp() {
                   : <span>{currentAuth.status === 'not_ready' ? 'Sign in to Pi' : 'Check Pi sign-in'}</span>}
           </button>
           {isBusy ? <button type="button" className="send stop" onClick={() => void stop()} disabled={hostDown}
-            title={hostDown ? `Stop is unavailable while Railyard is disconnected from ${machineName}. Pi keeps working there.` : 'Stop Pi'}><Square /><span>{selected.phase === 'stopping' ? 'Stopping' : 'Stop'}</span></button>
+            title={hostDown ? `Stop is unavailable while ${PRODUCT_NAME} is disconnected from ${machineName}. Pi keeps working there.` : 'Stop Pi'}><Square /><span>{selected.phase === 'stopping' ? 'Stopping' : 'Stop'}</span></button>
             : <button type="submit" className="send" disabled={!selected.draft.trim()} title="Send to Pi (Enter)"><span>Send</span><ArrowDown /></button>}
         </div>
       </form>
@@ -1344,7 +1345,7 @@ export function LocalApp() {
 const blockingStep = (host: RailyardHost) => host.status === 'connected' ? undefined
   : host.steps?.find((step) => step.status === 'action' || step.status === 'failed');
 
-const stepMarks: Record<HostSetupStepStatus, string> = { pending: 'Not checked yet', running: 'Checking', ok: 'Done', action: 'Needs your action', failed: 'Failed', unchecked: 'Checked when Railyard connects' };
+const stepMarks: Record<HostSetupStepStatus, string> = { pending: 'Not checked yet', running: 'Checking', ok: 'Done', action: 'Needs your action', failed: 'Failed', unchecked: `Checked when ${PRODUCT_NAME} connects` };
 function StepIcon({ status }: { status: HostSetupStepStatus }) {
   const icon = status === 'ok' ? <Check /> : status === 'running' ? <LoaderCircle className="is-spinning" /> : status === 'action' ? <TriangleAlert />
     : status === 'failed' ? <X /> : <span className="setup-step-dot" />;
@@ -1519,7 +1520,7 @@ function LingerFix({ host, action, onRetry, onHost, onOpenFix }: { host: Railyar
   }
   if (refused) {
     return <>
-      <p className="host-message">{host.alias} did not allow this without an administrator. This command runs sudo on {host.alias}, which asks for your password there. Railyard doesn’t see what you type, and checks again when it finishes.</p>
+      <p className="host-message">{host.alias} did not allow this without an administrator. This command runs sudo on {host.alias}, which asks for your password there. {PRODUCT_NAME} doesn’t see what you type, and checks again when it finishes.</p>
       {refused.command ? <AssistedFix action={{ id: 'sudo_linger', kind: 'assisted', label: 'Run it in a terminal…', available: true, command: refused.command }} onOpenFix={onOpenFix} />
         : <p className="host-message">Ask an administrator of {host.alias} to run “sudo loginctl enable-linger” for your user.</p>}
       <div className="host-actions">{retryButton(onRetry, !refused.command || !onOpenFix)}</div>
@@ -1559,12 +1560,12 @@ function HostTools({ host, onHost }: { host: RailyardHost; onHost: (host: Railya
   const reload = () => act('environment', async () => { onHost(await api!.reloadEnvironment!(host.id)); });
   const runTest = () => act('test', async () => { setTest(null); setTest(await api!.testPi!(host.id)); });
   const remove = () => {
-    if (!window.confirm(`Remove Railyard from ${host.label}?\n\nThis stops the relay on ${host.alias}, with its terminals and any Pi work running there, and deletes ~/.railyard there: the relay, Railyard's Node.js and Railyard's Pi.\n\n~/.pi (Pi's settings, sign-ins and sessions) is left alone. Connect again later to set Railyard up from scratch.`)) return;
+    if (!window.confirm(`Remove ${PRODUCT_NAME} from ${host.label}?\n\nThis stops the relay on ${host.alias}, with its terminals and any Pi work running there, and deletes ~/.railyard there: the relay, ${PRODUCT_NAME}'s Node.js and ${PRODUCT_NAME}'s Pi.\n\n~/.pi (Pi's settings, sign-ins and sessions) is left alone. Connect again later to set ${PRODUCT_NAME} up from scratch.`)) return;
     void act('remove', async () => { setTest(null); onHost(await api!.removeRailyard!(host.id, true)); });
   };
   const environment = connected ? host.environment : undefined;
   const model = test?.modelName ? ` (${test.modelName})` : '';
-  return <div className="host-tools" role="group" aria-label={`Railyard on ${host.label}`}>
+  return <div className="host-tools" role="group" aria-label={`${PRODUCT_NAME} on ${host.label}`}>
     {environment && <p className={environment.status === 'ok' ? 'host-message host-environment' : 'host-warning host-environment'} role="note">{environment.message}</p>}
     {usable && (api.reloadEnvironment || api.testPi) && <div className="host-actions">
       {api.reloadEnvironment && <button type="button" disabled={Boolean(busy)} onClick={() => void reload()}><RotateCw /> {busy === 'environment' ? 'Reloading environment…' : 'Reload environment'}</button>}
@@ -1575,7 +1576,7 @@ function HostTools({ host, onHost }: { host: RailyardHost; onHost: (host: Railya
     </p>}
     {error && <p className="host-error" role="alert">{error}</p>}
     {api.removeRailyard && host.status !== 'connecting' && !host.removed && <div className="host-actions">
-      <button type="button" disabled={Boolean(busy)} onClick={remove}>{busy === 'remove' ? 'Removing Railyard…' : 'Remove Railyard from this host…'}</button>
+      <button type="button" disabled={Boolean(busy)} onClick={remove}>{busy === 'remove' ? `Removing ${PRODUCT_NAME}…` : `Remove ${PRODUCT_NAME} from this host…`}</button>
     </div>}
   </div>;
 }
@@ -1621,7 +1622,7 @@ function HostTerminals({ host, sessionTitle }: { host: RailyardHost; sessionTitl
 function errorMessage(error: unknown) {
   // Electron prefixes errors from the main process with the IPC channel name.
   const message = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, '') : '';
-  return message || 'Railyard could not complete that request. Please retry.';
+  return message || `${PRODUCT_NAME} could not complete that request. Please retry.`;
 }
 
 function withKnownModel(session: LocalSession, models: PiModel[] | undefined) {

@@ -10,6 +10,7 @@ const { join } = require('node:path');
 const { PiRpc } = require('./pi-runner.cjs');
 const { cleanErrorMessage } = require('../relay/protocol.cjs');
 const git = require('./git.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const DIFF_LIMIT = 64 * 1024;
 const FILE_LIST_LIMIT = 200;
@@ -225,7 +226,7 @@ async function askPi({ executable, env, modelId, prompt, signal, timeoutMs = TIM
  * given model. Throws a CommitMessageError or a git.GitError with a short, display-safe message.
  */
 async function writeCommitMessage({ cwd, executable, env, modelId, signal, gitOptions = {}, timeoutMs, onSpawn }) {
-  if (!executable) throw new CommitMessageError('pi_missing', 'Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart Railyard.');
+  if (!executable) throw new CommitMessageError('pi_missing', `Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart ${PRODUCT_NAME}.`);
   splitModelId(modelId);
   const diff = await git.diff(cwd, 'uncommitted', gitOptions);
   if (signal?.aborted) throw cancelled();

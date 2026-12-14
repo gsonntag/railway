@@ -10,6 +10,7 @@ import { Check, SquareTerminal } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { EarlyOutput } from './terminal-early';
 import { exitOutcome } from './terminal-exit';
+import { PRODUCT_NAME } from './product';
 
 type Entry = {
   tabId: string;
@@ -80,7 +81,7 @@ function subscribe() {
       entry.term.write(event.data);
       if (entry.state !== 'open') { entry.state = 'open'; entry.message = ''; notify(); }
     } else if (event.type === 'disconnected') {
-      entry.term.write('\r\n\x1b[2m[Connection to the host lost. The shell keeps running there; its output comes back when Railyard reconnects.]\x1b[0m\r\n');
+      entry.term.write(`\r\n\x1b[2m[Connection to the host lost. The shell keeps running there; its output comes back when ${PRODUCT_NAME} reconnects.]\x1b[0m\r\n`);
     } else {
       entry.state = 'exited';
       entry.exitCode = event.exitCode;
@@ -187,7 +188,7 @@ async function start(entry: Entry, sessionId: string) {
     const hosts = window.railyard?.hosts;
     if (entry.fix) {
       // H5: main builds the command from the host and fix IDs, and says exactly what it runs.
-      if (!hosts?.openFixTerminal) throw new Error('Terminals need the Railyard desktop app. Copy the command and run it in a terminal.');
+      if (!hosts?.openFixTerminal) throw new Error(`Terminals need the ${PRODUCT_NAME} desktop app. Copy the command and run it in a terminal.`);
       const opened = await hosts.openFixTerminal(entry.fix.hostId, entry.fix.fix, Math.max(2, entry.term.cols), Math.max(1, entry.term.rows));
       terminalId = opened.terminalId;
       entry.command = opened.command;
@@ -326,7 +327,7 @@ export function TerminalView({ tabId, sessionId, title, visible, remote, ready, 
   if (!available) {
     // Without terminals, an assisted fix is still its command, to copy and run by hand.
     if (fix?.command) return <div className="side-panel-placeholder"><SquareTerminal /><p>Run this command in a terminal, then check {fix.hostLabel} again.</p><FixCommand command={fix.command} /></div>;
-    return <div className="side-panel-placeholder"><SquareTerminal /><p>Terminals need the Railyard desktop app.</p></div>;
+    return <div className="side-panel-placeholder"><SquareTerminal /><p>Terminals need the {PRODUCT_NAME} desktop app.</p></div>;
   }
   if (finished) return null;
   if (!show) {
@@ -334,12 +335,12 @@ export function TerminalView({ tabId, sessionId, title, visible, remote, ready, 
   }
   const state = existing?.state;
   const command = existing?.command || fix?.command || '';
-  const after = fix?.fix === 'install_git' ? 'Railyard refreshes the Diff tab.' : `Railyard checks ${fix?.hostLabel} again.`;
+  const after = fix?.fix === 'install_git' ? `${PRODUCT_NAME} refreshes the Diff tab.` : `${PRODUCT_NAME} checks ${fix?.hostLabel} again.`;
   const exitCode = existing?.exitCode;
   return <div className="terminal-view">
     {fix && <div className="terminal-fix" role="group" aria-label="Command">
       <p>{state === 'exited' ? `The command finished${exitCode ? ` with code ${exitCode}` : ''}. ${after}`
-        : `Runs on this computer. Type what it asks for here; Railyard doesn’t see it. When it finishes, ${after}`}</p>
+        : `Runs on this computer. Type what it asks for here; ${PRODUCT_NAME} doesn’t see it. When it finishes, ${after}`}</p>
       {command && <FixCommand command={command} />}
     </div>}
     <div ref={host} className="terminal-host" aria-label={`${title} terminal`} />

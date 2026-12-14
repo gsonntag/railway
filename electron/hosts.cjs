@@ -15,6 +15,7 @@ const { agentDir, piModelsCheck, piModelList } = require('../runner/pi-setup.cjs
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
 const { validateFix, SETUP_FIXES } = require('./host-assist.cjs');
 const { environmentMessage } = require('./host-maintenance.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const HOSTS_VERSION = 1;
 const HOST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -153,7 +154,7 @@ class RemoteHost extends EventEmitter {
     if (this.connected) return Promise.resolve();
     if (this.connecting) return this.connecting;
     if (!this.relay) {
-      this.setStatus('attention', 'This copy of Railyard has no relay to install. Rebuild it with npm run build.', 'bundle');
+      this.setStatus('attention', `This copy of ${PRODUCT_NAME} has no relay to install. Rebuild it with npm run build.`, 'bundle');
       return Promise.reject(new HostError(this.message, 'bundle'));
     }
     clearTimeout(this.retryTimer);
@@ -200,7 +201,7 @@ class RemoteHost extends EventEmitter {
       this.recordPi(ssh.pi);
       const code = error?.code ?? 'closed';
       this.piProvider = code === 'pi_signin' && typeof error.provider === 'string' ? error.provider : null;
-      const message = error instanceof HostError ? error.message : `Railyard could not connect to ${this.record.label}. Retry to reconnect.`;
+      const message = error instanceof HostError ? error.message : `${PRODUCT_NAME} could not connect to ${this.record.label}. Retry to reconnect.`;
       this.setStatus(TRANSIENT.has(code) ? 'disconnected' : 'attention', message, code);
       throw new HostError(message, code);
     }).finally(() => {
@@ -230,7 +231,7 @@ class RemoteHost extends EventEmitter {
   }
 
   request(type, params, timeout) {
-    if (!this.connected) return Promise.reject(new HostError(`Railyard is not connected to ${this.record.label}. Reconnect, then retry.`, 'disconnected'));
+    if (!this.connected) return Promise.reject(new HostError(`${PRODUCT_NAME} is not connected to ${this.record.label}. Reconnect, then retry.`, 'disconnected'));
     return this.ssh.request(type, params, timeout);
   }
 
@@ -326,7 +327,7 @@ class HostRegistry {
   remote(hostId) {
     validateHostId(hostId);
     const host = this.hosts.get(hostId);
-    if (!host) throw new Error('That host is not in Railyard’s host list.');
+    if (!host) throw new Error(`That host is not in ${PRODUCT_NAME}’s host list.`);
     return host;
   }
 
@@ -361,7 +362,7 @@ class HostRegistry {
     const host = this.remote(hostId);
     const working = (this.store?.list() ?? []).filter((entry) => entry.host?.kind === 'ssh' && entry.host.id === hostId && entry.state === 'working');
     if (working.length && confirm !== true) {
-      const error = new Error(`${host.record.label} has ${working.length === 1 ? 'a session' : `${working.length} sessions`} that Pi was working on when Railyard last saw it. Remove it anyway?`);
+      const error = new Error(`${host.record.label} has ${working.length === 1 ? 'a session' : `${working.length} sessions`} that Pi was working on when ${PRODUCT_NAME} last saw it. Remove it anyway?`);
       error.code = 'confirm';
       throw error;
     }
@@ -417,7 +418,7 @@ class HostRegistry {
   async inspect(hostId) {
     const host = this.host(hostId);
     if (host === this.local) return host.inspect();
-    if (!host.connected) throw new HostError(`Railyard is not connected to ${host.record.label}.`, 'disconnected');
+    if (!host.connected) throw new HostError(`${PRODUCT_NAME} is not connected to ${host.record.label}.`, 'disconnected');
     host.runtime = checkRuntime(await host.request('inspect'));
     return host.runtime;
   }
@@ -453,7 +454,7 @@ class HostRegistry {
     const scan = this.hostKeyScans.get(hostId);
     this.hostKeyScans.delete(hostId);
     if (!scan || Date.now() - scan.at > HOST_KEY_SCAN_MS) {
-      throw new HostError(`Railyard no longer has the key it showed for ${host.record.label}. Check and trust the host key again.`, 'host_key_expired');
+      throw new HostError(`${PRODUCT_NAME} no longer has the key it showed for ${host.record.label}. Check and trust the host key again.`, 'host_key_expired');
     }
     const accepted = await this.makeSsh(host.sshOptions()).acceptHostKey(scan);
     await host.connect().catch(() => {});
@@ -516,7 +517,7 @@ class HostRegistry {
   async removeRailyard(hostId, { confirm = false } = {}) {
     const host = this.remote(hostId);
     if (confirm !== true) {
-      const error = new Error(`Remove Railyard from ${host.record.label}? This stops the relay there, with its terminals and any Pi work, and deletes ~/.railyard. ~/.pi is left alone.`);
+      const error = new Error(`Remove ${PRODUCT_NAME} from ${host.record.label}? This stops the relay there, with its terminals and any Pi work, and deletes ~/.railyard. ~/.pi is left alone.`);
       error.code = 'confirm';
       throw error;
     }
@@ -527,7 +528,7 @@ class HostRegistry {
       await this.makeSsh(host.sshOptions()).removeRailyard();
     } catch (error) {
       delete host.record.removed;
-      const message = error instanceof HostError ? error.message : `Railyard could not remove itself from ${host.record.label}. Check that "ssh ${host.record.alias}" works in a terminal, then retry.`;
+      const message = error instanceof HostError ? error.message : `${PRODUCT_NAME} could not remove itself from ${host.record.label}. Check that "ssh ${host.record.alias}" works in a terminal, then retry.`;
       host.setStatus('attention', message, error?.code ?? 'remove_failed');
       throw new HostError(message, error?.code ?? 'remove_failed');
     }
@@ -545,7 +546,7 @@ class HostRegistry {
       try { if (this.store?.get(sessionId)?.state === 'working') this.store.updateSession(sessionId, { state: 'interrupted' }); } catch {}
     }
     try { this.save(); } catch {}
-    host.setStatus('disconnected', `Railyard was removed from ${host.record.label}: the relay was stopped and ~/.railyard was deleted. ~/.pi (Pi's settings, sign-ins and sessions) was left alone. Connect to set Railyard up there again.`, 'removed');
+    host.setStatus('disconnected', `${PRODUCT_NAME} was removed from ${host.record.label}: the relay was stopped and ~/.railyard was deleted. ~/.pi (Pi's settings, sign-ins and sessions) was left alone. Connect to set ${PRODUCT_NAME} up there again.`, 'removed');
     return host.info();
   }
 
@@ -614,7 +615,7 @@ class HostRegistry {
 
   async planPiSetupCopy(hostId, direction) {
     const host = this.remote(hostId);
-    if (!this.relay) throw new HostError('This copy of Railyard has no relay to install. Rebuild it with npm run build.', 'bundle');
+    if (!this.relay) throw new HostError(`This copy of ${PRODUCT_NAME} has no relay to install. Rebuild it with npm run build.`, 'bundle');
     const { id, label, alias } = host.record;
     const ssh = this.makeSsh(host.sshOptions());
     return this.copies.plan({ direction, host: { id, label, alias }, ends: { local: this.localCopyEnd(), host: remoteEnd(ssh) } });
@@ -639,7 +640,7 @@ class HostRegistry {
         const runtime = await this.local.refreshSetup();
         return { target: LOCAL, status: runtime.status, models: runtime.models?.length ?? 0, ...(runtime.message ? { message: runtime.message } : {}) };
       } catch (error) {
-        return { target: LOCAL, status: 'error', models: 0, message: error instanceof Error ? error.message : 'Railyard could not read Pi’s model list.' };
+        return { target: LOCAL, status: 'error', models: 0, message: error instanceof Error ? error.message : `${PRODUCT_NAME} could not read Pi’s model list.` };
       }
     }
     const host = this.hosts.get(hostId);
@@ -681,7 +682,7 @@ class HostRegistry {
       if (!path) throw new Error('Choose a folder on this host before starting a session.');
       params.cwd = path;
     }
-    if (!host.connected) throw new HostError(`Railyard is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
+    if (!host.connected) throw new HostError(`${PRODUCT_NAME} is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
     this.sessionHosts.set(sessionId, host.id);
     const result = await host.request('start_session', params, 90_000);
     if (!isRemoteDirectory(result?.cwd)) throw new HostError(`${host.record.label} sent an invalid folder for this session.`, 'invalid_response');
@@ -696,7 +697,7 @@ class HostRegistry {
     if (host === this.local) return this.local.prompt(options);
     validateId(options.turnId, 'turn');
     const { sessionId, turnId, message, modelId, thinkingLevel, delivery } = options;
-    if (!host.connected) throw new HostError(`Railyard is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
+    if (!host.connected) throw new HostError(`${PRODUCT_NAME} is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
     if (!this.live.has(sessionId)) await this.subscribe(host, sessionId);
     return host.request('prompt', { sessionId, turnId, message, modelId, thinkingLevel, ...(delivery ? { delivery } : {}) }, 120_000);
   }
@@ -704,7 +705,7 @@ class HostRegistry {
   async stopSession(sessionId) {
     const host = this.sessionHost(sessionId);
     if (host === this.local) return this.local.stop(sessionId);
-    if (!host.connected) throw new HostError(`Stop is unavailable while Railyard is disconnected from ${host.record.label}.`, 'disconnected');
+    if (!host.connected) throw new HostError(`Stop is unavailable while ${PRODUCT_NAME} is disconnected from ${host.record.label}.`, 'disconnected');
     return host.request('stop', { sessionId }, 70_000);
   }
 
@@ -846,7 +847,7 @@ class HostRegistry {
   // connection already being made; an older relay without these requests gets a clear message.
   async hostRequest(host, type, params, timeout) {
     if (!host.connected && host.connecting) await host.connecting.catch(() => {});
-    if (!host.connected) throw new HostError(`Railyard is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
+    if (!host.connected) throw new HostError(`${PRODUCT_NAME} is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
     const features = host.ssh?.hello?.features;
     if (!Array.isArray(features) || !features.includes('terminals') || !features.includes('git')) {
       throw new HostError(`The relay running on ${host.record.label} is an older version without terminals or the Diff tab. It updates itself once nothing is running there: let Pi finish, then disconnect and reconnect ${host.record.label}.`, 'relay_outdated');

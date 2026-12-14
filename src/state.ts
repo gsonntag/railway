@@ -1,10 +1,11 @@
+import { PRODUCT_NAME } from './product';
 export const runners = [
   { id: 'local', name: 'Local', detail: 'This Mac' },
   { id: 'studio', name: 'Studio Mac', detail: 'Remote' },
   { id: 'build', name: 'Build Server', detail: 'Remote' },
 ] as const;
 export type RunnerId = (typeof runners)[number]['id'];
-export const models = ['Railyard Small', 'Railyard Pro'] as const;
+export const models = [`${PRODUCT_NAME} Small`, `${PRODUCT_NAME} Pro`] as const;
 export const efforts = ['Quick', 'Balanced', 'Deep'] as const;
 type Settings = { model: (typeof models)[number]; effort: (typeof efforts)[number] };
 
@@ -57,14 +58,14 @@ export function groupSessions(sessions: Session[]) {
 }
 
 function createSession(id: string, title = 'New session', runnerId: RunnerId = 'local', folders: string[] = []): Session {
-  return { id, title, runnerId, folders, draft: '', pathInput: '', model: 'Railyard Small', effort: 'Balanced', turns: [], queue: [] };
+  return { id, title, runnerId, folders, draft: '', pathInput: '', model: `${PRODUCT_NAME} Small`, effort: 'Balanced', turns: [], queue: [] };
 }
 
 export function initialWorkspace(): Workspace {
   const release = createSession('release', 'Release checklist', 'studio', ['/Users/dev/work/railyard', '/Users/dev/work/railyard-notes']);
   release.turns = [{
-    id: 'sample', model: 'Railyard Small', effort: 'Balanced',
-    prompt: 'What’s left before we can hand off the Railyard preview?',
+    id: 'sample', model: `${PRODUCT_NAME} Small`, effort: 'Balanced',
+    prompt: `What’s left before we can hand off the ${PRODUCT_NAME} preview?`,
     activity: 'Reviewed release notes and preview scope',
     reply: [
       'The preview is ready for a design pass. I’d keep the handoff focused on two things:',
@@ -73,7 +74,7 @@ export function initialWorkspace(): Workspace {
     ],
   }];
   return { selectedId: release.id, sessions: [
-    createSession('notes', 'Design notes', 'local', ['~/Projects/Railyard']),
+    createSession('notes', 'Design notes', 'local', [`~/Projects/${PRODUCT_NAME}`]),
     createSession('scratch', 'Scratchpad'),
     release,
     createSession('handoff', 'Preview handoff', 'studio', ['/Users/dev/work/railyard']),

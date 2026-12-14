@@ -13,8 +13,9 @@ import { _electron as electron, expect } from '@playwright/test';
 const platform = process.platform;
 if (!['darwin', 'linux'].includes(platform)) throw new Error(`Unsupported smoke-test platform: ${platform}`);
 const repo = join(import.meta.dirname, '..');
-const packaged = join(repo, 'out', `Railyard-${platform}-${process.arch}`);
-const executablePath = platform === 'darwin' ? join(packaged, 'Railyard.app', 'Contents', 'MacOS', 'Railyard') : join(packaged, 'Railyard');
+const { productName } = JSON.parse(await readFile(join(import.meta.dirname, '..', 'package.json'), 'utf8'));
+const packaged = join(repo, 'out', `${productName}-${platform}-${process.arch}`);
+const executablePath = platform === 'darwin' ? join(packaged, `${productName}.app`, 'Contents', 'MacOS', productName) : join(packaged, productName);
 await access(executablePath);
 // realpath: macOS's /var is a link to /private/var, and the relay reports resolved paths.
 const root = await realpath(await mkdtemp(join(tmpdir(), 'railyard-remote-app-')));

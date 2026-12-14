@@ -2,6 +2,7 @@
 // desktop app's folder dialog. The renderer refers to a folder only by its project ID.
 const { randomUUID } = require('node:crypto');
 const { PiRunner, PiRpc, CATALOG_ARGS, workerArgs, buildPath, isSupportedVersion, sessionTitle, validateId, canonicalDirectory } = require('../runner/pi-runner.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 class LocalServer extends PiRunner {
   constructor(options) {
@@ -10,7 +11,7 @@ class LocalServer extends PiRunner {
   }
 
   async selectProject(path) {
-    if (this.closing) throw new Error('Railyard is closing.');
+    if (this.closing) throw new Error(`${PRODUCT_NAME} is closing.`);
     const directory = await canonicalDirectory(path);
     const id = randomUUID();
     this.projects.set(id, directory);

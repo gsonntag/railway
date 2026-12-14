@@ -5,6 +5,7 @@
 import { ChevronDown, ChevronRight, FileDiff, GitCommitHorizontal, PenLine, RefreshCw, Sparkles, Upload, X } from 'lucide-react';
 import { memo, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
+import { PRODUCT_NAME } from './product';
 
 const VIEWS: GitView[] = ['uncommitted', 'unpushed', 'branch'];
 /** Diff lines drawn per expanded file at first, and per "Show more". */
@@ -280,7 +281,7 @@ export function DiffTab({ sessionId, visible, ready, remote, settled, writeMessa
     }
   }
 
-  if (!git) return <Placeholder text="The Diff tab needs the Railyard app." />;
+  if (!git) return <Placeholder text={`The Diff tab needs the ${PRODUCT_NAME} app.`} />;
   if (!ready) return <Placeholder text="Send a first message in this session, then its changes appear here." />;
 
   const toolbar = <div className="diff-toolbar">

@@ -8,10 +8,11 @@ import { _electron as electron, expect } from '@playwright/test';
 
 const platform = process.platform;
 if (!['darwin', 'linux'].includes(platform)) throw new Error(`Unsupported smoke-test platform: ${platform}`);
-const packaged = join(import.meta.dirname, '..', 'out', `Railyard-${platform}-${process.arch}`);
+const { productName } = JSON.parse(await readFile(join(import.meta.dirname, '..', 'package.json'), 'utf8'));
+const packaged = join(import.meta.dirname, '..', 'out', `${productName}-${platform}-${process.arch}`);
 const executablePath = platform === 'darwin'
-  ? join(packaged, 'Railyard.app', 'Contents', 'MacOS', 'Railyard')
-  : join(packaged, 'Railyard');
+  ? join(packaged, `${productName}.app`, 'Contents', 'MacOS', productName)
+  : join(packaged, productName);
 await access(executablePath);
 // Resolve symlinks (macOS /var is /private/var) so paths match what Electron reports.
 const root = await realpath(await mkdtemp(join(tmpdir(), 'railyard-app-')));
@@ -52,6 +53,10 @@ async function launch(delay, extraEnv = {}) {
   });
   page.on('pageerror', (error) => console.error(error));
   assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), profile, 'the cache is written inside the test profile');
+  // I: the product name from package.json names the app (default About and Quit menus) and the window.
+  assert.equal(await app.evaluate(({ app }) => app.getName()), productName, 'the app is named after package.json productName');
+  await expect(page).toHaveTitle(productName);
+  assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getTitle()), productName, 'the window title');
   await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
   return page;
 }

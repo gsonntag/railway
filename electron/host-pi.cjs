@@ -15,6 +15,7 @@ const { join } = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { isSupportedVersion } = require('../runner/pi-runner.cjs');
 const { parseVersion, compareVersions } = require('./host-node.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const PACKAGE = '@earendil-works/pi-coding-agent';
 
@@ -110,8 +111,8 @@ pi_found() {
   [ -n "$v" ] || v=$(PATH="\${r%/*}:\${p%/*}:$PATH$pi_nodes" "$p" --version 2>/dev/null </dev/null | head -n 1)
   echo "piFound=$v|$f|$p|$r"
 }
-# Railyard's own Node.js, last on PATH, so a Pi that runs "#!/usr/bin/env node" answers on a
-# host whose only Node.js is Railyard's.
+# The app's own Node.js (~/.railyard/node), last on PATH, so a Pi that runs "#!/usr/bin/env node" answers on a
+# host whose only Node.js is that one.
 pi_nodes=; for d in "$HOME"/.railyard/node/v*/bin; do [ -x "$d/node" ] && pi_nodes="$pi_nodes:$d"; done
 i=0
 p=$(command -v pi 2>/dev/null | head -n 1)
@@ -177,7 +178,7 @@ const HOW = { npm: ' (installed with npm)', managed: ' (Pi’s installer)' };
 function describePi(pi, alias, home = '') {
   if (pi.installed) return pi.from ? `Installed Pi ${pi.version} in ~/.railyard/pi, since Pi ${pi.from} could not be updated in place.` : `Installed Pi ${pi.version} in ~/.railyard/pi.`;
   if (pi.updated) return `Updated Pi on ${alias} from ${pi.from} to ${pi.version}.`;
-  if (pi.source === 'railyard') return `Using Pi ${pi.version} that Railyard installed.`;
+  if (pi.source === 'railyard') return `Using Pi ${pi.version} that ${PRODUCT_NAME} installed.`;
   const shown = home && home.length > 1 && pi.path.startsWith(`${home}/`) ? `~${pi.path.slice(home.length)}` : pi.path;
   return `Using Pi ${pi.version} at ${shown}${HOW[pi.source] ?? ''}.`;
 }
@@ -302,7 +303,7 @@ function piVersion(bin) {
   const result = spawnSync(bin, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000, env: { ...process.env, PATH: nodeFirst() } });
   return result.status === 0 ? String(result.stdout).trim().split('\n')[0] : '';
 }
-// One of Railyard's folders: a real folder this user owns, created owner-only when missing.
+// One of the app's folders: a real folder this user owns, created owner-only when missing.
 // Otherwise prints result=unsafe (unsafe=<link|notdir|foreign>, unsafeDir=<name>) and returns
 // false, and nothing is written there.
 function railyardDir(dir, name) {
@@ -385,8 +386,8 @@ function install() {
 // folder next to Pi's folder in that npm prefix, then laid out as "npm install -g" lays it out
 // (the Pi package with every other package in its own node_modules), checked, and swapped in
 // with two renames; the old folder is removed only after. Pi's bin links in <prefix>/bin are
-// pointed at the new files when they point into Pi's folder. A layout Railyard can't reproduce
-// exactly is refused (result=layout) before anything changes, and Railyard installs its own Pi.
+// pointed at the new files when they point into Pi's folder. A layout the app can't reproduce
+// exactly is refused (result=layout) before anything changes, and the app installs its own Pi.
 class Layout extends Error {}
 function updateNpm() {
   if (sha256(PAYLOAD.packageJson) !== args.packageSha256 || sha256(PAYLOAD.packageLock) !== args.lockSha256) return out({ result: 'checksum' });
@@ -510,13 +511,13 @@ function piHostInput(payload = null) {
 // explains why it can't.
 function piInstallPlan(alias, values, node, release, HostError) {
   const nodeVersion = parseVersion(node?.version);
-  if (!nodeVersion || !validPath(node.path)) throw new HostError(`Railyard needs Node.js on ${alias} before it can install Pi there. Retry to set up Node.js again.`, 'pi_install');
+  if (!nodeVersion || !validPath(node.path)) throw new HostError(`${PRODUCT_NAME} needs Node.js on ${alias} before it can install Pi there. Retry to set up Node.js again.`, 'pi_install');
   if (compareVersions(nodeVersion, PI_MIN_NODE) < 0) {
-    throw new HostError(`Pi needs Node.js 22.19 or newer, and the newest Node.js Railyard found on ${alias} is ${node.version}. Install Node.js 22.19 or newer there (or remove the older one from the SSH PATH), then retry.`, 'pi_node');
+    throw new HostError(`Pi needs Node.js 22.19 or newer, and the newest Node.js ${PRODUCT_NAME} found on ${alias} is ${node.version}. Install Node.js 22.19 or newer there (or remove the older one from the SSH PATH), then retry.`, 'pi_node');
   }
   const freeKb = /^\d{1,15}$/u.test(values.freeKb ?? '') ? Number(values.freeKb) : null;
   if (freeKb !== null && freeKb < PI_SPACE_NEEDED_KB) {
-    throw new HostError(`Railyard needs about ${Math.round(PI_SPACE_NEEDED_KB / 1024)} MB free in your home folder on ${alias} to install Pi, and only ${Math.floor(freeKb / 1024)} MB is free. Free some space there, then retry.`, 'pi_space');
+    throw new HostError(`${PRODUCT_NAME} needs about ${Math.round(PI_SPACE_NEEDED_KB / 1024)} MB free in your home folder on ${alias} to install Pi, and only ${Math.floor(freeKb / 1024)} MB is free. Free some space there, then retry.`, 'pi_space');
   }
   // Railyard's other Pi versions: the newest one stays, as a fallback; older ones go.
   const others = String(values.railyardPis ?? '').split(/\s+/u).filter((name) => PI_VERSION_PATTERN.test(name) && name !== release.version)

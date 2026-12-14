@@ -18,6 +18,7 @@ const { chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, st
 const { homedir, tmpdir } = require('node:os');
 const { basename, dirname, join, resolve } = require('node:path');
 const { fileURLToPath } = require('node:url');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const SUMMARY_VERSION = 2;
 const FILES = { auth: 'auth.json', models: 'models.json', settings: 'settings.json' };
@@ -624,13 +625,13 @@ function checkJson(value, where, depth = 0) {
 
 function onlyFields(object, allowed, where) {
   if (!isObject(object)) refuse(`${where} must be an object.`);
-  for (const key of Object.keys(object)) if (!allowed.has(key)) refuse(`${where} has a field Railyard doesn't import.`);
+  for (const key of Object.keys(object)) if (!allowed.has(key)) refuse(`${where} has a field ${PRODUCT_NAME} doesn't import.`);
 }
 
 function checkKeyValue(value, ownEnv, where) {
   if (typeof value !== 'string' || value === '') refuse(`${where} must be a non-empty text value.`);
   const kind = valueKind(value, ownEnv);
-  if (kind === 'command') refuse(`${where} runs a command (!command). Railyard never imports commands.`);
+  if (kind === 'command') refuse(`${where} runs a command (!command). ${PRODUCT_NAME} never imports commands.`);
   if (kind === 'env') refuse(`${where} reads an environment variable. Set it on this computer instead.`);
 }
 
@@ -675,13 +676,13 @@ function checkModelsEntry(entry, where) {
 function checkAuthEntry(entry, where) {
   if (isObject(entry) && entry.type === 'oauth') refuse(`${where} is an account sign-in. Account sign-ins are never copied.`);
   onlyFields(entry, new Set(['type', 'key', 'env']), where);
-  if (entry.type !== 'api_key') refuse(`${where} has a credential type Railyard doesn't import.`);
+  if (entry.type !== 'api_key') refuse(`${where} has a credential type ${PRODUCT_NAME} doesn't import.`);
   if (own(entry, 'env')) {
     if (!isObject(entry.env)) refuse(`${where} env must be an object.`);
     for (const [name, value] of Object.entries(entry.env)) {
       if (!ENV_NAME.test(name)) refuse(`${where} env has a variable name that isn't allowed.`);
       if (typeof value !== 'string') refuse(`${where} env values must be text.`);
-      if (value.startsWith('!')) refuse(`${where} env runs a command (!command). Railyard never imports commands.`);
+      if (value.startsWith('!')) refuse(`${where} env runs a command (!command). ${PRODUCT_NAME} never imports commands.`);
     }
   }
   checkKeyValue(entry.key, entry.env, `${where} key`);
@@ -715,7 +716,7 @@ function validateItems(input) {
     let items;
     try { items = JSON.parse(text); } catch { refuse('The Pi setup isn\'t valid JSON.'); }
     onlyFields(items, new Set(['version', 'providers', 'selection']), 'The Pi setup');
-    if (items.version !== ITEMS_VERSION) refuse('The Pi setup comes from a different version of Railyard.');
+    if (items.version !== ITEMS_VERSION) refuse(`The Pi setup comes from a different version of ${PRODUCT_NAME}.`);
     if (!isObject(items.providers)) refuse('The Pi setup has no providers object.');
     checkJson(items, 'The Pi setup');
     for (const [id, provider] of Object.entries(items.providers)) {

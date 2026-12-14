@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { fileURLToPath } = require('node:url');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 // Node.js 22 LTS, pinned. SHA-256 values from https://nodejs.org/dist/v22.24.0/SHASUMS256.txt,
 // whose signature (SHASUMS256.txt.sig) was checked against the Node.js releaser key
@@ -219,12 +220,12 @@ function nodeSource(path, onPath) {
   return 'usr-local';
 }
 
-const SOURCE_NAMES = { path: 'the SSH PATH', nvm: 'nvm', fnm: 'fnm', volta: 'Volta', asdf: 'asdf', mise: 'mise', homebrew: 'Homebrew', 'usr-local': '/usr/local/bin', railyard: 'Railyard' };
+const SOURCE_NAMES = { path: 'the SSH PATH', nvm: 'nvm', fnm: 'fnm', volta: 'Volta', asdf: 'asdf', mise: 'mise', homebrew: 'Homebrew', 'usr-local': '/usr/local/bin', railyard: PRODUCT_NAME };
 
 // What the node step says it used.
 function describeNode(node) {
   if (node.installed) return `Installed Node.js ${node.version} in ~/.railyard/node.`;
-  if (node.source === 'railyard') return `Using Node.js ${node.version} that Railyard installed.`;
+  if (node.source === 'railyard') return `Using Node.js ${node.version} that ${PRODUCT_NAME} installed.`;
   return `Using Node.js ${node.version} from ${SOURCE_NAMES[node.source] ?? node.source}.`;
 }
 
@@ -267,16 +268,16 @@ function checkNodeBuild(alias, values, HostError) {
   const platform = PLATFORMS[values.os];
   const arch = ARCHES[values.arch];
   const install = 'Install Node.js 22.13 or newer there yourself (for example with its package manager), then retry.';
-  if (!platform) throw new HostError(`${alias} runs ${values.os || 'an unknown system'}, which Node.js has no official build for, so Railyard can't install the Node.js its relay needs. ${install}`, 'unsupported_os');
-  if (!arch) throw new HostError(`${alias} has a ${values.arch || 'unknown'} processor, which Node.js has no official build for on ${values.os}, so Railyard can't install the Node.js its relay needs. ${install}`, 'unsupported_cpu');
+  if (!platform) throw new HostError(`${alias} runs ${values.os || 'an unknown system'}, which Node.js has no official build for, so ${PRODUCT_NAME} can't install the Node.js its relay needs. ${install}`, 'unsupported_os');
+  if (!arch) throw new HostError(`${alias} has a ${values.arch || 'unknown'} processor, which Node.js has no official build for on ${values.os}, so ${PRODUCT_NAME} can't install the Node.js its relay needs. ${install}`, 'unsupported_cpu');
   if (platform === 'linux' && values.libc === 'musl') {
-    throw new HostError(`${alias} runs a musl-based Linux such as Alpine, which Node.js has no official build for, so Railyard can't install the Node.js its relay needs. Install Node.js 22.13 or newer there with its package manager (on Alpine: apk add nodejs npm), then retry.`, 'unsupported_musl');
+    throw new HostError(`${alias} runs a musl-based Linux such as Alpine, which Node.js has no official build for, so ${PRODUCT_NAME} can't install the Node.js its relay needs. Install Node.js 22.13 or newer there with its package manager (on Alpine: apk add nodejs npm), then retry.`, 'unsupported_musl');
   }
 }
 
 function nodeInstallPlan(alias, values, release, HostError) {
   const tools = new Set(String(values.tools ?? '').split(/\s+/u).filter(Boolean));
-  const unsupported = (why, code = 'node_unsupported') => new HostError(`${alias} needs Node.js 22.13 or newer for Railyard's relay, and Railyard cannot install its own there: ${why} Install Node.js 22.13 or newer there, then retry.`, code);
+  const unsupported = (why, code = 'node_unsupported') => new HostError(`${alias} needs Node.js 22.13 or newer for ${PRODUCT_NAME}'s relay, and ${PRODUCT_NAME} cannot install its own there: ${why} Install Node.js 22.13 or newer there, then retry.`, code);
   const platform = PLATFORMS[values.os];
   const arch = ARCHES[values.arch];
   checkNodeBuild(alias, values, HostError);
@@ -287,10 +288,10 @@ function nodeInstallPlan(alias, values, release, HostError) {
   if (!file) throw unsupported('the host has neither xz nor gzip to unpack it.');
   const sha256 = release.sha256[file];
   const url = `${release.base}${file}`;
-  if (!SHA256_PATTERN.test(sha256) || !URL_PATTERN.test(url) || !VERSION_PATTERN.test(release.version)) throw new HostError('Railyard’s pinned Node.js release is invalid. Reinstall Railyard.', 'bundle');
+  if (!SHA256_PATTERN.test(sha256) || !URL_PATTERN.test(url) || !VERSION_PATTERN.test(release.version)) throw new HostError(`${PRODUCT_NAME}’s pinned Node.js release is invalid. Reinstall ${PRODUCT_NAME}.`, 'bundle');
   const freeKb = /^\d{1,15}$/u.test(values.freeKb ?? '') ? Number(values.freeKb) : null;
   if (freeKb !== null && freeKb < NODE_SPACE_NEEDED_KB) {
-    throw new HostError(`Railyard needs about ${Math.round(NODE_SPACE_NEEDED_KB / 1024)} MB free in your home folder on ${alias} to install Node.js, and only ${Math.floor(freeKb / 1024)} MB is free. Free some space there, then retry.`, 'node_space');
+    throw new HostError(`${PRODUCT_NAME} needs about ${Math.round(NODE_SPACE_NEEDED_KB / 1024)} MB free in your home folder on ${alias} to install Node.js, and only ${Math.floor(freeKb / 1024)} MB is free. Free some space there, then retry.`, 'node_space');
   }
   // Railyard's other Node.js versions: the newest one stays, as a fallback; older ones go.
   const others = String(values.railyardNodes ?? '').split(/\s+/u).filter((name) => VERSION_PATTERN.test(name) && name !== release.version)
@@ -318,10 +319,10 @@ async function localArchive(plan, cacheDir, alias, HostError) {
   try {
     data = await download(plan.url);
   } catch {
-    throw new HostError(`Railyard could not download Node.js on ${alias} or on this computer. Check this computer's internet connection, then retry.`, 'node_download');
+    throw new HostError(`${PRODUCT_NAME} could not download Node.js on ${alias} or on this computer. Check this computer's internet connection, then retry.`, 'node_download');
   }
   if (sha256Of(data) !== plan.sha256) {
-    throw new HostError(`The Node.js archive downloaded on this computer for ${alias} did not match Railyard's pinned checksum, so it was deleted. Retry; if it happens again, something on your network may be changing downloads.`, 'node_checksum');
+    throw new HostError(`The Node.js archive downloaded on this computer for ${alias} did not match ${PRODUCT_NAME}'s pinned checksum, so it was deleted. Retry; if it happens again, something on your network may be changing downloads.`, 'node_checksum');
   }
   if (cached) {
     try {

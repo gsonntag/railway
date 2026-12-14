@@ -14,6 +14,7 @@
 // the terminal's output goes only to the window, and Railyard is told only its exit code.
 const { isAbsolute } = require('node:path');
 const { validateAlias, HostError, SSH_OPTIONS } = require('./ssh-host.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 // The fixes a window can ask for, by ID. Each is one command below.
 const ASSIST_FIXES = new Set(['copy_ssh_key', 'add_ssh_key', 'create_ssh_key', 'remove_host_key', 'sudo_linger', 'pi_login', 'install_git']);
@@ -143,7 +144,7 @@ function assistedCommand(fix, values) {
     // git missing on the host: its package manager, run with sudo there (or Apple's tools).
     case 'install_git': {
       const words = installGitWords(values.os, values.osVersion);
-      if (!words) throw new HostError(`Railyard doesn't know the package manager on ${values.alias}. Install git there with its package manager, then refresh.`, 'git_unknown_os');
+      if (!words) throw new HostError(`${PRODUCT_NAME} doesn't know the package manager on ${values.alias}. Install git there with its package manager, then refresh.`, 'git_unknown_os');
       file = 'ssh';
       args = onHost(values, words);
       break;
@@ -218,7 +219,7 @@ function createAssistHandlers({ terminals, hosts, home }) {
         command = await hosts.assistedCommand(hostId, fix);
       } catch (error) {
         // A message the window can show; never a stack or raw output.
-        throw new Error(error instanceof HostError ? error.message : 'Railyard could not build this command. Check the host again.');
+        throw new Error(error instanceof HostError ? error.message : `${PRODUCT_NAME} could not build this command. Check the host again.`);
       }
       const { terminalId } = await terminals.open({
         owner, cwd: home, cols: columns, rows: lines, command: { file: command.file, args: command.args },

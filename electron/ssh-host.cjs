@@ -12,6 +12,7 @@ const { PI_CHECK_SCRIPT, PI_INSTALL_TIMEOUT_MS, PI_BUSY_TIMEOUT_MS, piRelease, s
 const hostFixes = require('./host-fixes.cjs');
 const { UNPACK_SCRIPT } = require('./relay-pty.cjs');
 const maintenance = require('./host-maintenance.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const ALIAS_PATTERN = /^[A-Za-z0-9._@:-]{1,253}$/u;
 // No agent, X11 or port forwarding, whatever ~/.ssh/config says: the host gets nothing of this computer's.
@@ -132,7 +133,7 @@ function sshArgs(alias, remoteCommand, configFile, extra = []) {
   return [...extra, ...SSH_OPTIONS, ...(configFile ? ['-F', configFile] : []), '--', validateAlias(alias), remoteCommand];
 }
 
-const hostKeyChanged = (alias) => new HostError(`WARNING: ${alias}'s host key has CHANGED since this computer last connected. This can mean someone is intercepting the connection (an attack). It can also mean ${alias} was reinstalled or its key was replaced. Railyard never accepts a changed host key. Only if you know why it changed, remove the old key with ssh-keygen -R, then check again to compare the new key's fingerprint.`, 'host_key_changed');
+const hostKeyChanged = (alias) => new HostError(`WARNING: ${alias}'s host key has CHANGED since this computer last connected. This can mean someone is intercepting the connection (an attack). It can also mean ${alias} was reinstalled or its key was replaced. ${PRODUCT_NAME} never accepts a changed host key. Only if you know why it changed, remove the old key with ssh-keygen -R, then check again to compare the new key's fingerprint.`, 'host_key_changed');
 
 // Turns an ssh failure into a message that says what to run. Raw ssh output is never shown.
 function sshFailure(alias, stderr) {
@@ -143,12 +144,12 @@ function sshFailure(alias, stderr) {
     return new HostError(`${alias}'s host key is not trusted on this computer yet. Check its fingerprint and trust it, or run "ssh ${alias}" once in a terminal to check and accept it, then retry.`, 'host_key');
   }
   if (/Permission denied|Too many authentication failures|no matching host key type/iu.test(text)) {
-    const error = new HostError(`${alias} did not accept Railyard's SSH sign-in. Railyard uses your SSH keys and agent only, without passwords or two-factor prompts. Run "ssh ${alias}" in a terminal and set up key access, then retry.`, 'auth');
+    const error = new HostError(`${alias} did not accept ${PRODUCT_NAME}'s SSH sign-in. ${PRODUCT_NAME} uses your SSH keys and agent only, without passwords or two-factor prompts. Run "ssh ${alias}" in a terminal and set up key access, then retry.`, 'auth');
     // H5: only the method names the host listed, e.g. ['publickey', 'password'], to choose the fix.
     error.methods = require('./host-assist.cjs').authMethods(text);
     return error;
   }
-  return new HostError(`Railyard could not reach ${alias}. Check the host name and your network, and that "ssh ${alias}" works in a terminal, then retry.`, 'unreachable');
+  return new HostError(`${PRODUCT_NAME} could not reach ${alias}. Check the host name and your network, and that "ssh ${alias}" works in a terminal, then retry.`, 'unreachable');
 }
 
 function parseKeyValues(text) {
@@ -164,18 +165,18 @@ function parseKeyValues(text) {
 // the fix; the messages are R4.5's.
 function checkPlatform(alias, values) {
   if (values.os !== 'Linux' && values.os !== 'Darwin') {
-    throw new HostError(`${alias} is not a Linux or macOS machine. Railyard's relay supports only those.`, 'unsupported_os');
+    throw new HostError(`${alias} is not a Linux or macOS machine. ${PRODUCT_NAME}'s relay supports only those.`, 'unsupported_os');
   }
 }
 
 function checkPi(alias, values) {
   if (!values.pi) throw new HostError(`Pi was not found on ${alias}. Install Pi there, and check that "ssh ${alias} pi --version" works.`, 'pi_missing');
-  if (!isSupportedVersion(values.pi)) throw new HostError(`${alias} has Pi ${values.pi}, and Railyard needs Pi 1.9.1 or newer. Update Pi there, then retry.`, 'pi_old');
+  if (!isSupportedVersion(values.pi)) throw new HostError(`${alias} has Pi ${values.pi}, and ${PRODUCT_NAME} needs Pi 1.9.1 or newer. Update Pi there, then retry.`, 'pi_old');
 }
 
 function checkLinger(alias, values) {
   if (values.killUserProcesses === 'b true' && values.linger !== 'yes') {
-    throw new HostError(`${alias} stops your processes when you log out, so remote work would stop whenever Railyard disconnects. Run "loginctl enable-linger" on ${alias}, then retry.`, 'linger');
+    throw new HostError(`${alias} stops your processes when you log out, so remote work would stop whenever ${PRODUCT_NAME} disconnects. Run "loginctl enable-linger" on ${alias}, then retry.`, 'linger');
   }
 }
 
@@ -198,9 +199,9 @@ function checkRelayFolder(alias, values) {
   const home = values.home && values.home.startsWith('/') && values.home.length < 200 ? values.home.replace(/\/+$/u, '') : '~';
   const dir = `${home}/.railyard/relay`;
   const state = relayFolderState(values);
-  if (state === 'notdir') throw new HostError(`${dir} on ${alias} is not a folder (it is a link or a file), so Railyard won't use it or change it. Move it out of the way there, then retry.`, 'relay_not_folder');
+  if (state === 'notdir') throw new HostError(`${dir} on ${alias} is not a folder (it is a link or a file), so ${PRODUCT_NAME} won't use it or change it. Move it out of the way there, then retry.`, 'relay_not_folder');
   if (state === 'foreign') {
-    throw new HostError(`${dir} on ${alias} belongs to another user, which can mean someone tampered with it, so the relay will not start there and Railyard won't change it. Check who owns it (ls -ld ${dir}) and have it removed, then retry.`, 'foreign_folder');
+    throw new HostError(`${dir} on ${alias} belongs to another user, which can mean someone tampered with it, so the relay will not start there and ${PRODUCT_NAME} won't change it. Check who owns it (ls -ld ${dir}) and have it removed, then retry.`, 'foreign_folder');
   }
   if (state === 'open') throw new HostError(`The relay folder on ${alias} can be read by other users, so the relay will not start. ${dir} can be accessed by other users. Run "chmod 700 ${dir}" and retry.`, 'insecure_folder');
 }
@@ -211,14 +212,14 @@ const UNSAFE_DIRS = new Set(['.railyard', '.railyard/node', '.railyard/pi']);
 function unsafeFolder(alias, values) {
   const dir = `~/${UNSAFE_DIRS.has(values.unsafeDir) ? values.unsafeDir : '.railyard'}`;
   if (values.unsafe === 'foreign') {
-    return new HostError(`${dir} on ${alias} belongs to another user, which can mean someone tampered with it, so Railyard won't install anything there or change it. Check who owns it (ls -ld ${dir}) and have it removed, then retry.`, 'foreign_folder');
+    return new HostError(`${dir} on ${alias} belongs to another user, which can mean someone tampered with it, so ${PRODUCT_NAME} won't install anything there or change it. Check who owns it (ls -ld ${dir}) and have it removed, then retry.`, 'foreign_folder');
   }
-  return new HostError(`${dir} on ${alias} is not a folder (it is a link or a file), so Railyard won't install anything there or change it. Move it out of the way there, then retry.`, 'not_folder');
+  return new HostError(`${dir} on ${alias} is not a folder (it is a link or a file), so ${PRODUCT_NAME} won't install anything there or change it. Move it out of the way there, then retry.`, 'not_folder');
 }
 
 // The host's setup lock was held by a live process for a minute (another computer's Railyard,
 // or an install that hasn't yet noticed its connection closed).
-const setupBusy = (alias) => new HostError(`Setup is already running for ${alias}, from another Railyard or a connection that just closed. Wait a minute, then retry.`, 'setup_busy');
+const setupBusy = (alias) => new HostError(`Setup is already running for ${alias}, from another ${PRODUCT_NAME} or a connection that just closed. Wait a minute, then retry.`, 'setup_busy');
 
 const factsOf = (values) => ({ os: values.os, osVersion: values.osVersion, arch: values.arch, node: values.node, pi: values.pi, relay: values.relay });
 const lines = (stdout, key, max = 40) => String(stdout).split('\n').map((line) => new RegExp(`^${key}=(.{1,2200})$`, 'u').exec(line.trim())?.[1]).filter(Boolean).slice(0, max);
@@ -311,7 +312,7 @@ class SshHost extends EventEmitter {
         if (chunk.length) chunks.push(chunk);
       });
       child.stderr.on('data', (chunk) => { if (stderr.length < 65_536) stderr += chunk; });
-      child.on('error', () => { clearTimeout(timer); this.runs.delete(child); reject(new HostError('Railyard could not run ssh. Install OpenSSH on this computer, then retry.', 'no_ssh')); });
+      child.on('error', () => { clearTimeout(timer); this.runs.delete(child); reject(new HostError(`${PRODUCT_NAME} could not run ssh. Install OpenSSH on this computer, then retry.`, 'no_ssh')); });
       child.on('close', (code) => {
         clearTimeout(timer);
         this.runs.delete(child);
@@ -366,7 +367,7 @@ class SshHost extends EventEmitter {
   // Read-only: how Railyard's own Node.js would be installed. Throws when it can't be.
   nodeInstallPlan(values) {
     let release;
-    try { release = nodeRelease(this.env); } catch { throw new HostError('Railyard’s pinned Node.js release could not be read.', 'bundle'); }
+    try { release = nodeRelease(this.env); } catch { throw new HostError(`${PRODUCT_NAME}’s pinned Node.js release could not be read.`, 'bundle'); }
     return nodeInstallPlan(this.alias, values, release, HostError);
   }
 
@@ -387,7 +388,7 @@ class SshHost extends EventEmitter {
       const upload = await this.run(`${NODE_UPLOAD_COMMAND} ${plan.file}`, archive, NODE_INSTALL_TIMEOUT_MS);
       const uploadResult = parseKeyValues(upload.stdout);
       if (uploadResult.result === 'unsafe') throw unsafeFolder(this.alias, uploadResult);
-      if (upload.code !== 0) throw new HostError(`Railyard could not copy Node.js to ${this.alias}. Check that your home folder there is writable, then retry.`, 'node_install');
+      if (upload.code !== 0) throw new HostError(`${PRODUCT_NAME} could not copy Node.js to ${this.alias}. Check that your home folder there is writable, then retry.`, 'node_install');
       uploaded = true;
       result = await install('uploaded');
     }
@@ -396,10 +397,10 @@ class SshHost extends EventEmitter {
     if (result.result === 'checksum') {
       throw new HostError(uploaded
         ? `The Node.js archive copied to ${this.alias} was damaged in transfer and was deleted. Retry to copy it again.`
-        : `The Node.js archive downloaded on ${this.alias} did not match Railyard's pinned checksum, so it was deleted. Retry; if it happens again, something on that network may be changing downloads.`, 'node_checksum');
+        : `The Node.js archive downloaded on ${this.alias} did not match ${PRODUCT_NAME}'s pinned checksum, so it was deleted. Retry; if it happens again, something on that network may be changing downloads.`, 'node_checksum');
     }
     if (result.result !== 'ok' || !validNodePath(result.path)) {
-      throw new HostError(`Railyard could not install Node.js ${plan.version} in ~/.railyard/node on ${this.alias}. Check that your home folder there is writable, then retry.`, 'node_install');
+      throw new HostError(`${PRODUCT_NAME} could not install Node.js ${plan.version} in ~/.railyard/node on ${this.alias}. Check that your home folder there is writable, then retry.`, 'node_install');
     }
     this.node = { path: result.path, version: plan.version, source: 'railyard', installed: true, uploaded };
     this.facts = { ...this.facts, node: plan.version, nodePath: result.path };
@@ -423,7 +424,7 @@ class SshHost extends EventEmitter {
     const choice = selectPi(values, this.recordedPi);
     if (choice.use) return choice;
     let release;
-    try { release = piRelease(this.env); } catch { throw new HostError('Railyard’s pinned Pi release could not be read. Reinstall Railyard.', 'bundle'); }
+    try { release = piRelease(this.env); } catch { throw new HostError(`${PRODUCT_NAME}’s pinned Pi release could not be read. Reinstall ${PRODUCT_NAME}.`, 'bundle'); }
     // The update may fail, and then Railyard installs its own, so that must be possible too.
     let plan = null;
     let planError = null;
@@ -484,16 +485,16 @@ class SshHost extends EventEmitter {
     const { stdout } = await this.run(piHostCommand(this.nodePath(), 'install', args), piHostInput({ packageJson: release.packageJson, packageLock: release.packageLock }), PI_INSTALL_TIMEOUT_MS);
     const result = parseKeyValues(stdout);
     const failures = {
-      nonpm: [`Railyard could not install Pi on ${this.alias}: the Node.js it uses there (${this.node?.version}) has no npm next to it. Install Node.js 22.19 or newer with npm there, then retry.`, 'pi_install'],
-      download: [`Railyard could not download Pi's packages on ${this.alias}: npm there could not reach the npm registry. Check that host's internet access (and its npm proxy or registry settings in ~/.npmrc), then retry.`, 'pi_download'],
-      checksum: [`A Pi package downloaded on ${this.alias} did not match Railyard's pinned integrity hash, so nothing was installed. Retry; if it happens again, something on that network may be changing downloads.`, 'pi_checksum'],
+      nonpm: [`${PRODUCT_NAME} could not install Pi on ${this.alias}: the Node.js it uses there (${this.node?.version}) has no npm next to it. Install Node.js 22.19 or newer with npm there, then retry.`, 'pi_install'],
+      download: [`${PRODUCT_NAME} could not download Pi's packages on ${this.alias}: npm there could not reach the npm registry. Check that host's internet access (and its npm proxy or registry settings in ~/.npmrc), then retry.`, 'pi_download'],
+      checksum: [`A Pi package downloaded on ${this.alias} did not match ${PRODUCT_NAME}'s pinned integrity hash, so nothing was installed. Retry; if it happens again, something on that network may be changing downloads.`, 'pi_checksum'],
       space: [`${this.alias} ran out of disk space while installing Pi. Free some space in your home folder there, then retry.`, 'pi_space'],
     };
     if (result.result === 'unsafe') throw unsafeFolder(this.alias, result);
     if (result.result === 'busy') throw setupBusy(this.alias);
     if (failures[result.result]) throw new HostError(...failures[result.result]);
     if (result.result !== 'ok' || !validPiPath(result.path)) {
-      throw new HostError(`Railyard could not install Pi ${plan.version} in ~/.railyard/pi on ${this.alias}. Check that your home folder there is writable, then retry.`, 'pi_install');
+      throw new HostError(`${PRODUCT_NAME} could not install Pi ${plan.version} in ~/.railyard/pi on ${this.alias}. Check that your home folder there is writable, then retry.`, 'pi_install');
     }
     this.pi = { path: result.path, version: plan.version, source: 'railyard', onPath: false, installed: true, ...(afterFailedUpdate && oldVersion ? { from: oldVersion } : {}) };
     this.facts = { ...this.facts, pi: this.pi.version, piPath: this.pi.path };
@@ -505,28 +506,28 @@ class SshHost extends EventEmitter {
   async install() {
     if (this.facts?.relay === this.relay.version) return { uploaded: false };
     const { version, sha256, source } = this.relay;
-    if (!VERSION_PATTERN.test(version) || !SHA256_PATTERN.test(sha256)) throw new HostError('Railyard’s bundled relay is invalid. Reinstall Railyard.', 'bundle');
+    if (!VERSION_PATTERN.test(version) || !SHA256_PATTERN.test(sha256)) throw new HostError(`${PRODUCT_NAME}’s bundled relay is invalid. Reinstall ${PRODUCT_NAME}.`, 'bundle');
     const pty = this.facts?.os === 'Darwin' ? this.relay.nodePty : null;
     if (this.facts?.os === 'Darwin' && (!Buffer.isBuffer(pty?.pack) || !SHA256_PATTERN.test(pty.sha256 ?? ''))) {
-      throw new HostError('This copy of Railyard is missing the terminal support it installs on macOS hosts (node-pty). Reinstall Railyard.', 'bundle');
+      throw new HostError(`This copy of ${PRODUCT_NAME} is missing the terminal support it installs on macOS hosts (node-pty). Reinstall ${PRODUCT_NAME}.`, 'bundle');
     }
     // H6: a copy damaged in transfer is deleted on the host and copied once more by itself.
     let result;
     for (let attempt = 0; attempt < 2; attempt++) {
       const upload = await this.run(`${UPLOAD_COMMAND} ${version}`, source, UPLOAD_TIMEOUT_MS);
-      if (upload.code !== 0) throw new HostError(`Railyard could not copy its relay to ${this.alias}. Check that your home folder there is writable, then retry.`, 'upload');
+      if (upload.code !== 0) throw new HostError(`${PRODUCT_NAME} could not copy its relay to ${this.alias}. Check that your home folder there is writable, then retry.`, 'upload');
       if (pty) {
         const ptyUpload = await this.run(`${PTY_UPLOAD_COMMAND} ${version}`, pty.pack, UPLOAD_TIMEOUT_MS);
-        if (ptyUpload.code !== 0) throw new HostError(`Railyard could not copy its relay to ${this.alias}. Check that your home folder there is writable, then retry.`, 'upload');
+        if (ptyUpload.code !== 0) throw new HostError(`${PRODUCT_NAME} could not copy its relay to ${this.alias}. Check that your home folder there is writable, then retry.`, 'upload');
       }
       const { stdout } = await this.run(`sh -s -- ${version} ${sha256} '${this.nodePath()}'${pty ? ` ${pty.sha256}` : ''}`, FINALIZE_SCRIPT);
       result = parseKeyValues(stdout).result;
       if (result !== 'checksum') break;
     }
     if (result === 'checksum') {
-      throw new HostError(`The relay copied to ${this.alias} was damaged in transfer twice, so Railyard deleted it there and kept the previous relay. Something between this computer and ${this.alias} may be changing data. Check the connection, then retry.`, 'checksum');
+      throw new HostError(`The relay copied to ${this.alias} was damaged in transfer twice, so ${PRODUCT_NAME} deleted it there and kept the previous relay. Something between this computer and ${this.alias} may be changing data. Check the connection, then retry.`, 'checksum');
     }
-    if (result !== 'ok') throw new HostError(`Railyard could not install its relay on ${this.alias}. Check that your home folder there is writable, then retry.`, 'install');
+    if (result !== 'ok') throw new HostError(`${PRODUCT_NAME} could not install its relay on ${this.alias}. Check that your home folder there is writable, then retry.`, 'install');
     this.facts = { ...this.facts, relay: version };
     return { uploaded: true };
   }
@@ -538,7 +539,7 @@ class SshHost extends EventEmitter {
     const { stdout } = await this.run('sh -s', maintenance.RELAY_FOLDER_FIX_SCRIPT);
     const result = parseKeyValues(stdout).result;
     if (result !== 'ok') {
-      throw new HostError(`Railyard could not close ~/.railyard/relay on ${this.alias} to other users. Run "chmod -R go-rwx ~/.railyard/relay" there, then retry.`, 'insecure_folder');
+      throw new HostError(`${PRODUCT_NAME} could not close ~/.railyard/relay on ${this.alias} to other users. Run "chmod -R go-rwx ~/.railyard/relay" there, then retry.`, 'insecure_folder');
     }
   }
 
@@ -622,7 +623,7 @@ class SshHost extends EventEmitter {
       const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new HostError(`${this.alias} did not answer in time. Check that "ssh ${this.alias}" works in a terminal, then retry.`, 'timeout')); }, timeout);
       child.stdout.on('data', (chunk) => { if (stdout.length < 262_144) stdout += chunk; });
       child.stderr.on('data', (chunk) => { if (stderr.length < 262_144) stderr += chunk; });
-      child.on('error', () => { clearTimeout(timer); reject(new HostError(`Railyard could not run ${command}. Install OpenSSH on this computer, then retry.`, 'no_ssh')); });
+      child.on('error', () => { clearTimeout(timer); reject(new HostError(`${PRODUCT_NAME} could not run ${command}. Install OpenSSH on this computer, then retry.`, 'no_ssh')); });
       child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
     });
   }
@@ -637,7 +638,7 @@ class SshHost extends EventEmitter {
     const { code, stdout } = await this.runLocal(this.sshPath, ['-G', ...(this.configFile ? ['-F', this.configFile] : []), '--', this.alias]);
     const config = hostFixes.parseSshConfig(stdout);
     if (code !== 0 || !hostFixes.HOSTNAME_PATTERN.test(config.hostname) || !config.port) {
-      throw new HostError(`Railyard could not read the SSH settings for ${this.alias}. Check that "ssh ${this.alias}" works in a terminal, then retry.`, 'host_key_scan');
+      throw new HostError(`${PRODUCT_NAME} could not read the SSH settings for ${this.alias}. Check that "ssh ${this.alias}" works in a terminal, then retry.`, 'host_key_scan');
     }
     return config;
   }
@@ -663,11 +664,11 @@ class SshHost extends EventEmitter {
     if (state === 'changed') throw hostKeyChanged(this.alias);
     const config = await this.sshConfig();
     if (config.proxy) {
-      throw new HostError(`Railyard can't fetch ${this.alias}'s host key itself: ssh reaches it through a jump host or proxy. Run "ssh ${this.alias}" once in a terminal to check and accept the key, then retry.`, 'host_key_proxy');
+      throw new HostError(`${PRODUCT_NAME} can't fetch ${this.alias}'s host key itself: ssh reaches it through a jump host or proxy. Run "ssh ${this.alias}" once in a terminal to check and accept the key, then retry.`, 'host_key_proxy');
     }
     const { stdout } = await this.runLocal(this.keyscanPath, ['-T', String(hostFixes.SCAN_TIMEOUT_S), '-p', String(config.port), '--', config.hostname], (hostFixes.SCAN_TIMEOUT_S + 5) * 1000);
     const keys = hostFixes.parseKeyscan(stdout);
-    if (!keys.length) throw new HostError(`Railyard could not fetch ${this.alias}'s host key from ${config.hostname} port ${config.port}. Check the host name and your network, then retry.`, 'host_key_scan');
+    if (!keys.length) throw new HostError(`${PRODUCT_NAME} could not fetch ${this.alias}'s host key from ${config.hostname} port ${config.port}. Check the host name and your network, then retry.`, 'host_key_scan');
     return { hostname: config.hostname, port: config.port, keys };
   }
 
@@ -680,10 +681,10 @@ class SshHost extends EventEmitter {
     const state = await this.hostKeyState();
     if (state === 'changed') throw hostKeyChanged(this.alias);
     if (state === 'trusted') return { already: true };
-    const mismatch = () => new HostError(`${this.alias} now presents a host key that is not the one Railyard showed you, so nothing was trusted. This can mean someone is intercepting the connection. Check again to fetch and compare its key.`, 'host_key_mismatch');
+    const mismatch = () => new HostError(`${this.alias} now presents a host key that is not the one ${PRODUCT_NAME} showed you, so nothing was trusted. This can mean someone is intercepting the connection. Check again to fetch and compare its key.`, 'host_key_mismatch');
     const config = await this.sshConfig();
     const file = hostFixes.userKnownHostsFile(config);
-    if (!file) throw new HostError(`Railyard can't tell which known_hosts file ssh uses for ${this.alias} (UserKnownHostsFile in your SSH config), so nothing was trusted. Run "ssh ${this.alias}" once in a terminal to check and accept the key, then retry.`, 'host_key_file');
+    if (!file) throw new HostError(`${PRODUCT_NAME} can't tell which known_hosts file ssh uses for ${this.alias} (UserKnownHostsFile in your SSH config), so nothing was trusted. Run "ssh ${this.alias}" once in a terminal to check and accept the key, then retry.`, 'host_key_file');
     const check = hostFixes.checkKnownHosts(scan.keys);
     let verified;
     try {
@@ -702,7 +703,7 @@ class SshHost extends EventEmitter {
     try {
       hostFixes.appendKnownHost(file, hostFixes.knownHostsLine(hostFixes.knownHostsName(config), verified, config.hashKnownHosts));
     } catch {
-      throw new HostError(`Railyard checked ${this.alias}'s host key but could not add it to ${file}. Check that file's permissions, then retry.`, 'host_key_file');
+      throw new HostError(`${PRODUCT_NAME} checked ${this.alias}'s host key but could not add it to ${file}. Check that file's permissions, then retry.`, 'host_key_file');
     }
     return { type: verified.type, fingerprint: verified.fingerprint };
   }
@@ -792,7 +793,7 @@ class SshHost extends EventEmitter {
     let reply;
     try { reply = JSON.parse(stdout.trim().split('\n').at(-1)); } catch {
       throw code === 127
-        ? new HostError(`Railyard's relay is missing on ${this.alias}. Retry to install it again.`, 'relay_missing')
+        ? new HostError(`${PRODUCT_NAME}'s relay is missing on ${this.alias}. Retry to install it again.`, 'relay_missing')
         : invalidResponse('Pi setup reply');
     }
     if (!isRecord(reply) || typeof reply.ok !== 'boolean') throw invalidResponse('Pi setup reply');
@@ -889,7 +890,7 @@ class SshHost extends EventEmitter {
       const timer = setTimeout(resolve, 200, code);
       child.once('close', () => { clearTimeout(timer); resolve(code); });
     }));
-    child.on('error', () => client.close(new HostError('Railyard could not run ssh. Install OpenSSH on this computer, then retry.', 'no_ssh')));
+    child.on('error', () => client.close(new HostError(`${PRODUCT_NAME} could not run ssh. Install OpenSSH on this computer, then retry.`, 'no_ssh')));
     exited.then(() => client.close());
     client.on('event', (event) => this.emit('event', event));
     client.on('terminal', (message) => this.emit('terminal', message));
@@ -916,16 +917,16 @@ class SshHost extends EventEmitter {
   relayFailure(error) {
     if (error instanceof RelayError) {
       if (error.restarting) return error; // connect() retries once the old relay has exited.
-      if (error.code === 'incompatible_protocol') return new HostError(`This host's relay is finishing work on an older version. Railyard will use the new relay once that work is done. ${error.message}`, 'relay_busy_old');
+      if (error.code === 'incompatible_protocol') return new HostError(`This host's relay is finishing work on an older version. ${PRODUCT_NAME} will use the new relay once that work is done. ${error.message}`, 'relay_busy_old');
       if (error.code === 'insecure_folder') return new HostError(`The relay folder on ${this.alias} can be read by other users, so the relay will not start. ${error.message}`, 'insecure_folder');
       if (error.code === 'relay_unavailable') return new HostError(`The relay on ${this.alias} did not start. See ~/.railyard/relay/relay.log there.`, 'relay_unavailable');
     }
     if (error instanceof HostError) return error;
-    return new HostError(`Railyard lost its connection to ${this.alias}. Retry to reconnect.`, 'closed');
+    return new HostError(`${PRODUCT_NAME} lost its connection to ${this.alias}. Retry to reconnect.`, 'closed');
   }
 
   request(type, params, timeout) {
-    if (!this.client) return Promise.reject(new HostError(`Railyard is not connected to ${this.alias}.`, 'disconnected'));
+    if (!this.client) return Promise.reject(new HostError(`${PRODUCT_NAME} is not connected to ${this.alias}.`, 'disconnected'));
     return this.client.request(type, params, timeout);
   }
 

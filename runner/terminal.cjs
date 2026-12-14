@@ -12,6 +12,7 @@ const { accessSync, constants } = require('node:fs');
 const { userInfo } = require('node:os');
 const { isAbsolute, join } = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const BATCH_MS = 16;
 const BATCH_CHARS = 32 * 1024;
@@ -40,7 +41,7 @@ function nodePtyBackend({ modulePath = null } = {}) {
       pty = require('node:module').createRequire(__filename)(modulePath);
     } catch (error) {
       const reason = String(error?.message ?? error).split('\n')[0].slice(0, 300);
-      throw new Error(`Terminals need node-pty on this host, and the copy Railyard installed with its relay (${modulePath}) could not be loaded: ${reason}. Remove Railyard from this host (in the host's settings), then connect again to reinstall it.`);
+      throw new Error(`Terminals need node-pty on this host, and the copy ${PRODUCT_NAME} installed with its relay (${modulePath}) could not be loaded: ${reason}. Remove ${PRODUCT_NAME} from this host (in the host's settings), then connect again to reinstall it.`);
     }
     return pty;
   };
@@ -254,7 +255,7 @@ class TerminalService {
    * gets only { exitCode, signal } when it ends: the output still goes only to the owner.
    */
   async open({ owner, cwd, cols = 80, rows = 24, command = null, onExit = null }) {
-    if (this.closing) throw new Error('Railyard is closing.');
+    if (this.closing) throw new Error(`${PRODUCT_NAME} is closing.`);
     const shell = this.shell ?? loginShell(this.env);
     let file = shell;
     let args = ['-l'];

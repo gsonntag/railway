@@ -13,10 +13,18 @@ const { TerminalService } = require('../runner/terminal.cjs');
 const { RemoteTerminals } = require('./remote-terminals.cjs');
 const { createAssistHandlers } = require('./host-assist.cjs');
 const { APP_URL, guardNavigation } = require('./navigation-guard.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 // xterm.js sets its theme and cell sizes in <style> elements, hence style-src-elem. default-src
 // 'none' still blocks every font, image and connection a style could load.
 const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+// The default menus (About and Quit on macOS) and the dock read the app's name. The user data
+// folder is pinned to its original name, so renaming the product doesn't lose saved sessions
+// and hosts (README: Renaming). --user-data-dir (tests) still wins.
+const USER_DATA_FOLDER = 'Railyard';
+if (!app.commandLine.hasSwitch('user-data-dir')) app.setPath('userData', join(app.getPath('appData'), USER_DATA_FOLDER));
+app.setName(PRODUCT_NAME);
+app.setAboutPanelOptions({ applicationName: PRODUCT_NAME });
 protocol.registerSchemesAsPrivileged([{ scheme: 'railyard', privileges: { standard: true, secure: true } }]);
 
 let mainWindow;
@@ -53,7 +61,7 @@ function serveBundle(browserSession) {
 
 function createWindow() {
   const window = new BrowserWindow({
-    title: 'Railyard',
+    title: PRODUCT_NAME,
     useContentSize: true,
     width: 1280,
     height: 800,
@@ -94,7 +102,7 @@ app.whenReady().then(async () => {
   serveBundle(session.fromPartition('railyard-preview'));
   sessionStore = new SessionStore({
     dir: join(app.getPath('userData'), 'sessions'),
-    onError: (error) => console.error('Could not update the Railyard session cache:', error.message),
+    onError: (error) => console.error(`Could not update the ${PRODUCT_NAME} session cache:`, error.message),
   });
   sessionStore.load();
   const send = (event) => {
@@ -170,7 +178,7 @@ function bundledRelay() {
 }
 
 function fail(error) {
-  console.error('Could not launch Railyard:', error);
+  console.error(`Could not launch ${PRODUCT_NAME}:`, error);
   app.exit(1);
 }
 

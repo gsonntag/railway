@@ -10,6 +10,7 @@ const { delimiter, join } = require('node:path');
 const { homedir } = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { cleanErrorMessage, cleanSessionName } = require('../relay/protocol.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const execFileAsync = promisify(execFile);
 const MIN_PI_VERSION = [1, 9, 1];
@@ -170,7 +171,7 @@ class PiRunner {
   }
 
   async inspect() {
-    if (this.closing) throw new Error('Railyard is closing.');
+    if (this.closing) throw new Error(`${PRODUCT_NAME} is closing.`);
     if (this.platform !== 'darwin' && this.platform !== 'linux') {
       return { status: 'unsupported', message: 'The local Pi runner supports macOS and Ubuntu Linux.' };
     }
@@ -184,20 +185,20 @@ class PiRunner {
 
   async loadCatalog() {
     const executable = await findPi(this.executablePath, this.env.PATH);
-    if (!executable) return { status: 'missing', message: 'Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart Railyard.' };
+    if (!executable) return { status: 'missing', message: `Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart ${PRODUCT_NAME}.` };
 
     let version;
     try {
       const result = await execFileAsync(executable, ['--version'], { env: this.env, timeout: 10_000, windowsHide: true, maxBuffer: 16_384 });
       version = String(result.stdout).trim();
     } catch {
-      throw new Error('Railyard could not run Pi. Check the Pi executable and restart the app.');
+      throw new Error(`${PRODUCT_NAME} could not run Pi. Check the Pi executable and restart the app.`);
     }
     if (!isSupportedVersion(version)) {
       return { status: 'unsupported', version, message: `Pi ${version || 'version unknown'} is not supported. Install Pi 1.9.1 or newer.` };
     }
 
-    if (this.closing) throw new Error('Railyard is closing.');
+    if (this.closing) throw new Error(`${PRODUCT_NAME} is closing.`);
     const catalog = new PiRpc(executable, homedir(), this.env);
     catalog.generation = this.catalogGeneration;
     this.track(catalog);
@@ -238,13 +239,13 @@ class PiRunner {
         this.models = current ? [current] : [];
       }
       if (!this.models.length) {
-        return { status: 'no-models', version, models: [], message: 'Pi has no models in its current scope. Enable models in Pi and restart Railyard.' };
+        return { status: 'no-models', version, models: [], message: `Pi has no models in its current scope. Enable models in Pi and restart ${PRODUCT_NAME}.` };
       }
       return { status: 'ready', version, models: this.models };
     } catch {
       await catalog.close();
       this.catalog = null;
-      throw new Error('Railyard could not read Pi’s model list. Check the Pi installation and restart the app.');
+      throw new Error(`${PRODUCT_NAME} could not read Pi’s model list. Check the Pi installation and restart the app.`);
     }
   }
 
@@ -276,7 +277,7 @@ class PiRunner {
     const model = this.models.find(({ id }) => id === modelId);
     if (!model) throw new Error('Choose a model provided by Pi.');
     const executable = this.catalog?.process.spawnfile || await findPi(this.executablePath, this.env.PATH);
-    if (!executable) throw new Error('Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart Railyard.');
+    if (!executable) throw new Error(`Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart ${PRODUCT_NAME}.`);
     try {
       const result = await execFileAsync(executable, ['auth', 'check', '--model', modelId, '--json'], {
         env: this.env, timeout: 20_000, windowsHide: true, maxBuffer: 32_768,
@@ -387,7 +388,7 @@ class PiRunner {
 
   async createSession(options) {
     const { sessionId, modelId, thinkingLevel } = options;
-    if (this.closing) throw new Error('Railyard is closing.');
+    if (this.closing) throw new Error(`${PRODUCT_NAME} is closing.`);
     const model = this.models.find(({ id }) => id === modelId);
     if (!model) throw new Error('Choose a model provided by Pi.');
     if (!SAFE_EFFORTS.has(thinkingLevel)) throw new Error('Choose a supported thinking level.');
@@ -404,10 +405,10 @@ class PiRunner {
       const issue = auth.status === 'not_ready' ? 'Pi is not signed in for this model. Sign in or add a key in Pi, then retry.' : 'Pi could not verify credentials for this model. Check its sign-in and retry.';
       throw new Error(issue);
     }
-    if (this.closing) throw new Error('Railyard is closing.');
+    if (this.closing) throw new Error(`${PRODUCT_NAME} is closing.`);
     const executable = this.catalog?.process.spawnfile || await findPi(this.executablePath, this.env.PATH);
-    if (!executable) throw new Error('Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart Railyard.');
-    if (this.closing) throw new Error('Railyard is closing.');
+    if (!executable) throw new Error(`Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart ${PRODUCT_NAME}.`);
+    if (this.closing) throw new Error(`${PRODUCT_NAME} is closing.`);
     const worker = new PiRpc(executable, directory, this.env, (event) => this.handleEvent(sessionId, event), workerArgs(sessionId));
     this.track(worker);
     try {
@@ -439,7 +440,7 @@ class PiRunner {
   async prompt(options) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('Invalid prompt options.');
     const { sessionId, turnId, message, modelId, thinkingLevel, delivery } = options;
-    if (this.closing) throw new Error('Railyard is closing.');
+    if (this.closing) throw new Error(`${PRODUCT_NAME} is closing.`);
     validateId(sessionId, 'session');
     if (this.cancelledPrompts.delete(sessionId)) return { accepted: false, aborted: true };
     validateId(turnId, 'turn');

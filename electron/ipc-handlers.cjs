@@ -4,6 +4,7 @@ const { assertWorkspaceFrame } = require('./bridge-guard.cjs');
 const { validateSessionId } = require('./session-store.cjs');
 const { validateHostId } = require('./hosts.cjs');
 const { TERMINAL_ID_PATTERN, cleanSessionName } = require('../relay/protocol.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const ENTRY_FIELDS = ['id', 'title', 'titleSource', 'titlePending', 'cwd', 'modelId', 'effort', 'createdAt', 'updatedAt', 'state', 'archivedAt'];
 const TURN_FIELDS = ['id', 'prompt', 'modelId', 'modelName', 'effort', 'delivery', 'text', 'activity', 'status', 'startedAt', 'settledAt', 'errorMessage'];
@@ -141,7 +142,7 @@ function createHostHandlers({ hosts, store, chooseFolder }) {
     'hosts:test-pi': async (hostId) => hosts.testPi(validateHostId(hostId)),
     'hosts:remove-railyard': async (hostId, confirm) => {
       validateHostId(hostId);
-      if (confirm !== true) throw new Error('Confirm removing Railyard from this host first.');
+      if (confirm !== true) throw new Error(`Confirm removing ${PRODUCT_NAME} from this host first.`);
       return hosts.removeRailyard(hostId, { confirm: true });
     },
     'hosts:apply-pi-setup-copy': async (token, choices) => hosts.applyPiSetupCopy(validateCopyToken(token), validateCopyChoices(choices)),

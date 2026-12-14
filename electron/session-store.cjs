@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { cleanSessionName } = require('../relay/protocol.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const VERSION = 1;
 const INDEX = 'index.json';
@@ -83,7 +84,7 @@ class SessionStore {
     try { parsed = JSON.parse(raw); } catch { parsed = null; }
     if (isObject(parsed) && Number.isInteger(parsed.version) && parsed.version > VERSION) {
       // Written by a newer Railyard: leave it untouched and run without saving.
-      this.onError(new Error(`The session cache uses version ${parsed.version}; this Railyard reads version ${VERSION}. Sessions will not be saved.`));
+      this.onError(new Error(`The session cache uses version ${parsed.version}; this ${PRODUCT_NAME} reads version ${VERSION}. Sessions will not be saved.`));
       this.closed = true;
       return this.list();
     }
@@ -193,7 +194,7 @@ class SessionStore {
       if (previous === undefined) delete entry.archivedAt;
       else entry.archivedAt = previous;
       this.onError(error);
-      throw new Error('Railyard could not save this change to its session list.');
+      throw new Error(`${PRODUCT_NAME} could not save this change to its session list.`);
     }
     return entry.archivedAt ?? null;
   }
@@ -221,7 +222,7 @@ class SessionStore {
         else entry[field] = value;
       }
       this.onError(error);
-      throw new Error('Railyard could not save this change to its session list.');
+      throw new Error(`${PRODUCT_NAME} could not save this change to its session list.`);
     }
     return { title };
   }

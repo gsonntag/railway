@@ -16,6 +16,7 @@ const { SessionLog } = require('./session-log.cjs');
 const { followLog, relayPaths, secureFolder, createLogger } = require('./files.cjs');
 const { RELAY_VERSION } = require('./version.cjs');
 const { loginPolicy } = require('./system.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const MINUTE = 60_000;
 const MAX_COMMIT_MESSAGES = 8;
@@ -320,7 +321,7 @@ class RelayDaemon {
       // An idle relay on another protocol exits, so the next connection starts the installed version.
       const restarting = idle;
       this.send(client, { type: 'response', id: requestId, ok: false, code: 'incompatible_protocol', restarting, relayVersion: RELAY_VERSION, protocol: PROTOCOL_VERSION,
-        error: `Railyard uses relay protocol ${protocol}, but this host's relay ${RELAY_VERSION} uses protocol ${PROTOCOL_VERSION}.` });
+        error: `${PRODUCT_NAME} uses relay protocol ${protocol}, but this host's relay ${RELAY_VERSION} uses protocol ${PROTOCOL_VERSION}.` });
       if (restarting) this.shutdown('replaced by a newer protocol');
       return undefined;
     }

@@ -204,6 +204,22 @@ The base is the remote's default branch (`origin/HEAD`), then `main`, `origin/ma
 
 **AI commit messages.** **Let AI write it** runs Pi once, separately from the chat: no saved session, no tools, and the session's model. It sends the model provider the file names of the uncommitted changes and the uncommitted diff, cut at 64 KiB. For a remote session, Pi on the host does this with the host's own Pi sign-in. The message fills the box, where you can edit it before committing. You can cancel while it runs. Nothing is added to the chat, and the call creates no Pi session file. Diffs and commit messages are never written to Railyard's logs, the session's saved history or its cache.
 
+## Renaming
+
+The product name users see comes from `productName` in `package.json`. The renderer reads it through `src/product.ts`, and the main process, runner and relay through `product.cjs`. `scripts/build-relay.cjs` writes it into the relay bundle, and `forge.config.cjs` names the packaged app after it. To rename the app, change `productName` (and `name` and `appBundleId` if you want those to match). `tests/product-name.test.ts` fails if a string in `src/`, `electron/`, `runner/` or `relay/` spells out the name instead of using `PRODUCT_NAME`.
+
+These names do not follow `productName`. Changing one strands data or running work, so each needs a migration:
+
+| Name | Where | What a change would need |
+| --- | --- | --- |
+| User data folder `Railyard` (`~/Library/Application Support/Railyard`, `~/.config/Railyard`) | `USER_DATA_FOLDER` in `electron/main.cjs` | Move the old folder (saved sessions, `hosts.json`, the cached Node.js archive, the window's storage) on first launch. |
+| `railyard-preview` browser partition and the `railyard://workspace/` page origin | `electron/main.cjs`, `electron/navigation-guard.cjs` | The page's `localStorage` belongs to this partition and origin. Copy it over, or accept losing the keys below. |
+| `localStorage` keys `railyard.sidePanel.width` and `railyard.diffBase.<session ID>` | `src/side-panel.tsx`, `src/diff-view.tsx` | Read the old key once and write the new one. |
+| `~/.railyard` on each host (`relay/`, `node/`, `pi/`, `.setup.lock`) | `electron/host-*.cjs`, `electron/ssh-host.cjs`, `relay/` | Relays already running there keep their sessions and terminals in the old folder. Keep reading it until they exit, or remove it with **Remove … from this host** and set the host up again. |
+| The relay file `railyard-relay.cjs` and `railyard-relay.json` | `scripts/build-relay.cjs`, `dist-relay/` | Hosts look up installed relays by this name. A new name installs a second relay beside the old one. |
+| `RAILYARD_*` environment variables (`RAILYARD_PI_PATH`, `RAILYARD_SESSION` and the test ones) | `electron/`, `runner/`, `relay/`, `tests/` | Users' launch scripts and shell profiles set `RAILYARD_PI_PATH`. Accept the old name as a fallback. |
+| `com.railyardworkspace.preview` (macOS bundle ID) and the npm package name `railyard-workspace` | `forge.config.cjs`, `package.json` | macOS keeps preferences and permissions under the bundle ID. A new one starts fresh. |
+
 ## Develop and test
 
 Requires Node.js 22.13 or newer and npm.

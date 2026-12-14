@@ -15,6 +15,7 @@
 const { HostError, checkPlatform, checkLinger, checkRelayFolder, relayFolderState } = require('./ssh-host.cjs');
 const { describeNode, checkNodeBuild } = require('./host-node.cjs');
 const { describePi } = require('./host-pi.cjs');
+const { PRODUCT_NAME } = require('../product.cjs');
 
 const NEEDS_FIX = Symbol('needs fix');
 // What a check that needs a running relay reports in a checks-only run, which starts nothing.
@@ -51,9 +52,9 @@ const STEPS = [
     // fingerprint. A CHANGED key never can: only the assisted removal of the old key is offered.
     action: (alias, error) => error?.code === 'host_key_changed'
       ? { id: 'remove_host_key', kind: 'assisted', label: 'Remove the old host key', available: true, ...(error.command ? { command: error.command } : {}),
-        description: `Only if you know ${alias} was reinstalled or its key was replaced: run this command in a terminal to remove the old key from this computer's known_hosts, then check again. Railyard then shows the new key's fingerprint for you to compare.` }
+        description: `Only if you know ${alias} was reinstalled or its key was replaced: run this command in a terminal to remove the old key from this computer's known_hosts, then check again. ${PRODUCT_NAME} then shows the new key's fingerprint for you to compare.` }
       : { id: 'accept_host_key', kind: 'one-click', label: 'Check and trust the host key…', available: true,
-        description: `Railyard fetches ${alias}'s host key and shows its fingerprint. Nothing is trusted until you compare it with the host's and accept it; then Railyard adds that key to the known_hosts file ssh uses.` },
+        description: `${PRODUCT_NAME} fetches ${alias}'s host key and shows its fingerprint. Nothing is trusted until you compare it with the host's and accept it; then ${PRODUCT_NAME} adds that key to the known_hosts file ssh uses.` },
     async check(ctx) {
       const error = await probeError(ctx);
       if (error?.code === 'host_key') throw error;
@@ -130,7 +131,7 @@ const STEPS = [
   {
     id: 'linger', label: 'Keep work running after logout', resolution: 'one-click',
     action: (alias) => ({ id: 'enable_linger', kind: 'one-click', label: `Keep work running after you log out of ${alias}`, available: true,
-      description: `Runs "loginctl enable-linger" on ${alias}, without sudo, so the relay and Pi keep running after you log out or Railyard disconnects. "loginctl disable-linger" there undoes it.` }),
+      description: `Runs "loginctl enable-linger" on ${alias}, without sudo, so the relay and Pi keep running after you log out or ${PRODUCT_NAME} disconnects. "loginctl disable-linger" there undoes it.` }),
     async check(ctx) { checkLinger(ctx.alias, await ctx.probe()); },
   },
   {
@@ -177,9 +178,9 @@ const STEPS = [
     // signed in. That is why it runs after the relay starts.
     id: 'pi_signin', label: 'Pi sign-in', resolution: 'one-click',
     action: (alias, error) => ({ id: 'copy_pi_setup', kind: 'one-click', label: 'Copy Pi setup from this computer…', available: true,
-      description: `Shows which of this computer's Pi providers and models can be copied to ${alias}. Nothing is copied until you choose; then Railyard checks Pi there again.`,
+      description: `Shows which of this computer's Pi providers and models can be copied to ${alias}. Nothing is copied until you choose; then ${PRODUCT_NAME} checks Pi there again.`,
       ...(error?.loginCommand ? { secondary: { id: 'pi_login', kind: 'assisted', label: `Sign in to ${error.provider} on ${alias}…`, available: true, command: error.loginCommand,
-        description: `Or sign in with your ${error.provider} account on ${alias}: a terminal here runs Pi's own sign-in there. You type or open what it asks for; Railyard doesn't see it. When it finishes, Railyard checks Pi again.` } } : {}) }),
+        description: `Or sign in with your ${error.provider} account on ${alias}: a terminal here runs Pi's own sign-in there. You type or open what it asks for; ${PRODUCT_NAME} doesn't see it. When it finishes, ${PRODUCT_NAME} checks Pi again.` } } : {}) }),
     async check(ctx) {
       if (!ctx.ssh.connected) return NEEDS_RELAY;
       try {
@@ -199,7 +200,7 @@ const STEPS = [
 
 const STEP_IDS = STEPS.map(({ id }) => id);
 
-const noKeysMessage = (alias) => `${alias} asks for a password or a code at every sign-in and does not accept an SSH key alone, so Railyard can't connect to it. Ask ${alias}'s administrator to allow SSH keys without a second factor (PubkeyAuthentication yes and no AuthenticationMethods that require a code in sshd_config), then run "ssh-copy-id ${alias}" in a terminal and retry.`;
+const noKeysMessage = (alias) => `${alias} asks for a password or a code at every sign-in and does not accept an SSH key alone, so ${PRODUCT_NAME} can't connect to it. Ask ${alias}'s administrator to allow SSH keys without a second factor (PubkeyAuthentication yes and no AuthenticationMethods that require a code in sshd_config), then run "ssh-copy-id ${alias}" in a terminal and retry.`;
 
 // The sign-in step's fix (H5), from SshHost.signInHelp: the assisted command to open in a
 // terminal, plus ssh-add when the agent holds no keys. null: explain only.
@@ -208,13 +209,13 @@ function signInAction(alias, error) {
   if (!help) return { id: 'copy_ssh_key', kind: 'assisted', label: 'Set up key sign-in…', available: false };
   if (!help.primary || !help.command) return null;
   const secondary = help.secondary && help.secondaryCommand ? { id: help.secondary, kind: 'assisted', label: 'Add your key to the SSH agent…', available: true, command: help.secondaryCommand,
-    description: `Your SSH agent has no keys loaded. If your key has a passphrase, Railyard can use it only from the agent: ssh-add asks for the passphrase once${process.platform === 'darwin' ? ' and keeps it in your keychain' : ''}.` } : undefined;
+    description: `Your SSH agent has no keys loaded. If your key has a passphrase, ${PRODUCT_NAME} can use it only from the agent: ssh-add asks for the passphrase once${process.platform === 'darwin' ? ' and keeps it in your keychain' : ''}.` } : undefined;
   if (help.primary === 'create_ssh_key') {
     return { id: 'create_ssh_key', kind: 'assisted', label: 'Create an SSH key…', available: true, command: help.command,
-      description: `This computer has no SSH key yet. A terminal here runs ssh-keygen, which asks where to save the key and for a passphrase. Then Railyard checks again and offers to copy the key to ${alias}.` };
+      description: `This computer has no SSH key yet. A terminal here runs ssh-keygen, which asks where to save the key and for a passphrase. Then ${PRODUCT_NAME} checks again and offers to copy the key to ${alias}.` };
   }
   return { id: 'copy_ssh_key', kind: 'assisted', label: `Copy your SSH key to ${alias}…`, available: true, command: help.command,
-    description: `A terminal here runs ssh-copy-id, which asks for your password on ${alias} once and adds this computer's public key there. Railyard doesn't see what you type. When it finishes, Railyard checks ${alias} again.`,
+    description: `A terminal here runs ssh-copy-id, which asks for your password on ${alias} once and adds this computer's public key there. ${PRODUCT_NAME} doesn't see what you type. When it finishes, ${PRODUCT_NAME} checks ${alias} again.`,
     ...(secondary ? { secondary } : {}) };
 }
 
@@ -275,8 +276,8 @@ async function runSetup(ssh, { checksOnly = false, onProgress = () => {}, stopIf
       if (error?.code === 'cancelled') throw error;
       // A failure the plan's table doesn't list gets a generic message and a log line (its kind
       // only: an unexpected error's text may hold anything).
-      if (!(error instanceof HostError)) console.error(`Railyard host setup: the ${step.id} step failed unexpectedly (${error?.name ?? typeof error}${typeof error?.code === 'string' ? ` ${error.code.slice(0, 40)}` : ''}).`);
-      const failure = error instanceof HostError ? error : new HostError(`Railyard could not check ${step.label.toLowerCase()} on ${ssh.alias}. Retry to check again.`, 'failed');
+      if (!(error instanceof HostError)) console.error(`${PRODUCT_NAME} host setup: the ${step.id} step failed unexpectedly (${error?.name ?? typeof error}${typeof error?.code === 'string' ? ` ${error.code.slice(0, 40)}` : ''}).`);
+      const failure = error instanceof HostError ? error : new HostError(`${PRODUCT_NAME} could not check ${step.label.toLowerCase()} on ${ssh.alias}. Retry to check again.`, 'failed');
       views[index] = stepView(step, step.action ? 'action' : 'failed', failure, ssh.alias);
       report();
       if (checksOnly) return { ok: false, steps: views.map((view) => ({ ...view })) };
@@ -284,7 +285,7 @@ async function runSetup(ssh, { checksOnly = false, onProgress = () => {}, stopIf
     }
     if (outcome === NEEDS_FIX || outcome === NEEDS_RELAY) {
       // Only a checks-only run gets here: the fix would run in a full run.
-      views[index] = { ...stepView(step, 'unchecked'), note: outcome === NEEDS_FIX ? 'Railyard will do this when it connects.' : 'Checked when Railyard connects.' };
+      views[index] = { ...stepView(step, 'unchecked'), note: outcome === NEEDS_FIX ? `${PRODUCT_NAME} will do this when it connects.` : `Checked when ${PRODUCT_NAME} connects.` };
     } else {
       // A check may say what it found or did, e.g. which Node.js the relay uses.
       views[index] = { ...stepView(step, 'ok'), ...(typeof outcome?.note === 'string' ? { note: outcome.note } : {}) };
