@@ -410,3 +410,69 @@ test('C2: an exit that arrives while a window attaches leaves nothing tracked, a
   await assert.rejects(remote.attach(one, 'remote-term', terminalId), /closed/u);
   assert.equal(sent.length, before);
 });
+
+// The relay writes an attach's reply (the recent output) and then live output, in that order on
+// one stream; the client marks where the reply was (event 'attached'). Live output after the
+// reply that main handles before the reply's promise settles must come after the redraw.
+function fakeHosts(host) {
+  const { EventEmitter } = require('node:events');
+  const attaches = [];
+  return {
+    attaches,
+    panel: new EventEmitter(),
+    panelHost: () => host,
+    panelRequest: async (_sessionId, type) => (type === 'terminal_attach' ? new Promise((resolve) => attaches.push(resolve)) : {}),
+    hostRequest: async (_host, type) => (type === 'terminal_attach' ? new Promise((resolve) => attaches.push(resolve)) : {}),
+    scheduleIdle: () => {},
+  };
+}
+
+test('output that follows an attach reply reaches a window that attaches while another shows the terminal', async () => {
+  const terminalId = 'C'.repeat(22);
+  const host = { id: HOST, connected: true, request: async () => ({}) };
+  const hosts = fakeHosts(host);
+  const events = [];
+  const remote = new RemoteTerminals({ hosts, emit: (owner, event) => events.push([owner, event]) });
+  const one = {};
+  const two = {};
+  const first = remote.attach(one, 'remote-term', terminalId);
+  await new Promise((resolve) => setImmediate(resolve));
+  hosts.attaches.shift()({ data: 'old' });
+  await first;
+  await new Promise((resolve) => setImmediate(resolve));
+  const second = remote.attach(two, 'remote-term', terminalId);
+  await new Promise((resolve) => setImmediate(resolve));
+  // In one chunk: output the ring already has, the reply, then new output.
+  hosts.panel.emit('terminal', host, { type: 'terminal', event: 'data', sessionId: 'remote-term', terminalId, data: 'in-ring' });
+  hosts.panel.emit('terminal', host, { type: 'terminal', event: 'attached', sessionId: 'remote-term', terminalId });
+  hosts.panel.emit('terminal', host, { type: 'terminal', event: 'data', sessionId: 'remote-term', terminalId, data: 'after-reply' });
+  hosts.attaches.shift()({ data: 'old in-ring' });
+  assert.deepEqual(await second, { terminalId, data: 'old in-ring' });
+  await new Promise((resolve) => setImmediate(resolve));
+  const text = (owner) => events.filter(([who, event]) => who === owner && event.type === 'data').map(([, event]) => event.data).join('|');
+  assert.equal(text(one), 'in-ring|after-reply');
+  assert.equal(text(two), 'after-reply', 'the new window gets what came after its replay, once');
+});
+
+test('output that follows a reattach reply after a reconnect comes after the redraw, not before it', async () => {
+  const terminalId = 'D'.repeat(22);
+  const host = { id: HOST, connected: true, request: async () => ({}) };
+  const hosts = fakeHosts(host);
+  const events = [];
+  const remote = new RemoteTerminals({ hosts, emit: (owner, event) => events.push([owner, event]) });
+  const one = {};
+  const attach = remote.attach(one, 'remote-term', terminalId);
+  await new Promise((resolve) => setImmediate(resolve));
+  hosts.attaches.shift()({ data: '' });
+  await attach;
+  hosts.panel.emit('dropped', host);
+  hosts.panel.emit('connected', host);
+  await new Promise((resolve) => setImmediate(resolve));
+  hosts.panel.emit('terminal', host, { type: 'terminal', event: 'attached', sessionId: 'remote-term', terminalId });
+  hosts.panel.emit('terminal', host, { type: 'terminal', event: 'data', sessionId: 'remote-term', terminalId, data: 'live-1' });
+  hosts.attaches.shift()({ data: 'ring' });
+  await new Promise((resolve) => setImmediate(resolve));
+  hosts.panel.emit('terminal', host, { type: 'terminal', event: 'data', sessionId: 'remote-term', terminalId, data: 'live-2' });
+  const seen = events.filter(([who, event]) => who === one && (event.type === 'data' || event.type === 'replay')).map(([, event]) => `${event.type}:${event.data}`);
+  assert.deepEqual(seen, ['replay:ring', 'data:live-1', 'data:live-2']);
+});

@@ -24,7 +24,7 @@ function watch(connection) {
       output.set(message.terminalId, (output.get(message.terminalId) ?? '') + message.data);
       // Acknowledge as a viewer does, so flow control never holds the terminal.
       connection.client.request('terminal_ack', { terminalId: message.terminalId, count: message.data.length }).catch(() => {});
-    } else exits.set(message.terminalId, message);
+    } else if (message.event === 'exit') exits.set(message.terminalId, message);
   });
   connection.output = output;
   connection.exits = exits;
