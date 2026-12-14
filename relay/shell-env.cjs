@@ -16,10 +16,11 @@ const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_VARIABLES = 10_000;
 const MAX_VALUE_LENGTH = 128 * 1024;
 // The marker is random per run and reaches the shell only through its environment, so nothing
-// the shell's files print can fake it. `env -u` leaves the marker out of the dump. This script
-// is the same in sh, dash, bash, zsh, fish and csh.
+// the shell's files print can fake it. `env -u` leaves the marker out of the dump. The dump
+// starts at "<marker>{" and ends at "}<marker>": a startup file that prints the marker itself
+// (echo, env) prints neither. This script is the same in sh, dash, bash, zsh, fish and csh.
 const MARKER_NAME = 'RAILYARD_ENV_MARKER';
-const SHELL_ENV_SCRIPT = `printf "%s" "$${MARKER_NAME}"; env -u ${MARKER_NAME} -0; printf "%s" "$${MARKER_NAME}"`;
+const SHELL_ENV_SCRIPT = `printf "%s{" "$${MARKER_NAME}"; env -u ${MARKER_NAME} -0; printf "}%s" "$${MARKER_NAME}"`;
 const NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/u;
 // Why a resolution fell back to the plain SSH environment. Railyard words each one.
 const FALLBACK_REASONS = ['no_shell', 'spawn', 'timeout', 'exit', 'no_markers', 'empty', 'too_large'];
@@ -53,13 +54,14 @@ const shellName = (path) => {
 
 // The variables between the two markers, or null when they are not both there.
 function parseDump(output, marker) {
-  const tag = Buffer.from(marker);
-  const start = output.indexOf(tag);
-  const end = output.lastIndexOf(tag);
-  if (start < 0 || end <= start) return null;
+  const open = Buffer.from(`${marker}{`);
+  const close = Buffer.from(`}${marker}`);
+  const start = output.indexOf(open);
+  const end = output.lastIndexOf(close);
+  if (start < 0 || end < start + open.length) return null;
   const env = {};
   let count = 0;
-  for (const entry of output.subarray(start + tag.length, end).toString('utf8').split('\0')) {
+  for (const entry of output.subarray(start + open.length, end).toString('utf8').split('\0')) {
     const equals = entry.indexOf('=');
     if (equals < 1) continue;
     const name = entry.slice(0, equals);

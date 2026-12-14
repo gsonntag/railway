@@ -29,14 +29,15 @@ const alive = (pid) => {
 };
 
 test('the script is fixed: a marker from the environment around env -0, nothing interpolated', () => {
-  assert.equal(SHELL_ENV_SCRIPT, 'printf "%s" "$RAILYARD_ENV_MARKER"; env -u RAILYARD_ENV_MARKER -0; printf "%s" "$RAILYARD_ENV_MARKER"');
+  assert.equal(SHELL_ENV_SCRIPT, 'printf "%s{" "$RAILYARD_ENV_MARKER"; env -u RAILYARD_ENV_MARKER -0; printf "}%s" "$RAILYARD_ENV_MARKER"');
 });
 
 test('parseDump reads only what is between the markers, and skips odd entries', () => {
   const marker = '__RAILYARD_ENV_abc__';
-  const dump = Buffer.from(`Welcome!\n__RAILYARD_ENV_not__${marker}A=1\0MULTI=line one\nline two\0bad name=x\0=empty\0EQ=a=b\0${marker}bye\n`);
+  const dump = Buffer.from(`Welcome!\n__RAILYARD_ENV_not__{RAILYARD_ENV_MARKER=${marker}\n${marker}{A=1\0MULTI=line one\nline two\0bad name=x\0=empty\0EQ=a=b\0}${marker}bye\n`);
   assert.deepEqual(parseDump(dump, marker), { A: '1', MULTI: 'line one\nline two', EQ: 'a=b' });
-  assert.equal(parseDump(Buffer.from(`${marker}A=1\0`), marker), null, 'one marker is not enough');
+  assert.equal(parseDump(Buffer.from(`${marker}{A=1\0`), marker), null, 'one marker is not enough');
+  assert.equal(parseDump(Buffer.from(`${marker}A=1\0${marker}`), marker), null, 'the bare marker (a startup file printing it) is not a delimiter');
   assert.equal(parseDump(Buffer.from('A=1\0'), marker), null);
 });
 
@@ -71,6 +72,23 @@ test('bash: exports below .bashrc\'s "not interactive → return" guard are read
   assert.equal(result.env.AZURE_OPENAI_BASE_URL, 'https://bash.example');
   assert.equal(result.env.MULTI, 'a\nb');
   assert.equal(result.env.RAILYARD_ENV_MARKER, undefined, 'the marker is not in the dump');
+});
+
+test('a startup file that prints the marker (echo, env) loses no variable', async (t) => {
+  const bash = which('bash');
+  if (!bash) return t.skip('no bash');
+  const files = (noise) => ({
+    '.profile': 'if [ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi\n',
+    '.bashrc': `${GUARD}${noise}export AZURE_OPENAI_BASE_URL=https://bash.example\n`,
+  });
+  const quiet = home(t, files(''));
+  const noisy = home(t, files('echo "$RAILYARD_ENV_MARKER"\nenv\nprintf "%s" "$RAILYARD_ENV_MARKER"\n'));
+  const names = async (dir) => {
+    const result = await resolveShellEnv({ env: baseEnv(dir), home: dir, shell: bash });
+    assert.equal(result.status, 'ok', JSON.stringify(result.reason));
+    return Object.keys(result.env).sort();
+  };
+  assert.deepEqual(await names(noisy), await names(quiet));
 });
 
 test('sh/dash, zsh and fish each give their environment', async (t) => {
