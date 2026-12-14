@@ -38,6 +38,8 @@ test('a test that fails with a remote terminal open', async (t) => {
   await new Promise((resolve) => setTimeout(resolve, 500));
   // A test process that dies (killed after hanging, out of memory) runs no cleanup at all.
   if (process.env.RAILYARD_LEAK_MODE === 'killed') process.kill(process.pid, 'SIGKILL');
+  // GNU timeout, for one, sends its signal to the whole process group the test runs in.
+  if (process.env.RAILYARD_LEAK_MODE === 'group-term') process.kill(0, 'SIGTERM');
   // A cleanup step that throws skips the ones after it (here the fixture's own cleanup).
   if (process.env.RAILYARD_LEAK_MODE === 'close-throws') {
     const close = registry.close.bind(registry);

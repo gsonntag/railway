@@ -155,8 +155,9 @@ function killFixture(root) {
 // there, tests/fixture-reaper.cjs ends what the fixture started and removes the folder. The
 // fixture's own cleanup kills the watchdog too (its command line names the folder).
 function watchFixture(root) {
-  // Ctrl-C or a closed terminal ends the test run, not the watchdog.
-  const loop = 'trap "" INT HUP; while kill -0 "$1" 2>/dev/null && [ -d "$2" ]; do sleep 1; done; [ -d "$2" ] && exec "$3" "$4" "$2"';
+  // Ctrl-C, a closed terminal or a signal to the whole process group (GNU timeout) ends the
+  // test run, not the watchdog.
+  const loop = 'trap "" INT HUP TERM; while kill -0 "$1" 2>/dev/null && [ -d "$2" ]; do sleep 1; done; [ -d "$2" ] && exec "$3" "$4" "$2"';
   // Started in the background by a shell that exits at once, so it is never a child of the
   // test process (tests count their own child processes).
   execFileSync('/bin/sh', ['-c', 'loop=$1; shift; /bin/sh -c "$loop" railyard-fixture-watchdog "$@" </dev/null >/dev/null 2>&1 &', 'sh', loop, String(process.pid), root, process.execPath, join(__dirname, 'fixture-reaper.cjs')], { stdio: 'ignore' });
