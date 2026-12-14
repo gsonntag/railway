@@ -21,7 +21,9 @@ const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ma
 // 'shell_env' (H6): Pi gets the user's login shell environment; `environment` reports how that
 // went and `reload_environment` resolves it again. 'test_pi' (H6): the throwaway Test Pi prompt.
 // 'rename_session' (J): a session's name given by hand, logged as a `renamed` event.
-const FEATURES = ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session'];
+// 'home_terminals' (E2): terminal requests take `home: true` in place of a session ID, for a
+// host terminal in the relay's own home folder.
+const FEATURES = ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session', 'home_terminals'];
 const TERMINAL_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
 const COMMIT_REQUEST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/u;
 const DIFF_VIEWS = new Set(['uncommitted', 'unpushed', 'branch']);
@@ -89,6 +91,7 @@ const effort = (value) => typeof value === 'string' && EFFORTS.has(value);
 const path = (value) => typeof value === 'string' && value.length <= 4096 && !value.includes('\0');
 const optional = (check) => (value) => value === undefined || check(value);
 const terminalId = (value) => typeof value === 'string' && TERMINAL_ID_PATTERN.test(value);
+const yes = (value) => value === true;
 const dimension = (value) => Number.isInteger(value) && value >= 1 && value <= 1000;
 // The full check (git check-ref-format rules) runs in runner/git.cjs before git does.
 const branch = (value) => typeof value === 'string' && value.length > 0 && value.length <= 255 && !value.startsWith('-') && !/[\0\s]/u.test(value);
@@ -123,17 +126,20 @@ const REQUESTS = {
   environment: {},
   reload_environment: {},
   test_pi: { modelId: optional(modelId) },
-  // Terminals (T6): a login shell in the session's recorded folder. Only keystrokes, sizes and
-  // acknowledgements travel this way, never a path or a command line.
-  terminal_open: { sessionId: id, cols: dimension, rows: dimension },
-  terminal_attach: { sessionId: id, terminalId },
-  terminal_detach: { sessionId: id, terminalId },
-  terminal_input: { sessionId: id, terminalId, data: (value) => typeof value === 'string' && value.length > 0 && value.length <= MAX_TERMINAL_INPUT },
-  terminal_resize: { sessionId: id, terminalId, cols: dimension, rows: dimension },
+  // Terminals (T6): a login shell in the session's recorded folder, or with `home: true` (E2) a
+  // host terminal in the relay's own home folder. Exactly one of the two names the terminal's
+  // owner. Only keystrokes, sizes and acknowledgements travel this way, never a path or a
+  // command line.
+  terminal_open: { sessionId: id, home: yes, cols: dimension, rows: dimension },
+  terminal_attach: { sessionId: id, home: yes, terminalId },
+  terminal_detach: { sessionId: id, home: yes, terminalId },
+  terminal_input: { sessionId: id, home: yes, terminalId, data: (value) => typeof value === 'string' && value.length > 0 && value.length <= MAX_TERMINAL_INPUT },
+  terminal_resize: { sessionId: id, home: yes, terminalId, cols: dimension, rows: dimension },
   terminal_ack: { terminalId, count: (value) => Number.isInteger(value) && value >= 0 && value <= 64 * 1024 * 1024 },
-  terminal_busy: { sessionId: id, terminalId },
-  terminal_close: { sessionId: id, terminalId },
-  terminal_list: { sessionId: optional(id) },
+  terminal_busy: { sessionId: id, home: yes, terminalId },
+  terminal_close: { sessionId: id, home: yes, terminalId },
+  // Without either, every terminal on the host.
+  terminal_list: { sessionId: id, home: yes },
   // git for the Diff tab, in the session's recorded folder: fixed operations, a view name, a
   // base branch name and a commit message.
   git_status: { sessionId: id, base: optional(branch) },
@@ -149,11 +155,15 @@ const REQUESTS = {
 };
 const REQUIRED = {
   hello: ['protocol'], use_pi: ['path'], check_auth: ['modelId'], thinking_levels: ['modelId'], start_session: ['sessionId', 'modelId', 'thinkingLevel'], prompt: ['sessionId', 'turnId', 'message', 'modelId', 'thinkingLevel'], stop: ['sessionId'], subscribe: ['sessionId', 'afterSeq'], unsubscribe: ['sessionId'],
-  terminal_open: ['sessionId', 'cols', 'rows'], terminal_attach: ['sessionId', 'terminalId'], terminal_detach: ['sessionId', 'terminalId'], terminal_input: ['sessionId', 'terminalId', 'data'],
-  terminal_resize: ['sessionId', 'terminalId', 'cols', 'rows'], terminal_ack: ['terminalId', 'count'], terminal_busy: ['sessionId', 'terminalId'], terminal_close: ['sessionId', 'terminalId'],
+  terminal_open: ['cols', 'rows'], terminal_attach: ['terminalId'], terminal_detach: ['terminalId'], terminal_input: ['terminalId', 'data'],
+  terminal_resize: ['terminalId', 'cols', 'rows'], terminal_ack: ['terminalId', 'count'], terminal_busy: ['terminalId'], terminal_close: ['terminalId'],
   git_status: ['sessionId'], git_diff: ['sessionId', 'view'], git_branches: ['sessionId'], git_commit: ['sessionId', 'message'], git_push: ['sessionId'],
   commit_message: ['sessionId', 'requestId'], commit_message_cancel: ['requestId'], rename_session: ['sessionId', 'name'],
 };
+
+// A terminal request names its owner: a session, or (E2) the host's home. One of them is
+// required, except to list terminals; never both.
+const TERMINAL_OWNER = new Set(['terminal_open', 'terminal_attach', 'terminal_detach', 'terminal_input', 'terminal_resize', 'terminal_busy', 'terminal_close']);
 
 // Returns { id, type, params } or throws a RequestError. The request ID is returned when it
 // is valid even if the rest is not, so the error can be answered.
@@ -170,6 +180,8 @@ function parseRequest(line) {
     if (!Object.hasOwn(checks, key) || !checks[key](value)) fail(`Invalid ${type} parameter: ${key.slice(0, 40)}.`);
   }
   for (const key of REQUIRED[type] ?? []) if (params[key] === undefined) fail(`Missing ${type} parameter: ${key}.`);
+  if (params.home !== undefined && params.sessionId !== undefined) fail(`Invalid ${type} parameter: home.`);
+  if (TERMINAL_OWNER.has(type) && params.home === undefined && params.sessionId === undefined) fail(`Missing ${type} parameter: sessionId.`);
   return { id: requestId, type, params };
 }
 

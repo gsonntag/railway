@@ -54,10 +54,12 @@ async function setup(t, env = {}) {
 
 // Types a command and resolves with what it printed between two markers.
 let marks = 0;
+// sessionId: the session's ID, or { home: true } for a host terminal (E2).
 async function run(connection, sessionId, terminalId, command, timeout = 10_000) {
   const mark = `M${++marks}X`;
   const start = connection.text(terminalId).length;
-  await connection.client.request('terminal_input', { sessionId, terminalId, data: `echo "${mark}"-start; ${command}; echo "${mark}"-end\r` });
+  const where = typeof sessionId === 'string' ? { sessionId } : sessionId;
+  await connection.client.request('terminal_input', { ...where, terminalId, data: `echo "${mark}"-start; ${command}; echo "${mark}"-end\r` });
   const match = await waitFor(() => connection.text(terminalId).slice(start).match(new RegExp(`${mark}-start\\r\\n([\\s\\S]*?)${mark}-end\\r\\n`)), { timeout, message: `Timed out running ${command}` });
   return match[1].replace(/\r\n$/u, '');
 }
@@ -89,6 +91,23 @@ test('T6 protocol: terminal and git requests are validated, and hello lists the 
   bad({ type: 'terminal_input', sessionId: 's1', terminalId, data: 'x'.repeat(64 * 1024 + 1) }, /data/u);
   ok({ type: 'terminal_list' });
   ok({ type: 'terminal_list', sessionId: 's1' });
+  // E2: a host terminal is named by home: true instead of a session, never by a folder.
+  ok({ type: 'terminal_open', home: true, cols: 80, rows: 24 });
+  ok({ type: 'terminal_list', home: true });
+  for (const type of ['terminal_attach', 'terminal_detach', 'terminal_busy', 'terminal_close']) {
+    ok({ type, home: true, terminalId });
+    bad({ type, terminalId }, /Missing/u);
+    bad({ type, home: true, sessionId: 's1', terminalId }, /home/u);
+  }
+  ok({ type: 'terminal_input', home: true, terminalId, data: 'ls\r' });
+  ok({ type: 'terminal_resize', home: true, terminalId, cols: 80, rows: 24 });
+  bad({ type: 'terminal_open', cols: 80, rows: 24 }, /Missing/u);
+  bad({ type: 'terminal_open', home: true, sessionId: 's1', cols: 80, rows: 24 }, /home/u);
+  bad({ type: 'terminal_open', home: false, cols: 80, rows: 24 }, /home/u);
+  bad({ type: 'terminal_open', home: '/etc', cols: 80, rows: 24 }, /home/u);
+  bad({ type: 'terminal_open', home: true, cwd: '/etc', cols: 80, rows: 24 }, /cwd/u);
+  bad({ type: 'terminal_list', home: true, sessionId: 's1' }, /home/u);
+  bad({ type: 'git_status', home: true }, /home/u);
   ok({ type: 'git_diff', sessionId: 's1', view: 'branch', base: 'origin/main' });
   bad({ type: 'git_diff', sessionId: 's1', view: 'everything' }, /view/u);
   bad({ type: 'git_status', sessionId: 's1', base: '--upload-pack=x' }, /base/u);
@@ -97,13 +116,13 @@ test('T6 protocol: terminal and git requests are validated, and hello lists the 
   bad({ type: 'git_status', sessionId: 's1', cwd: '/' }, /cwd/u);
   ok({ type: 'commit_message', sessionId: 's1', requestId: 'request-1234' });
   bad({ type: 'commit_message', sessionId: 's1', requestId: 'x' }, /requestId/u);
-  assert.deepEqual(FEATURES, ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session']);
+  assert.deepEqual(FEATURES, ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session', 'home_terminals']);
 });
 
 test('T6.1: a terminal starts the login shell in the session folder; typing, Ctrl-C, colors, resize and a flood work', async (t) => {
   const { fixture, open } = await setup(t);
   const one = await open();
-  assert.deepEqual(one.hello.features, ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session']);
+  assert.deepEqual(one.hello.features, ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session', 'home_terminals']);
   await session(fixture, one, 'term-one');
   await assert.rejects(one.client.request('terminal_open', { sessionId: 'no-such-session', cols: 80, rows: 24 }), (error) => error.code === 'unknown_session');
   const { terminalId } = await one.client.request('terminal_open', { sessionId: 'term-one', cols: 100, rows: 30 });
@@ -133,6 +152,53 @@ test('T6.1: a terminal starts the login shell in the session folder; typing, Ctr
   const exit = await waitFor(() => one.exits.get(terminalId));
   assert.equal(exit.exitCode, 4);
   assert.deepEqual((await one.client.request('terminal_list', {})).terminals, []);
+});
+
+test('E2: a host terminal starts in the relay\'s HOME, is reached by home: true only, survives its client and keeps the relay alive', async (t) => {
+  const { fixture, open } = await setup(t, { RAILYARD_RELAY_IDLE_EXIT_MS: '400' });
+  const one = await open();
+  const pid = one.hello.pid;
+  const home = { home: true };
+  // No session is needed: the folder is the relay's own home.
+  const first = await one.client.request('terminal_open', { ...home, cols: 80, rows: 24 });
+  const second = await one.client.request('terminal_open', { ...home, cols: 80, rows: 24 });
+  assert.notEqual(first.terminalId, second.terminalId, 'several per host');
+  assert.equal(first.sessionId, undefined);
+  assert.equal(first.home, true);
+  await waitFor(() => one.text(first.terminalId).includes('$ '), { message: 'the first prompt' });
+  assert.equal(await run(one, home, first.terminalId, 'pwd'), fs.realpathSync(fixture.home));
+  // Its output and exit carry home: true, never a session ID.
+  const seen = [];
+  one.client.on('terminal', (message) => seen.push(message));
+  await run(one, home, first.terminalId, 'echo hi');
+  assert.ok(seen.length > 0 && seen.every((message) => message.home === true && !('sessionId' in message)));
+  // A session's requests never reach a host terminal, and a host request never reaches a session's.
+  await session(fixture, one, 'term-home-session');
+  const sessionTerminal = await one.client.request('terminal_open', { sessionId: 'term-home-session', cols: 80, rows: 24 });
+  await assert.rejects(one.client.request('terminal_input', { sessionId: 'term-home-session', terminalId: first.terminalId, data: 'x' }), /closed/u);
+  await assert.rejects(one.client.request('terminal_input', { ...home, terminalId: sessionTerminal.terminalId, data: 'x' }), /closed/u);
+  await assert.rejects(one.client.request('terminal_close', { sessionId: 'term-home-session', terminalId: second.terminalId }), /closed/u);
+  const listed = (await one.client.request('terminal_list', home)).terminals;
+  assert.deepEqual(listed.map((entry) => [entry.terminalId, entry.home, entry.sessionId]), [[first.terminalId, true, undefined], [second.terminalId, true, undefined]]);
+  assert.deepEqual((await one.client.request('terminal_list', { sessionId: 'term-home-session' })).terminals.map((entry) => entry.terminalId), [sessionTerminal.terminalId]);
+  assert.equal((await one.client.request('terminal_list', {})).terminals.length, 3);
+  await one.client.request('terminal_close', { sessionId: 'term-home-session', terminalId: sessionTerminal.terminalId });
+  await one.client.request('terminal_close', { ...home, terminalId: second.terminalId });
+  // It outlives its client and keeps the relay running; a new client attaches to it.
+  await one.client.request('terminal_input', { ...home, terminalId: first.terminalId, data: 'echo before-leaving\r' });
+  await waitFor(() => one.text(first.terminalId).includes('before-leaving\r\n'));
+  await one.close();
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.ok(alive(pid), 'still running with a host terminal open and no client');
+  const again = await open();
+  assert.equal(again.hello.pid, pid);
+  const attached = await again.client.request('terminal_attach', { ...home, terminalId: first.terminalId });
+  assert.equal(attached.home, true);
+  assert.match(attached.data, /before-leaving/u);
+  assert.equal(await run(again, home, first.terminalId, 'pwd'), fs.realpathSync(fixture.home));
+  await again.client.request('terminal_close', { ...home, terminalId: first.terminalId });
+  await again.close();
+  await waitFor(() => !alive(pid), { timeout: 5_000, message: 'the relay shut down once idle' });
 });
 
 test('T6.2: a terminal survives its client, and attach replays the last 256 KiB before live output', async (t) => {
@@ -320,7 +386,7 @@ test('T6 through the fake ssh: SshHost reaches a terminal and git on the host', 
   const host = new SshHost({ id: 'h1', alias: 'dev@side-host', relay: ssh.relay, env: ssh.env, sshPath: join(ssh.bin, 'ssh') });
   t.after(() => host.close());
   const result = await host.connect();
-  assert.deepEqual(result.hello.features, ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session']);
+  assert.deepEqual(result.hello.features, ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session', 'home_terminals']);
   const home = ssh.home('dev@side-host');
   fs.mkdirSync(join(home, 'work'));
   await host.request('start_session', { sessionId: 'ssh-session', cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });

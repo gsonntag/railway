@@ -11,7 +11,7 @@ const { PROTOCOL_VERSION, FEATURES, LineReader, RequestError, parseRequest, sett
 const git = require('../runner/git.cjs');
 const { writeCommitMessage, testPi, CommitMessageError } = require('../runner/commit-message.cjs');
 const { resolveShellEnv, composeEnv, SHELL_ENV_TIMEOUT_MS } = require('./shell-env.cjs');
-const { RelayTerminals } = require('./terminals.cjs');
+const { RelayTerminals, HOME_OWNER } = require('./terminals.cjs');
 const { SessionLog } = require('./session-log.cjs');
 const { followLog, relayPaths, secureFolder, createLogger } = require('./files.cjs');
 const { RELAY_VERSION } = require('./version.cjs');
@@ -279,20 +279,22 @@ class RelayDaemon {
       case 'rename_session': return this.renameSession(params);
       case 'subscribe': return this.subscribe(client, requestId, params);
       case 'unsubscribe': client.subscriptions.delete(params.sessionId); return { unsubscribed: true };
-      case 'terminal_open': return this.terminals.open(client, params.sessionId, await this.sessionFolder(params.sessionId), params.cols, params.rows).catch(terminalError);
+      // E2: `home: true` names a host terminal, in the relay's own home folder; otherwise the
+      // session's recorded folder. The folder never comes from the client.
+      case 'terminal_open': return this.terminals.open(client, terminalOwner(params), params.home ? this.paths.home : await this.sessionFolder(params.sessionId), params.cols, params.rows).catch(terminalError);
       case 'terminal_attach': {
         // The reply carries the recent output and is written before any later live output.
-        const data = this.terminals.attach(client, params.sessionId, params.terminalId);
+        const data = this.terminals.attach(client, terminalOwner(params), params.terminalId);
         this.send(client, { type: 'response', id: requestId, ok: true, data });
         return undefined;
       }
-      case 'terminal_detach': return this.terminals.detach(client, params.sessionId, params.terminalId);
-      case 'terminal_input': this.terminals.input(params.sessionId, params.terminalId, params.data); return { written: true };
-      case 'terminal_resize': this.terminals.resize(params.sessionId, params.terminalId, params.cols, params.rows); return { resized: true };
+      case 'terminal_detach': return this.terminals.detach(client, terminalOwner(params), params.terminalId);
+      case 'terminal_input': this.terminals.input(terminalOwner(params), params.terminalId, params.data); return { written: true };
+      case 'terminal_resize': this.terminals.resize(terminalOwner(params), params.terminalId, params.cols, params.rows); return { resized: true };
       case 'terminal_ack': this.terminals.ack(client, params.terminalId, params.count); return { acked: true };
-      case 'terminal_busy': return { busy: await this.terminals.busy(params.sessionId, params.terminalId) };
-      case 'terminal_close': return this.terminals.close(params.sessionId, params.terminalId);
-      case 'terminal_list': return { terminals: this.terminals.list(params.sessionId) };
+      case 'terminal_busy': return { busy: await this.terminals.busy(terminalOwner(params), params.terminalId) };
+      case 'terminal_close': return this.terminals.close(terminalOwner(params), params.terminalId);
+      case 'terminal_list': return { terminals: this.terminals.list(terminalOwner(params)) };
       case 'git_status': return gitCall(async () => git.status(await this.sessionFolder(params.sessionId), { env: this.runner.env, base: params.base }));
       case 'git_diff': return gitCall(async () => git.diff(await this.sessionFolder(params.sessionId), params.view, { env: this.runner.env, base: params.base }));
       case 'git_branches': return gitCall(async () => git.listBranches(await this.sessionFolder(params.sessionId), { env: this.runner.env }));
@@ -693,6 +695,11 @@ async function gitCall(operation) {
     if (error instanceof git.GitError) throw new RequestError(error.message, error.code);
     throw error;
   }
+}
+
+// A terminal request's owner: the host's home (E2) or a session; undefined for all of them.
+function terminalOwner(params) {
+  return params.home ? HOME_OWNER : params.sessionId;
 }
 
 function terminalError(error) {

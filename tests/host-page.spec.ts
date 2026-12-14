@@ -5,17 +5,18 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 
-type Fake = { log: string[]; local: PiRuntimeInfo };
+type Fake = { log: string[]; local: PiRuntimeInfo; emitTerminal: (event: TerminalEvent) => void; running: RemoteTerminalInfo[] };
 const DEV = '11111111-1111-4111-8111-111111111111';
 const OLD = '22222222-2222-4222-8222-222222222222';
 const models = [{ id: 'test/test-model', name: 'Test Model', provider: 'test' }];
 
-type Options = { local?: PiRuntimeInfo };
+type Options = { local?: PiRuntimeInfo; running?: RemoteTerminalInfo[] };
 
 async function openApp(page: Page, options: Options = {}, size = { width: 1280, height: 800 }) {
   await page.setViewportSize(size);
-  await page.addInitScript(({ DEV, OLD, models, local }) => {
-    const fake: Fake = { log: [], local };
+  await page.addInitScript(({ DEV, OLD, models, local, running }) => {
+    let terminalListener: ((event: TerminalEvent) => void) | null = null;
+    const fake: Fake = { log: [], local, running, emitTerminal: (event) => terminalListener?.(event) };
     (window as unknown as { __fake: Fake }).__fake = fake;
     const saved = [
       { id: 'here', title: 'Local work', updatedAt: '2026-01-03T00:00:00.000Z' },
@@ -44,6 +45,30 @@ async function openApp(page: Page, options: Options = {}, size = { width: 1280, 
       loadSession: async () => ({ turns: [] }),
       openSession: async (sessionId: string | null, id?: string) => { fake.log.push(`open:${sessionId}`); return { hostId: id ?? 'local' }; },
       onEvent: () => () => {},
+      // E2: terminals by host ID. Each opened terminal greets with its own name.
+      terminals: (() => {
+        let opened = 0;
+        const greet = (terminalId: string, text: string) => setTimeout(() => terminalListener?.({ type: 'data', terminalId, data: text }), 0);
+        return {
+          open: async (sessionId: string) => { fake.log.push(`open-session:${sessionId}`); throw new Error('not used'); },
+          openHome: async (hostId: string, cols: number, rows: number) => {
+            const terminalId = `home${String(++opened).padStart(18, '0')}`;
+            fake.log.push(`openHome:${hostId}:${cols > 1 && rows > 0}`);
+            greet(terminalId, `shell ${opened} in ~ on ${hostId}\r\n$ `);
+            return { terminalId };
+          },
+          listHome: async (hostId: string) => { fake.log.push(`listHome:${hostId}`); return { terminals: hostId === DEV ? fake.running : [] }; },
+          attachHome: async (hostId: string, terminalId: string) => { fake.log.push(`attachHome:${hostId}:${terminalId}`); return { terminalId, data: 'kept running on the host\r\n$ ' }; },
+          list: async () => ({ terminals: [] }),
+          attach: async () => { throw new Error('not used'); },
+          input: async (terminalId: string, data: string) => { fake.log.push(`input:${terminalId}:${data}`); },
+          resize: async () => {},
+          ack: async () => {},
+          busy: async () => false,
+          close: async (terminalId: string) => { fake.log.push(`close:${terminalId}`); return { closed: true }; },
+          onEvent: (callback: (event: TerminalEvent) => void) => { terminalListener = callback; return () => { terminalListener = null; }; },
+        };
+      })(),
       hosts: {
         list: async () => hosts,
         connect: async (id: string) => { fake.log.push(`connect:${id}`); return hosts.find((host) => host.id === id); },
@@ -61,7 +86,7 @@ async function openApp(page: Page, options: Options = {}, size = { width: 1280, 
         closeTerminal: async () => ({ closed: false }),
       },
     };
-  }, { DEV, OLD, models, local: options.local ?? { status: 'ready', version: '1.9.1', models } });
+  }, { DEV, OLD, models, local: options.local ?? { status: 'ready', version: '1.9.1', models }, running: options.running ?? [] });
   await page.goto('/');
   await expect(page.getByLabel('Model')).toHaveValue('test/test-model');
 }
@@ -181,8 +206,6 @@ test('the host page fits 850 × 560 and every control is reachable with the keyb
     }
   }
   expect(reached.sort()).toEqual([...wanted].sort());
-  await page.keyboard.press('Shift+Tab');
-  await page.screenshot({ path: `review/host-page-850x560-${process.platform}.png`, caret: 'hide' });
 });
 
 test('Disconnect and Remove act on the page’s host; removing goes back to the chat', async ({ page }) => {
@@ -196,4 +219,89 @@ test('Disconnect and Remove act on the page’s host; removing goes back to the 
   await expect(hostRow(page, /^Dev box/u)).toHaveCount(0);
   await expect(composer(page)).toBeVisible();
   expect(await log(page)).toEqual(expect.arrayContaining([`disconnect:${DEV}`, `remove:${DEV}`]));
+});
+
+// ---- E2: host terminals ------------------------------------------------------------
+
+const terminalArea = (page: Page, label: string) => page.getByRole('group', { name: `Terminals on ${label}` });
+const emitTerminal = (page: Page, event: TerminalEvent) => page.evaluate((value) => (window as unknown as { __fake: Fake }).__fake.emitTerminal(value), event);
+const home = (n: number) => `home${String(n).padStart(18, '0')}`;
+
+test('E2: This computer\'s page opens several terminals in its home folder, by host ID, from the mouse and the keyboard', async ({ page }) => {
+  await openApp(page);
+  await hostRow(page, /^This computer/u).click();
+  const area = terminalArea(page, 'This computer');
+  await expect(area.getByText('No terminals open on This computer.', { exact: false })).toBeVisible();
+  await area.getByRole('button', { name: 'New terminal on This computer' }).click();
+  const one = area.getByRole('tab', { name: 'Terminal 1' });
+  await expect(one).toHaveAttribute('aria-selected', 'true');
+  await expect(area.locator('.xterm-rows')).toContainText('shell 1 in ~ on local');
+  // Focus is in the terminal: typing reaches the shell.
+  await page.keyboard.type('pwd');
+  await expect.poll(async () => (await log(page)).filter((entry) => entry.startsWith('input:')).map((entry) => entry.split(':').slice(2).join(':')).join('')).toContain('pwd');
+  // ⌘/Ctrl+J opens another one on this host's page.
+  await page.keyboard.press('Control+j');
+  await expect(area.getByRole('tab', { name: 'Terminal 2' })).toHaveAttribute('aria-selected', 'true');
+  expect((await log(page)).filter((entry) => entry.startsWith('openHome'))).toEqual(['openHome:local:true', 'openHome:local:true']);
+  // Arrow keys move between the tabs; Delete closes one.
+  await area.getByRole('tab', { name: 'Terminal 2' }).focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(one).toBeFocused();
+  await page.keyboard.press('Delete');
+  await expect(one).toHaveCount(0);
+  expect(await log(page)).toContain(`close:${home(1)}`);
+  // A shell that exits closes its tab, as in a session's panel.
+  await emitTerminal(page, { type: 'exit', terminalId: home(2), exitCode: 0, signal: null });
+  await expect(area.getByRole('tab')).toHaveCount(0);
+  await expect(area.getByText('No terminals open on This computer.', { exact: false })).toBeVisible();
+  // Nothing opened a session's terminal or named a folder.
+  expect((await log(page)).filter((entry) => entry.startsWith('open-session'))).toEqual([]);
+});
+
+test('E2: a remote host\'s running terminals come back as tabs on its page, attached by host ID', async ({ page }) => {
+  const running = [{ terminalId: 'kept000000000000000001', createdAt: null, number: 1 }, { terminalId: 'kept000000000000000002', createdAt: null, number: 2 }];
+  await openApp(page, { running });
+  await hostRow(page, /^Dev box/u).click();
+  const area = terminalArea(page, 'Dev box');
+  await expect(area.getByRole('tab')).toHaveText(['Terminal 1', 'Terminal 2']);
+  await expect(area.locator('.xterm-rows').first()).toContainText('kept running on the host');
+  await expect.poll(async () => (await log(page)).filter((entry) => entry.startsWith('attachHome')).sort()).toEqual(running.map(({ terminalId }) => `attachHome:${DEV}:${terminalId}`));
+  await area.getByRole('tab', { name: 'Terminal 2' }).click();
+  await expect(area.getByRole('tabpanel', { name: 'Terminal 2' }).locator('.xterm-rows')).toContainText('kept running on the host');
+  // Leaving the page and coming back does not attach or list twice into new tabs.
+  await page.getByRole('navigation', { name: 'Local sessions' }).getByRole('button', { name: /^Dev work/u }).click();
+  await hostRow(page, /^Dev box/u).click();
+  await expect(area.getByRole('tab')).toHaveText(['Terminal 1', 'Terminal 2']);
+  expect((await log(page)).filter((entry) => entry.startsWith('attachHome')).length).toBe(2);
+  // A new one gets the next number.
+  await area.getByRole('button', { name: 'New terminal on Dev box' }).click();
+  await expect(area.getByRole('tab', { name: 'Terminal 3' })).toHaveAttribute('aria-selected', 'true');
+  expect(await log(page)).toContain(`openHome:${DEV}:true`);
+});
+
+test('E2: a disconnected host\'s page says to connect before opening a terminal', async ({ page }) => {
+  await openApp(page);
+  await hostRow(page, /^Old box/u).click();
+  const area = terminalArea(page, 'Old box');
+  await expect(area.getByRole('button', { name: 'New terminal on Old box' })).toBeDisabled();
+  await expect(area.getByText('Connect to Old box to open a terminal there.')).toBeVisible();
+  await page.keyboard.press('Control+j');
+  expect((await log(page)).filter((entry) => entry.startsWith('openHome'))).toEqual([]);
+});
+
+test('E2: the host page with a terminal fits 850 × 560', async ({ page }) => {
+  await openApp(page, {}, { width: 850, height: 560 });
+  await hostRow(page, /^Dev box/u).click();
+  const area = terminalArea(page, 'Dev box');
+  const add = area.getByRole('button', { name: 'New terminal on Dev box' });
+  await add.focus();
+  await page.keyboard.press('Enter');
+  await expect(area.locator('.xterm-rows')).toContainText(`shell 1 in ~ on ${DEV}`);
+  await expect(area.getByRole('tab', { name: 'Terminal 1' })).toBeInViewport();
+  const dev = hostPage(page, 'Dev box');
+  expect(await dev.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  const box = await area.boundingBox();
+  expect(box!.x + box!.width).toBeLessThanOrEqual(850);
+  expect(box!.height).toBeGreaterThanOrEqual(200);
+  await page.screenshot({ path: `review/host-page-850x560-${process.platform}.png`, caret: 'hide' });
 });

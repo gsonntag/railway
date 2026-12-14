@@ -29,6 +29,8 @@ type Entry = {
   attachTo?: string;
   /** H5: runs an assisted host fix's command instead of a shell. */
   fix?: FixTarget;
+  /** E2: a host terminal, by host ID ('local' for this computer), in the host's home folder. */
+  home?: string;
   /** The fix's command exactly as main runs it, once it has started. */
   command: string;
   exitCode: number | null;
@@ -128,7 +130,7 @@ const appShortcut = (event: KeyboardEvent) => (event.metaKey || event.ctrlKey) &
   // A1: ⌘/Ctrl+Shift+A archives the session.
   : event.key.toLowerCase() === 'a' || event.code === 'KeyA');
 
-function entryFor(tabId: string, attachTo?: string, fix?: FixTarget): Entry {
+function entryFor(tabId: string, attachTo?: string, fix?: FixTarget, home?: string): Entry {
   let entry = entries.get(tabId);
   if (entry) return entry;
   const term = new Terminal({
@@ -144,7 +146,7 @@ function entryFor(tabId: string, attachTo?: string, fix?: FixTarget): Entry {
   term.attachCustomKeyEventHandler((event) => !appShortcut(event));
   const element = document.createElement('div');
   element.className = 'terminal-surface';
-  entry = { tabId, terminalId: null, term, fit, element, state: 'idle', message: '', unseen: false, visible: false, opened: false, closed: false, attachTo, fix, command: fix?.command ?? '', exitCode: null };
+  entry = { tabId, terminalId: null, term, fit, element, state: 'idle', message: '', unseen: false, visible: false, opened: false, closed: false, attachTo, fix, home, command: fix?.command ?? '', exitCode: null };
   const current = entry;
   term.onData((data) => { if (current.terminalId && current.state === 'open') api()?.input(current.terminalId, data).catch(() => {}); });
   term.onResize(({ cols, rows }) => { if (current.terminalId && current.state === 'open') api()?.resize(current.terminalId, cols, rows).catch(() => {}); });
@@ -195,7 +197,7 @@ async function start(entry: Entry, sessionId: string) {
       if (entry.closed) { early.closed(terminalId); remember(endedTerminals, terminalId); terminals.close(terminalId).catch(() => {}); return; }
     } else if (entry.attachTo) {
       // A remote shell that kept running: its recent output first, then live output.
-      const attached = await terminals.attach(sessionId, entry.attachTo);
+      const attached = entry.home ? await homeTerminals(terminals).attachHome(entry.home, entry.attachTo) : await terminals.attach(sessionId, entry.attachTo);
       terminalId = attached.terminalId;
       if (entry.closed) { early.closed(terminalId); remember(endedTerminals, terminalId); terminals.close(terminalId).catch(() => {}); return; }
       entry.term.write(attached.data);
@@ -203,7 +205,10 @@ async function start(entry: Entry, sessionId: string) {
       const rows = Math.max(1, entry.term.rows);
       terminals.resize(terminalId, cols, rows).catch(() => {});
     } else {
-      terminalId = (await terminals.open(sessionId, Math.max(2, entry.term.cols), Math.max(1, entry.term.rows))).terminalId;
+      const cols = Math.max(2, entry.term.cols);
+      const rows = Math.max(1, entry.term.rows);
+      // E2: a host terminal is opened by host ID; main or the host's relay picks the home folder.
+      terminalId = (entry.home ? await homeTerminals(terminals).openHome(entry.home, cols, rows) : await terminals.open(sessionId, cols, rows)).terminalId;
       if (entry.closed) { early.closed(terminalId); remember(endedTerminals, terminalId); terminals.close(terminalId).catch(() => {}); return; }
     }
     entry.terminalId = terminalId;
@@ -215,6 +220,13 @@ async function start(entry: Entry, sessionId: string) {
     entry.message = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, '') : 'The terminal could not start.';
   }
   notify();
+}
+
+/** The bridge's host terminal methods (E2), or an error a tab can show. */
+function homeTerminals(terminals: RailyardTerminals) {
+  const { openHome, attachHome } = terminals;
+  if (!openHome || !attachHome) throw new Error(`Host terminals need a newer ${PRODUCT_NAME}.`);
+  return { openHome, attachHome };
 }
 
 /** True when closing the tab would stop a running program, so the user is asked first. */
@@ -278,22 +290,24 @@ type TerminalViewProps = {
   attachTo?: string;
   /** H5: an assisted host fix: runs its command on this computer, whatever the session. */
   fix?: FixTarget;
+  /** E2: a host terminal, by host ID ('local' for this computer), in the host's home folder. */
+  home?: string;
   /** Closes the tab (the Close button of a shell that exited with an error code). */
   onClose?: () => void;
 };
 
-export function TerminalView({ tabId, sessionId, title, visible, remote, ready, attachTo, fix, onClose }: TerminalViewProps) {
+export function TerminalView({ tabId, sessionId, title, visible, remote, ready, attachTo, fix, home, onClose }: TerminalViewProps) {
   useRegistry();
   const host = useRef<HTMLDivElement>(null);
   const available = Boolean(api());
   const existing = entries.get(tabId);
   // A closed tab never gets a terminal again, even if it draws once more before it goes.
   const finished = finishedTabs.has(tabId) && !existing;
-  const show = available && !finished && (ready || Boolean(fix) || existing !== undefined && existing.state !== 'idle');
+  const show = available && !finished && (ready || Boolean(fix) || Boolean(home) || existing !== undefined && existing.state !== 'idle');
 
   useLayoutEffect(() => {
     if (!show || !host.current) return;
-    const entry = entryFor(tabId, attachTo, fix);
+    const entry = entryFor(tabId, attachTo, fix, home);
     host.current.appendChild(entry.element);
     if (!entry.opened) {
       entry.term.open(entry.element);

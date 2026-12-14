@@ -1,6 +1,7 @@
 // Remote terminals in the relay daemon. Each terminal is a login shell in its session's folder,
 // owned by the session (not by a connection), so it keeps running while no client is connected
-// and while Railyard is closed. The last 256 KiB of its output is kept in memory only and
+// and while Railyard is closed. A host terminal (E2) is the same, in the relay's own home
+// folder, owned by the host's home (HOME_OWNER) instead of a session. The last 256 KiB of its output is kept in memory only and
 // replayed to a client that attaches, before live output. Several clients can be attached to
 // one terminal: all of them get its output and any of them can type into it.
 //
@@ -37,6 +38,11 @@ const RING_LIMIT = 256 * 1024;
 // so a replay rarely starts in the middle of an escape sequence.
 const RING_ALIGN = 4 * 1024;
 const MAX_TERMINALS = 32;
+// The owner of host terminals. Never a session ID: those start with a letter or digit.
+const HOME_OWNER = ':home';
+// How an owner is named in messages and lists: { sessionId } or { home: true }.
+const ownerFields = (owner) => owner === HOME_OWNER ? { home: true } : { sessionId: owner };
+const ownerText = (owner) => owner === HOME_OWNER ? 'the home folder' : `session ${owner}`;
 
 class RelayTerminals {
   /**
@@ -50,7 +56,8 @@ class RelayTerminals {
     this.onChange = onChange;
     this.log = log;
     this.ringLimit = ringLimit;
-    this.records = new Map(); // terminalId → { id, sessionId, ring: string[], ringSize, clients: Map<client, unacked>, createdAt, number }
+    // terminalId → { id, sessionId (the owner: a session ID or HOME_OWNER), ring: string[], ringSize, clients: Map<client, unacked>, createdAt, number }
+    this.records = new Map();
     this.counter = 0;
     // Output a shell printed (its first prompt) before open() had recorded the terminal.
     this.early = new Map();
@@ -61,7 +68,7 @@ class RelayTerminals {
     return this.records.size;
   }
 
-  /** Opens a shell in cwd for the session; the client that opened it is attached. */
+  /** Opens a shell in cwd for the owner (a session, or HOME_OWNER); the client that opened it is attached. */
   async open(client, sessionId, cwd, cols, rows) {
     if (this.records.size >= MAX_TERMINALS) throw new RequestError(`This host already has ${MAX_TERMINALS} terminals open. Close some first.`, 'too_many_terminals');
     const { terminalId } = await this.service.open({ owner: sessionId, cwd, cols, rows });
@@ -76,9 +83,9 @@ class RelayTerminals {
       // The shell already exited while starting.
       if (!this.service.terminals.has(terminalId)) this.ended(record, { exitCode: null, signal: null });
     });
-    this.log(`terminal opened for session ${sessionId} (${this.records.size} open)`);
+    this.log(`terminal opened for ${ownerText(sessionId)} (${this.records.size} open)`);
     this.onChange();
-    return { terminalId, sessionId, createdAt: record.createdAt };
+    return { terminalId, ...ownerFields(sessionId), createdAt: record.createdAt };
   }
 
   record(sessionId, terminalId) {
@@ -95,7 +102,7 @@ class RelayTerminals {
     const record = this.record(sessionId, terminalId);
     if (!record.clients.has(client)) record.clients.set(client, 0);
     this.settle(record);
-    return { terminalId, sessionId, createdAt: record.createdAt, data: record.ring.join('') };
+    return { terminalId, ...ownerFields(sessionId), createdAt: record.createdAt, data: record.ring.join('') };
   }
 
   detach(client, sessionId, terminalId) {
@@ -141,10 +148,10 @@ class RelayTerminals {
     return { closed: true };
   }
 
-  /** Open terminals, of one session or of all. Never their output. */
+  /** Open terminals, of one owner or of all. Never their output. */
   list(sessionId) {
     return [...this.records.values()].filter((record) => sessionId === undefined || record.sessionId === sessionId)
-      .map(({ id, sessionId: session, createdAt, number, clients }) => ({ terminalId: id, sessionId: session, createdAt, number, attached: clients.size }));
+      .map(({ id, sessionId: owner, createdAt, number, clients }) => ({ terminalId: id, ...ownerFields(owner), createdAt, number, attached: clients.size }));
   }
 
   // The PTY's unacknowledged output is that of the slowest attached client.
@@ -168,7 +175,7 @@ class RelayTerminals {
       this.remember(record, event.data);
       for (const [client, unacked] of record.clients) {
         record.clients.set(client, unacked + event.data.length);
-        this.send(client, { type: 'terminal', event: 'data', sessionId, terminalId: record.id, data: event.data });
+        this.send(client, { type: 'terminal', event: 'data', ...ownerFields(sessionId), terminalId: record.id, data: event.data });
       }
       this.settle(record);
     } else if (event.type === 'exit') {
@@ -201,11 +208,11 @@ class RelayTerminals {
     if (this.records.get(record.id) !== record) return;
     this.records.delete(record.id);
     for (const client of record.clients.keys()) {
-      this.send(client, { type: 'terminal', event: 'exit', sessionId: record.sessionId, terminalId: record.id, exitCode, signal });
+      this.send(client, { type: 'terminal', event: 'exit', ...ownerFields(record.sessionId), terminalId: record.id, exitCode, signal });
     }
     record.clients.clear();
     record.ring = [];
-    this.log(`terminal ended for session ${record.sessionId} (${this.records.size} open)`);
+    this.log(`terminal ended for ${ownerText(record.sessionId)} (${this.records.size} open)`);
     this.onChange();
   }
 
@@ -219,4 +226,4 @@ class RelayTerminals {
   }
 }
 
-module.exports = { RelayTerminals, relayTerminalBackend, terminalPlatform, RING_LIMIT, MAX_TERMINALS, HIGH_WATER };
+module.exports = { RelayTerminals, relayTerminalBackend, terminalPlatform, RING_LIMIT, MAX_TERMINALS, HIGH_WATER, HOME_OWNER };

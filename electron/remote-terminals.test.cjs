@@ -184,6 +184,45 @@ test('T6.3: the host panel lists a host\'s open terminals and closes one', async
   assert.deepEqual(await ipc['hosts:terminals'](HOST), { connected: false, terminals: [] });
 });
 
+test('E2: a host terminal opens in the host\'s home by host ID, survives its window, is listed and closed from the host page', async (t) => {
+  const { handlers, window, registry, remote, store, home } = await setup(t);
+  const one = window();
+  const first = await handlers['terminals:open-home'](one.owner, HOST, 80, 24);
+  const second = await handlers['terminals:open-home'](one.owner, HOST, 80, 24);
+  assert.notEqual(first.terminalId, second.terminalId);
+  await waitFor(() => one.text(first.terminalId).includes('$ '));
+  await handlers['terminals:input'](one.owner, first.terminalId, 'echo "at:$(pwd)"\r');
+  await waitFor(() => one.text(first.terminalId).includes(`at:${fs.realpathSync(home)}`));
+  // A session's requests never name a host terminal.
+  await assert.rejects(handlers['terminals:attach'](one.owner, 'remote-term', first.terminalId), /closed/u);
+  assert.deepEqual((await handlers['terminals:list'](one.owner, 'remote-term')).terminals, []);
+  // The host page's list has both, marked as host terminals.
+  const ipc = createLocalHandlers({ hosts: registry, store, chooseFolder: async () => null });
+  const listed = await ipc['hosts:terminals'](HOST);
+  assert.deepEqual(listed.terminals.map((entry) => [entry.terminalId, entry.home, entry.sessionId]), [[first.terminalId, true, null], [second.terminalId, true, null]]);
+  assert.deepEqual(await ipc['hosts:close-terminal'](HOST, second.terminalId), { closed: true });
+  await waitFor(() => one.seen(second.terminalId).some((event) => event.type === 'exit'));
+  // The window goes away: the shell keeps running, and a new window gets it back by host ID.
+  await handlers['terminals:input'](one.owner, first.terminalId, 'echo "still"-here\r');
+  await waitFor(() => one.text(first.terminalId).includes('still-here\r\n'));
+  remote.closeOwner(one.owner);
+  const two = window();
+  const running = await handlers['terminals:list-home'](two.owner, HOST);
+  assert.deepEqual(running.terminals.map((entry) => entry.terminalId), [first.terminalId]);
+  const attached = await handlers['terminals:attach-home'](two.owner, HOST, first.terminalId);
+  assert.match(attached.data, /still-here/u);
+  // While shown, the host stays connected; output and exit reach the window.
+  assert.equal(registry.wanted(registry.remote(HOST)), true);
+  await handlers['terminals:input'](two.owner, first.terminalId, 'exit\r');
+  await waitFor(() => two.seen(first.terminalId).some((event) => event.type === 'exit'));
+  assert.deepEqual((await handlers['terminals:list-home'](two.owner, HOST)).terminals, []);
+  // An older relay without host terminals gets a clear message.
+  const host = registry.remote(HOST);
+  host.ssh.hello = { ...host.ssh.hello, features: host.ssh.hello.features.filter((feature) => feature !== 'home_terminals') };
+  await assert.rejects(handlers['terminals:open-home'](two.owner, HOST, 80, 24), /older version without host terminals/u);
+  await assert.rejects(handlers['terminals:open-home'](two.owner, '55555555-5555-4555-8555-555555555555', 80, 24), /not in .*host list/u);
+});
+
 test('T6.4: git:* for a remote session runs on the host; AI messages come from Pi there', async (t) => {
   const { registry, store, home, userData } = await setup(t, { RAILYARD_FAKE_COMMIT_DELAY_MS: '20' });
   const localServer = registry.local.server;

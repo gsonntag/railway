@@ -186,6 +186,30 @@ async function checkTerminals(page, folder) {
   return [shell, child];
 }
 
+// E2: terminals on This computer's page, by host ID, in the home folder main resolves (the
+// launch's HOME), never a session's folder. Several at once; returns their shells' PIDs, which
+// must not outlive Railyard.
+async function checkHostTerminals(page, homeFolder) {
+  await page.getByRole('region', { name: 'Hosts' }).getByRole('button', { name: /^This computer/u }).click();
+  const area = page.getByRole('group', { name: 'Terminals on This computer' });
+  await area.getByRole('button', { name: 'New terminal on This computer' }).click();
+  await expect(area.getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(() => screen(page)).toContain('$');
+  assert.equal((await run(page, 'pwd')).replace(/\n/gu, ''), homeFolder);
+  const first = Number(await run(page, 'echo $$'));
+  await page.keyboard.press('Control+j');
+  await expect(area.getByRole('tab', { name: 'Terminal 2' })).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(() => screen(page)).toContain('$');
+  assert.equal((await run(page, 'pwd')).replace(/\n/gu, ''), homeFolder);
+  const second = Number(await run(page, 'echo $$'));
+  assert.ok(first > 1 && second > 1 && first !== second);
+  await page.getByRole('button', { name: 'Close Terminal 2' }).click();
+  await expect(area.getByRole('tab', { name: 'Terminal 2' })).toHaveCount(0);
+  assert.ok(await ended(second), 'closing the tab ended its shell');
+  await expect(area.getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true');
+  return [first];
+}
+
 // Side panel T4: a temporary repository (feature branch, bare origin) changed by a Pi turn.
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: { PATH: process.env.PATH, ...gitEnv, GIT_TERMINAL_PROMPT: '0' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 async function makeRepository() {
@@ -287,7 +311,7 @@ try {
 
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
   assert.deepEqual(bridgeKeys, ['archiveSession', 'checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'renameSession', 'startSession', 'stopSession', 'terminals', 'thinkingLevels', 'unarchiveSession']);
-  assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.terminals).sort()), ['ack', 'attach', 'busy', 'close', 'input', 'list', 'onEvent', 'open', 'resize']);
+  assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.terminals).sort()), ['ack', 'attach', 'attachHome', 'busy', 'close', 'input', 'list', 'listHome', 'onEvent', 'open', 'openHome', 'resize']);
   assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.git).sort()), ['branches', 'cancelCommitMessage', 'commit', 'commitMessage', 'diff', 'push', 'status']);
   const resources = await page.evaluate(() => ({
     scripts: [...document.querySelectorAll('script[src]')].map((script) => script.src),
@@ -545,6 +569,7 @@ try {
   await checkDiff(relaunched, (folder) => app.evaluate(({ dialog }, selectedFolder) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [selectedFolder] });
   }, folder));
+  shells.push(...await checkHostTerminals(relaunched, await realpath(home)));
   await quit();
   // Criterion 4: quitting ends every shell and everything started in them.
   for (const pid of shells) assert.ok(await ended(pid), `process ${pid} ended when Railyard quit`);
@@ -706,7 +731,7 @@ try {
   assert.equal((await entryFor(first.id)).title, 'Renamed in the row');
   assert.deepEqual(await piNames(first.id), [...firstNames, 'Renamed in the row'], 'Pi got the name when it started again, once');
   await quit();
-  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, exit closes the tab, no shell left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), drafts (D: one draft for three ⌘/Ctrl+N, never saved, none after a relaunch; an old cached entry with no turns is not listed), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged), and renaming by hand (J: header and row with the keyboard, Esc and an empty name keep the old one, Pi's session file gets the name now or when Pi next starts, the name survives a relaunch and a new message).`);
+  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, exit closes the tab, no shell left after quit), terminals on This computer's page (E2: by host ID in the home folder, two at once, none left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), drafts (D: one draft for three ⌘/Ctrl+N, never saved, none after a relaunch; an old cached entry with no turns is not listed), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged), and renaming by hand (J: header and row with the keyboard, Esc and an empty name keep the old one, Pi's session file gets the name now or when Pi next starts, the name survives a relaunch and a new message).`);
 } finally {
   try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
 }

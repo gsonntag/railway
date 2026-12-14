@@ -3,6 +3,11 @@
 // windows (owners) attached to the terminal. A terminal outlives its windows and Railyard: when
 // the last window lets go it is only detached, and it can be attached again later, getting its
 // recent output first. Terminal data is never logged or written anywhere.
+//
+// A terminal belongs to a session (in its folder), or (E2) to its host's home: a host terminal,
+// opened from the host's page by host ID, in the folder the relay there resolves as its home.
+// Requests and messages name that owner as { sessionId } or { home: true }; a terminal is never
+// reached through another owner.
 // No Electron imports, so Node can test this directly.
 const { TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, splitsPair } = require('../relay/protocol.cjs');
 const { checkTerminalList } = require('./hosts.cjs');
@@ -16,7 +21,7 @@ class RemoteTerminals {
   constructor({ hosts, emit }) {
     this.hosts = hosts;
     this.emit = emit;
-    // terminalId → { id, hostId, host, sessionId, owners: Map<owner, unacked>, outstanding }
+    // terminalId → { id, hostId, host, sessionId (null for a host terminal), owners: Map<owner, unacked>, outstanding }
     this.terminals = new Map();
     // Output that arrived just before the reply to open or attach was handled: kept briefly so
     // the shell's first prompt is not lost. terminalId → { hostId, events, size, timer }
@@ -49,6 +54,16 @@ class RemoteTerminals {
   async open(owner, sessionId, cols, rows) {
     const host = this.hosts.panelHost(sessionId);
     const result = await this.hosts.panelRequest(sessionId, 'terminal_open', { sessionId, cols, rows });
+    return this.opened(owner, host, sessionId, result);
+  }
+
+  /** E2: opens a host terminal, in the home folder the host's relay resolves. */
+  async openHome(owner, hostId, cols, rows) {
+    const { host, result } = await this.hosts.homeRequest(hostId, 'terminal_open', { cols, rows });
+    return this.opened(owner, host, null, result);
+  }
+
+  opened(owner, host, sessionId, result) {
     const terminalId = checkTerminalId(result?.terminalId);
     const record = this.track(host, sessionId, terminalId);
     record.owners.set(owner, 0);
@@ -62,6 +77,18 @@ class RemoteTerminals {
     const existing = this.terminals.get(terminalId);
     if (this.ended.has(terminalId) || existing && existing.sessionId !== sessionId) throw new Error('This terminal has closed.');
     const result = await this.hosts.panelRequest(sessionId, 'terminal_attach', { sessionId, terminalId });
+    return this.attached(owner, host, sessionId, terminalId, result);
+  }
+
+  /** E2: attaches a window to a host terminal still running on the host. */
+  async attachHome(owner, hostId, terminalId) {
+    const existing = this.terminals.get(terminalId);
+    if (this.ended.has(terminalId) || existing && (existing.sessionId !== null || existing.hostId !== hostId)) throw new Error('This terminal has closed.');
+    const { host, result } = await this.hosts.homeRequest(hostId, 'terminal_attach', { terminalId });
+    return this.attached(owner, host, null, terminalId, result);
+  }
+
+  attached(owner, host, sessionId, terminalId, result) {
     const ended = this.ended.get(terminalId);
     if (ended) {
       // It exited while the attach was on its way: nothing is tracked for it, and the window
@@ -77,6 +104,12 @@ class RemoteTerminals {
     return { terminalId, data: typeof result?.data === 'string' ? result.data : '' };
   }
 
+  /** E2: the host terminals running on a host, for the host page's tabs after a relaunch. */
+  async listHome(hostId) {
+    const { result } = await this.hosts.homeRequest(hostId, 'terminal_list', {});
+    return { terminals: checkTerminalList(result).filter((entry) => entry.home && !this.ended.has(entry.terminalId)).map(({ terminalId, createdAt, number }) => ({ terminalId, createdAt, number })) };
+  }
+
   /** The session's terminals running on its host, for tabs to come back after a relaunch. */
   async list(sessionId) {
     const result = await this.hosts.panelRequest(sessionId, 'terminal_list', { sessionId });
@@ -89,19 +122,19 @@ class RemoteTerminals {
     for (let start = 0; start < data.length;) {
       let end = Math.min(data.length, start + MAX_TERMINAL_INPUT);
       if (splitsPair(data, end)) end -= 1;
-      await this.request(record, 'terminal_input', { sessionId: record.sessionId, terminalId, data: data.slice(start, end) });
+      await this.request(record, 'terminal_input', { ...ownerOf(record), terminalId, data: data.slice(start, end) });
       start = end;
     }
   }
 
   async resize(owner, terminalId, cols, rows) {
     const record = this.owned(owner, terminalId);
-    await this.request(record, 'terminal_resize', { sessionId: record.sessionId, terminalId, cols, rows });
+    await this.request(record, 'terminal_resize', { ...ownerOf(record), terminalId, cols, rows });
   }
 
   async busy(owner, terminalId) {
     const record = this.owned(owner, terminalId);
-    const result = await this.request(record, 'terminal_busy', { sessionId: record.sessionId, terminalId });
+    const result = await this.request(record, 'terminal_busy', { ...ownerOf(record), terminalId });
     return result?.busy === true;
   }
 
@@ -110,7 +143,7 @@ class RemoteTerminals {
     if (!record || !record.owners.has(owner)) return { closed: false };
     this.terminals.delete(terminalId);
     this.markEnded(terminalId, { exitCode: null, signal: 'SIGHUP' });
-    await this.request(record, 'terminal_close', { sessionId: record.sessionId, terminalId }).catch(() => {});
+    await this.request(record, 'terminal_close', { ...ownerOf(record), terminalId }).catch(() => {});
     this.hosts.scheduleIdle(record.host);
     return { closed: true };
   }
@@ -129,7 +162,7 @@ class RemoteTerminals {
       if (!record.owners.delete(owner)) continue;
       if (record.owners.size) { this.settle(record); continue; }
       this.terminals.delete(terminalId);
-      this.request(record, 'terminal_detach', { sessionId: record.sessionId, terminalId }).catch(() => {});
+      this.request(record, 'terminal_detach', { ...ownerOf(record), terminalId }).catch(() => {});
       this.hosts.scheduleIdle(record.host);
     }
   }
@@ -171,9 +204,10 @@ class RemoteTerminals {
 
   onTerminal(host, message) {
     const record = this.terminals.get(message.terminalId);
+    const sessionId = messageOwner(message);
     // A host's exit counts only for its own terminals.
-    if (message.event === 'exit' && (!record || record.hostId === host.id && record.sessionId === message.sessionId)) this.markEnded(message.terminalId, message);
-    if (!record || record.hostId !== host.id || record.sessionId !== message.sessionId) {
+    if (message.event === 'exit' && (!record || record.hostId === host.id && record.sessionId === sessionId)) this.markEnded(message.terminalId, message);
+    if (!record || record.hostId !== host.id || record.sessionId !== sessionId) {
       // Output for a terminal no window shows here: acknowledge it so the relay never waits,
       // and keep it a moment in case its open or attach reply is about to be handled.
       if (message.event === 'data' && host.connected) host.request('terminal_ack', { terminalId: message.terminalId, count: message.data.length }).catch(() => {});
@@ -198,7 +232,7 @@ class RemoteTerminals {
     let entry = this.early.get(message.terminalId);
     if (!entry) {
       if (this.early.size >= 64) return;
-      entry = { hostId: host.id, sessionId: message.sessionId, events: [], size: 0, timer: setTimeout(() => this.early.delete(message.terminalId), 5_000) };
+      entry = { hostId: host.id, sessionId: messageOwner(message), events: [], size: 0, timer: setTimeout(() => this.early.delete(message.terminalId), 5_000) };
       entry.timer.unref?.();
       this.early.set(message.terminalId, entry);
     }
@@ -229,7 +263,7 @@ class RemoteTerminals {
     for (const [terminalId, record] of this.terminals) {
       if (record.hostId !== host.id) continue;
       record.host = host;
-      this.hosts.hostRequest(host, 'terminal_attach', { sessionId: record.sessionId, terminalId }).then((result) => {
+      this.hosts.hostRequest(host, 'terminal_attach', { ...ownerOf(record), terminalId }).then((result) => {
         if (this.terminals.get(terminalId) !== record) return;
         record.outstanding = 0;
         for (const owner of record.owners.keys()) {
@@ -273,6 +307,11 @@ function remoteError(error, fallback) {
   if (error instanceof RelayError) return new Error('The connection to the host was lost. Reconnect, then retry.');
   return new Error(fallback);
 }
+
+// The owner a request names: the record's session, or the host's home (E2).
+const ownerOf = (record) => record.sessionId === null ? { home: true } : { sessionId: record.sessionId };
+// A relay message's owner as records keep it: its session ID, or null for a host terminal.
+const messageOwner = (message) => message.home === true ? null : message.sessionId;
 
 function checkTerminalId(value) {
   if (typeof value !== 'string' || !TERMINAL_ID_PATTERN.test(value)) throw new Error('The host sent an invalid terminal.');

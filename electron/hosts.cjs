@@ -855,6 +855,17 @@ class HostRegistry {
     return host.request(type, params, timeout);
   }
 
+  // E2: a host terminal's request, for a host the window names by ID. Its relay must offer
+  // host terminals; the folder is the relay's own home, never one from here.
+  async homeRequest(hostId, type, params, timeout) {
+    const host = this.remote(hostId);
+    if (!host.connected && host.connecting) await host.connecting.catch(() => {});
+    if (host.connected && !hasFeature(host, 'home_terminals') && hasFeature(host, 'terminals')) {
+      throw new HostError(`The relay running on ${host.record.label} is an older version without host terminals. It updates itself once nothing is running there: let Pi finish and close its terminals, then disconnect and reconnect ${host.record.label}.`, 'relay_outdated');
+    }
+    return { host, result: await this.hostRequest(host, type, { ...params, home: true }, timeout) };
+  }
+
   panelRequest(sessionId, type, params, timeout) {
     const host = this.panelHost(sessionId);
     if (!host) throw new Error('This session runs on this computer.');
@@ -873,7 +884,7 @@ class HostRegistry {
     const host = this.remote(hostId);
     const entry = (await this.listTerminals(hostId)).terminals.find((terminal) => terminal.terminalId === terminalId);
     if (!entry) return { closed: false };
-    await this.hostRequest(host, 'terminal_close', { sessionId: entry.sessionId, terminalId });
+    await this.hostRequest(host, 'terminal_close', { ...(entry.home ? { home: true } : { sessionId: entry.sessionId }), terminalId });
     return { closed: true };
   }
 
@@ -1069,13 +1080,15 @@ class HostRegistry {
 }
 
 const isTurnId = (value) => typeof value === 'string' && ID_PATTERN.test(value);
-// A host's terminal list, checked and copied field by field: the host is not trusted.
+// A host's terminal list, checked and copied field by field: the host is not trusted. A host
+// terminal (E2) has home: true and sessionId null.
 function checkTerminalList(value) {
   if (!isObject(value) || !Array.isArray(value.terminals) || value.terminals.length > 1_000) throw new HostError('The host sent an invalid terminal list.', 'invalid_response');
   return value.terminals.map((entry) => {
-    if (!isObject(entry) || typeof entry.terminalId !== 'string' || !TERMINAL_ID_PATTERN.test(entry.terminalId) || !isTurnId(entry.sessionId)) throw new HostError('The host sent an invalid terminal list.', 'invalid_response');
+    const home = isObject(entry) && entry.home === true && entry.sessionId === undefined;
+    if (!isObject(entry) || typeof entry.terminalId !== 'string' || !TERMINAL_ID_PATTERN.test(entry.terminalId) || !home && !isTurnId(entry.sessionId)) throw new HostError('The host sent an invalid terminal list.', 'invalid_response');
     return {
-      terminalId: entry.terminalId, sessionId: entry.sessionId,
+      terminalId: entry.terminalId, sessionId: home ? null : entry.sessionId, ...(home ? { home: true } : {}),
       createdAt: typeof entry.createdAt === 'string' && entry.createdAt.length <= 40 ? entry.createdAt : null,
       number: Number.isSafeInteger(entry.number) && entry.number > 0 ? entry.number : null,
       attached: Number.isSafeInteger(entry.attached) && entry.attached >= 0 ? entry.attached : 0,

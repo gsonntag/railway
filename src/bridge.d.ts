@@ -214,13 +214,22 @@ declare global {
 
   /** A terminal still running on a remote session's host. */
   interface RemoteTerminalInfo { terminalId: string; createdAt: string | null; number: number | null }
-  interface HostTerminalInfo extends RemoteTerminalInfo { sessionId: string; attached: number }
+  /** A terminal open on a host: a session's (sessionId), or a host terminal (home, E2). */
+  interface HostTerminalInfo extends RemoteTerminalInfo { sessionId: string | null; home?: true; attached: number }
 
   /** Terminals, local or on a remote session's host. None takes a path. */
   interface RailyardTerminals {
     /** Starts the login shell in the session's project folder (on its host for a remote
      *  session), which main or the relay looks up. */
     open(sessionId: string, cols: number, rows: number): Promise<{ terminalId: string }>;
+    /** E2: starts the login shell in a host's home folder: 'local' for this computer (main's
+     *  home folder), or a remote host's ID (the home folder of the relay there). Optional so a
+     *  window without it still works. */
+    openHome?(hostId: string, cols: number, rows: number): Promise<{ terminalId: string }>;
+    /** E2: a remote host's terminals still running there (none for 'local'). */
+    listHome?(hostId: string): Promise<{ terminals: RemoteTerminalInfo[] }>;
+    /** E2: attaches to a host terminal still running on its host; its recent output first. */
+    attachHome?(hostId: string, terminalId: string): Promise<{ terminalId: string; data: string }>;
     /** A remote session's terminals still running on its host; none for a local session. */
     list(sessionId: string): Promise<{ terminals: RemoteTerminalInfo[] }>;
     /** Attaches to a remote terminal: its recent output (up to 256 KiB) comes back first. */

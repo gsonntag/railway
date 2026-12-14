@@ -39,9 +39,13 @@ const api = Object.freeze({
     terminals: (hostId) => ipcRenderer.invoke('hosts:terminals', hostId),
     closeTerminal: (hostId, terminalId) => ipcRenderer.invoke('hosts:close-terminal', hostId, terminalId),
   }),
-  // Terminals are opened by session ID; main finds the folder. Nothing here takes a path.
+  // Terminals are opened by session ID, or by host ID in the host's home folder (E2); main or
+  // the host's relay finds the folder. Nothing here takes a path.
   terminals: Object.freeze({
     open: (sessionId, cols, rows) => ipcRenderer.invoke('terminals:open', sessionId, cols, rows),
+    openHome: (hostId, cols, rows) => ipcRenderer.invoke('terminals:open-home', hostId, cols, rows),
+    listHome: (hostId) => ipcRenderer.invoke('terminals:list-home', hostId),
+    attachHome: (hostId, terminalId) => ipcRenderer.invoke('terminals:attach-home', hostId, terminalId),
     // A remote session's terminals keep running on its host: list them, and attach to one.
     list: (sessionId) => ipcRenderer.invoke('terminals:list', sessionId),
     attach: (sessionId, terminalId) => ipcRenderer.invoke('terminals:attach', sessionId, terminalId),

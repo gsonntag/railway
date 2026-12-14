@@ -52,6 +52,39 @@ test('open finds the folder from the session ID, and refuses when there is none'
   assert.equal(calls.length, 2);
 });
 
+test('E2: a terminal by host ID opens in the home folder that main knows, never a folder from the window', async (t) => {
+  const { root, calls } = setup(t);
+  const remoteCalls = [];
+  const remote = {
+    isRemoteSession: () => false, has: () => false,
+    openHome: async (...args) => { remoteCalls.push(['openHome', ...args]); return { terminalId: ID }; },
+    listHome: async (...args) => { remoteCalls.push(['listHome', ...args]); return { terminals: [] }; },
+    attachHome: async (...args) => { remoteCalls.push(['attachHome', ...args]); return { terminalId: ID, data: '' }; },
+  };
+  const handlers = createTerminalHandlers({ terminals: { open: async (options) => { calls.push(['open', options]); return { terminalId: ID }; } }, remote, home: root });
+  const owner = {};
+  // This computer: main's own home folder. Extra arguments (a folder, say) are ignored.
+  assert.deepEqual(await handlers['terminals:open-home'](owner, 'local', 80, 24, '/etc'), { terminalId: ID });
+  assert.deepEqual(calls, [['open', { owner, cwd: root, cols: 80, rows: 24 }]]);
+  assert.deepEqual(await handlers['terminals:list-home'](owner, 'local'), { terminals: [] });
+  await assert.rejects(handlers['terminals:attach-home'](owner, 'local', ID), /closed/u);
+  // A remote host: the relay there picks its own home folder.
+  const HOST = '44444444-4444-4444-8444-444444444444';
+  await handlers['terminals:open-home'](owner, HOST, 90, 30);
+  await handlers['terminals:list-home'](owner, HOST);
+  await handlers['terminals:attach-home'](owner, HOST, ID);
+  assert.deepEqual(remoteCalls, [['openHome', owner, HOST, 90, 30], ['listHome', HOST], ['attachHome', owner, HOST, ID]]);
+  // Only 'local' or a host ID; sizes and terminal IDs are checked.
+  for (const bad of ['../etc', '/home/me', '', null, 7, { id: HOST }, 'LOCAL', `${HOST}x`]) {
+    await assert.rejects(handlers['terminals:open-home'](owner, bad, 80, 24), /Invalid host/u);
+    await assert.rejects(handlers['terminals:list-home'](owner, bad), /Invalid host/u);
+  }
+  await assert.rejects(handlers['terminals:open-home'](owner, 'local', 0, 24), /size/u);
+  await assert.rejects(handlers['terminals:attach-home'](owner, HOST, '../x'), /Invalid terminal/u);
+  assert.equal(calls.length, 1);
+  assert.equal(remoteCalls.length, 3);
+});
+
 test('every other handler validates its terminal ID and values', async (t) => {
   const { calls, handlers } = setup(t);
   const owner = {};

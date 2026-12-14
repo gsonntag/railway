@@ -286,13 +286,13 @@ test('T6: a remote session gets its running terminals back with recent output, o
   await expect(page.getByRole('tab', { name: /^Terminal/u })).toHaveCount(2);
   expect((await fake(page)).attached.length).toBe(1);
 
-  // The host panel lists the host's open terminals, each with a close button.
+  // The host's page lists its sessions' open terminals, each with a close button.
   await page.getByRole('region', { name: 'Hosts' }).getByRole('button', { name: /Dev box/u }).click();
   const list = page.getByRole('group', { name: 'Terminals open on Dev box' });
   await expect(list).toContainText('Terminal 1 · Remote project');
   await list.getByRole('button', { name: 'Close Terminal 1 in Remote project' }).click();
   await expect.poll(async () => (await fake(page)).hostClosed).toEqual([REMOTE_TERMINAL]);
-  await expect(list).toContainText('No terminals are open on Dev box.');
+  await expect(list).toContainText('No session terminals are open on Dev box.');
 });
 
 test('C2: a terminal that exited never starts or attaches again, even when a stale list still names it', async ({ page }) => {

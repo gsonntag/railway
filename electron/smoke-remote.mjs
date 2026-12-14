@@ -475,7 +475,7 @@ try {
   await expect(confirmClose).toBeVisible();
   await confirmClose.getByRole('button', { name: 'Close terminal' }).click();
   await hostRow(page).click();
-  await expect(hostTerminals).toContainText('No terminals are open on Remote one.', { timeout: 15_000 });
+  await expect(hostTerminals).toContainText('No session terminals are open on Remote one.', { timeout: 15_000 });
   await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
 
   // C1 and C2: a terminal that survives a relaunch and is reattached, then exits: its tab
@@ -954,7 +954,80 @@ try {
   }
   await quit();
 
-  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, a reattached terminal that exits closing its tab with no shell started again (C1, C2), the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6), and archiving remote sessions (A1: an archived session last seen working doesn't reconnect its host at launch and unarchiving does; archiving closes its terminals on the host and the relay then shuts down when idle; the relay's log and the cached transcript unchanged), and renaming a remote session by hand (J: from its row with the keyboard; the relay's meta and event log get it, never relay.log; a second client catches up on it, and its rename shows here live).`);
+  // E2: host terminals. On Remote one's page, a terminal opened by host ID starts in the host's
+  // home folder (the relay there picks it). Clone the bare repository there, then start a
+  // session in the clone with "New session on Remote one" and the folder chooser. Two terminals
+  // at once; the first keeps running on the host when Railyard quits, keeps the relay alive,
+  // and comes back on the page after a relaunch.
+  page = await launch();
+  await hostRow(page).click();
+  // A function: `page` is a new window after each relaunch.
+  const hostTerms = () => page.getByRole('group', { name: 'Terminals on Remote one' });
+  // Connect from the page, unless the host is already connected or connecting by itself.
+  const connectHost = async () => {
+    const connected = hostRow(page).getByRole('img', { name: 'Connected', exact: true });
+    await expect.poll(async () => {
+      if (await connected.count()) return true;
+      const connect = hostPage(page).getByRole('button', { name: 'Connect', exact: true });
+      if (await connect.count()) await connect.click().catch(() => {});
+      return false;
+    }, { timeout: 20_000 }).toBe(true);
+  };
+  await connectHost();
+  await hostTerms().getByRole('button', { name: 'New terminal on Remote one' }).click();
+  await expect(hostTerms().getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(() => screen(page), { timeout: 20_000 }).toContain('$');
+  assert.equal((await run(page, 'pwd')).replace(/\n/gu, ''), hostHome);
+  assert.equal(await run(page, `git clone -q '${hostOrigin}' proj && echo cloned`, 30_000), 'cloned');
+  const homeShell = Number(await run(page, 'echo $$'));
+  assert.ok(alive(homeShell), 'the shell runs on the (fake) host');
+  await page.keyboard.type('echo "E2-kept-$((6*7))"');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => screen(page)).toContain('E2-kept-42');
+  // A second one, also in the home folder; closing its tab ends it on the host.
+  await page.keyboard.press('Control+j');
+  await expect(hostTerms().getByRole('tab', { name: 'Terminal 2' })).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(() => screen(page), { timeout: 20_000 }).toContain('$');
+  assert.equal((await run(page, 'pwd')).replace(/\n/gu, ''), hostHome);
+  const secondShell = Number(await run(page, 'echo $$'));
+  await hostTerms().getByRole('button', { name: 'Close Terminal 2' }).click();
+  await expect(hostTerms().getByRole('tab', { name: 'Terminal 2' })).toHaveCount(0);
+  await expect.poll(() => alive(secondShell), { timeout: 10_000 }).toBe(false);
+  // New session on Remote one: the draft with the host chosen; the folder chooser finds the clone.
+  await hostPage(page).getByRole('button', { name: 'New session on Remote one' }).click();
+  await expect(page.getByLabel('Host', { exact: true })).toHaveValue(remoteOne.id);
+  await page.getByRole('button', { name: 'Choose remote folder' }).click();
+  const projChooser = page.getByRole('dialog', { name: 'Choose a folder on Remote one' });
+  await projChooser.getByRole('button', { name: 'proj', exact: true }).click();
+  await expect(projChooser.getByRole('textbox', { name: 'Remote folder path' })).toHaveValue(join(hostHome, 'proj'));
+  await projChooser.getByRole('button', { name: 'Use this folder' }).click();
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Hello in the clone');
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Fake Pi completed: Hello in the clone (turn 1)')).toBeVisible({ timeout: 20_000 });
+  const cloneEntry = JSON.parse(await readFile(join(profile, 'sessions', 'index.json'), 'utf8')).sessions.find((entry) => entry.title === 'Hello in the clone');
+  assert.equal(cloneEntry.cwd, join(hostHome, 'proj'));
+  await quit();
+  // The host terminal outlives Railyard and keeps the relay running.
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.ok(alive(homeShell), 'the host terminal kept running after quit');
+  page = await launch();
+  await hostRow(page).click();
+  await connectHost();
+  await expect(hostTerms().getByRole('tab', { name: 'Terminal 1' })).toHaveAttribute('aria-selected', 'true', { timeout: 20_000 });
+  await expect.poll(() => screen(page), { timeout: 20_000 }).toContain('E2-kept-42');
+  await hostTerms().locator('.side-panel-content:not([hidden]) .xterm').click();
+  assert.equal(Number(await run(page, 'echo $$')), homeShell, 'the same shell, reattached');
+  assert.equal((await run(page, 'pwd')).replace(/\n/gu, ''), hostHome);
+  await expect(hostPage(page).getByRole('list', { name: 'Sessions on Remote one' })).toContainText('Hello in the clone');
+  await hostTerms().getByRole('button', { name: 'Close Terminal 1' }).click();
+  await expect(hostTerms().getByRole('tab')).toHaveCount(0);
+  await expect.poll(() => alive(homeShell), { timeout: 10_000 }).toBe(false);
+  const homeLog = await readFile(join(relayDir, 'relay.log'), 'utf8');
+  assert.match(homeLog, /terminal opened for the home folder/u);
+  assert.ok(!homeLog.includes('E2-kept'), 'relay.log has no terminal output');
+  await quit();
+
+  console.log(`Packaged Railyard remote hosts passed on ${platform}: add host and install relay, remote folder chooser, streamed remote reply, stop, quit mid-turn and catch up with no connection at launch, unreachable host with Retry, 850×560 layout, and per-host auto-reconnect, copying a Pi setup to and from a host (S4 1 to 5), and the side panel on a host (T6: a terminal in the session folder that survives quit and comes back still counting, the host panel's terminal list, a reattached terminal that exits closing its tab with no shell started again (C1, C2), the Diff tab with commit and push using the host's git, and nothing of it in relay.log, the event log or the cache), and Pi's own error for a failed remote turn (H0: under the turn and in the banner, also from the cache after a relaunch, never in relay.log or the console), and a host without Node.js getting Railyard's Node.js uploaded from this computer (H2), and a host without Pi getting Railyard's Pi (H3), and the one-click host key and linger fixes (H4), and ssh-copy-id in a terminal tab for a refused key, after which the host connects (H5), and Pi's environment with Reload environment, Test Pi and Remove Railyard from this host (H6), and archiving remote sessions (A1: an archived session last seen working doesn't reconnect its host at launch and unarchiving does; archiving closes its terminals on the host and the relay then shuts down when idle; the relay's log and the cached transcript unchanged), and renaming a remote session by hand (J: from its row with the keyboard; the relay's meta and event log get it, never relay.log; a second client catches up on it, and its rename shows here live), and host terminals (E2: from the host's page, in the host's home folder; git clone there, then New session on the host in the clone with a reply; two at once; one survives quit and is reattached after a relaunch).`);
 } finally {
   const child = app?.process();
   try {

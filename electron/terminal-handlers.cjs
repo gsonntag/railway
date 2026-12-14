@@ -4,7 +4,13 @@
 // remote host the relay there runs the shell in the session's recorded folder
 // (electron/remote-terminals.cjs); such a terminal outlives the window, which can attach to it
 // again (terminals:list, terminals:attach).
+//
+// E2: a host's page opens terminals by host ID instead (terminals:open-home, list-home,
+// attach-home). Their folder is always the host's home: this computer's (os.homedir(), from
+// main) for 'local', or the one the relay on a remote host resolves as its own. The window never
+// sends a folder. Typing, resizing and closing then go by terminal ID, as for any terminal.
 // No Electron imports, so Node can test these directly.
+const os = require('node:os');
 const { assertWorkspaceFrame } = require('./bridge-guard.cjs');
 const { createFolderLookup } = require('./session-folder.cjs');
 const { TERMINAL_ID } = require('../runner/terminal.cjs');
@@ -12,6 +18,7 @@ const { validateSessionId } = require('./session-store.cjs');
 const { remoteError } = require('./remote-terminals.cjs');
 const { RelayError } = require('../relay/client.cjs');
 const { HostError } = require('./ssh-host.cjs');
+const { validateHostId, LOCAL } = require('./hosts.cjs');
 
 const MAX_INPUT = 1024 * 1024;
 const MAX_ACK = 64 * 1024 * 1024;
@@ -31,9 +38,10 @@ function size(value) {
  * @param {import('../runner/terminal.cjs').TerminalService} options.terminals
  * @param {{ get(id: string): any }} [options.store] the session cache
  * @param {{ sessions?: Map<string, { cwd?: string }> }} [options.server] the local Pi runner
- * @param {import('./remote-terminals.cjs').RemoteTerminals} [options.remote] remote sessions' terminals
+ * @param {import('./remote-terminals.cjs').RemoteTerminals} [options.remote] remote sessions' and hosts' terminals
+ * @param {string} [options.home] this computer's home folder, for its host terminals
  */
-function createTerminalHandlers({ terminals, store, server, remote }) {
+function createTerminalHandlers({ terminals, store, server, remote, home = os.homedir() }) {
   const sessionFolder = createFolderLookup({
     store,
     server,
@@ -42,6 +50,11 @@ function createTerminalHandlers({ terminals, store, server, remote }) {
   const remoteSession = (sessionId) => {
     validateSessionId(sessionId);
     return Boolean(remote?.isRemoteSession(sessionId));
+  };
+  // E2: 'local' for this computer, or a remote host's ID.
+  const hostTarget = (hostId) => {
+    if (hostId === LOCAL) return LOCAL;
+    try { return validateHostId(hostId); } catch { throw new Error('Invalid host.'); }
   };
   // A remote terminal's ID is known here once a window opened or attached it.
   const isRemote = (id) => Boolean(remote?.has(id));
@@ -53,6 +66,27 @@ function createTerminalHandlers({ terminals, store, server, remote }) {
       if (remoteSession(sessionId)) return remote.open(owner, sessionId, columns, lines);
       const cwd = await sessionFolder(sessionId);
       return terminals.open({ owner, cwd, cols: columns, rows: lines });
+    },
+    // E2: a host terminal, in the host's home folder.
+    'terminals:open-home': async (owner, hostId, cols, rows) => {
+      const host = hostTarget(hostId);
+      const columns = size(cols);
+      const lines = size(rows);
+      if (host === LOCAL) return terminals.open({ owner, cwd: home, cols: columns, rows: lines });
+      if (!remote) throw new Error('Terminals on remote hosts are not available in this window.');
+      return remote.openHome(owner, host, columns, lines);
+    },
+    // A remote host's terminals still running there; this computer's end with the window.
+    'terminals:list-home': async (owner, hostId) => {
+      const host = hostTarget(hostId);
+      if (host === LOCAL || !remote) return { terminals: [] };
+      return remote.listHome(host);
+    },
+    'terminals:attach-home': async (owner, hostId, id) => {
+      const host = hostTarget(hostId);
+      const checked = terminalId(id);
+      if (host === LOCAL || !remote) throw new Error('This terminal has closed.');
+      return remote.attachHome(owner, host, checked);
     },
     // A remote session's terminals that are still running on its host.
     'terminals:list': async (owner, sessionId) => {

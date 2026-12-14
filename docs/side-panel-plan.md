@@ -63,7 +63,7 @@ Out of scope:
 
 ```
 renderer: panel (tabs) ─ xterm.js per terminal tab ─ Diff tab
-   │  IPC, by session ID only (no paths, no commands)
+   │  IPC, by session ID (or host ID for a host page's terminals, E2); no paths, no commands
 main: PanelService
    ├─ local:  runner/terminal.cjs (node-pty) · runner/git.cjs (git via execFile, no shell)
    └─ remote: hosts.cjs → relay requests: terminal_open / input / resize / close / attach,
@@ -206,7 +206,7 @@ One commit per goal, T1 to T7, each passing `npm run typecheck`, `npm test` and 
 
 - **Same user, same reach:** a terminal is the user's own shell as the user, locally or on a host the user can already reach with `ssh`. Nothing becomes reachable that wasn't already. The relay still listens only on its 0600 Unix socket.
 - **The renderer stays narrow:**
-  - Terminals and git are reached by session ID.
+  - Terminals are reached by session ID, or by host ID for a terminal in the host's home folder (item E2, a host page's terminals). The folder is always resolved by main (this computer: `os.homedir()`) or by the relay (a remote host: the relay's own home), never sent by the renderer. git is reached by session ID only.
   - The renderer sends keystrokes to terminals it opened and fixed git actions, never paths, command lines or git arguments beyond validated branch names.
   - All IPC stays behind `assertWorkspaceFrame`.
 - **No shell for git:** git runs through `execFile` with fixed arguments. The commit message goes on stdin, and branch names are validated.

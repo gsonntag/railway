@@ -390,6 +390,19 @@ export function LocalApp() {
     }).catch(() => {});
   }, [selected?.id, selectedHostStatus, selectedStarted, selectedArchived, selectedPassive]);
 
+  // E2: a remote host's terminals keep running there while Railyard is closed. Once its page is
+  // shown and the host is connected, the ones no tab shows yet get their tabs back.
+  const viewHostStatus = hostView && hostView !== LOCAL ? hosts.find(({ id }) => id === hostView)?.status : undefined;
+  useEffect(() => {
+    const terminals = window.railyard?.terminals;
+    if (!terminals?.listHome || !hostView || viewHostStatus !== 'connected') return;
+    const hostId = hostView;
+    terminals.listHome(hostId).then(({ terminals: running }) => {
+      const fresh = running.filter(({ terminalId }) => !terminalShown(terminalId));
+      if (fresh.length) updateHostTabs(hostId, (state) => panel.restoreTerminals(state, fresh));
+    }).catch(() => {});
+  }, [hostView, viewHostStatus]);
+
   // A restored remote session that was working when Railyard last saw it.
   useEffect(() => {
     if (!selected?.hostId || !selected.saved || selected.archivedAt || selectedPassive || selected.lastState !== 'working' || busyPhases.has(selected.phase)) return;
@@ -478,8 +491,9 @@ export function LocalApp() {
         event.preventDefault();
         createSession();
       } else if (hostViewRef.current) {
-        // E: on a host's page the panel shortcuts do nothing (its session is not shown).
+        // E: on a host's page ⌘/Ctrl+J opens a terminal there; ⌘/Ctrl+\ does nothing (no session is shown).
         if (key === 'j' || key === '\\' || event.code === 'Backslash') event.preventDefault();
+        if (key === 'j' && !event.repeat) addHostTerminal(hostViewRef.current);
       } else if (key === 'j') {
         event.preventDefault();
         changePanel(panel.addTerminal);
@@ -654,6 +668,21 @@ export function LocalApp() {
   function updateHostTabs(hostId: string, update: (state: PanelState) => PanelState) {
     hostTabsRef.current = { ...hostTabsRef.current, [hostId]: update(hostTabsRef.current[hostId] ?? emptyPanel) };
     setHostTabs(hostTabsRef.current);
+  }
+
+  /** E2: why a new terminal can't open on a host's page now, or '' when it can. */
+  function hostTerminalUnavailable(hostId: string) {
+    if (hostId === LOCAL) return '';
+    const host = hostsRef.current.find(({ id }) => id === hostId);
+    return host?.status === 'connected' ? '' : `Connect to ${host?.label ?? 'the host'} to open a terminal there.`;
+  }
+
+  /** E2: a new terminal on a host's page, in the host's home folder. Focus goes into it. */
+  function addHostTerminal(hostId: string) {
+    if (!window.railyard?.terminals?.openHome || hostTerminalUnavailable(hostId)) return;
+    const next = panel.addTerminal(hostTabsRef.current[hostId] ?? emptyPanel);
+    updateHostTabs(hostId, () => next);
+    focusHostTab(next.activeId, true);
   }
 
   /** E: moves focus to a host page's tab, or into its terminal once it shows one. */
@@ -1229,8 +1258,8 @@ export function LocalApp() {
       onAutoReconnect={(host, enabled) => void setAutoReconnect(host, enabled)}
       onRemove={(host) => void removeHost(host)}
       sessionTitle={(id) => sessions.find((entry) => entry.id === id)?.title ?? 'Another session'}
-      terminals={<HostTerminalTabs hostId={hostView as string} label={pageHost?.label ?? 'This computer'} state={hostTabs[hostView as string] ?? emptyPanel}
-        onChange={(update) => updateHostTabs(hostView as string, update)} />} />
+      terminals={<HostTerminalTabs hostId={hostView as string} label={pageHost?.label ?? 'This computer'} remote={Boolean(pageHost)} unavailable={hostTerminalUnavailable(hostView as string)}
+        state={hostTabs[hostView as string] ?? emptyPanel} onChange={(update) => updateHostTabs(hostView as string, update)} onNew={() => addHostTerminal(hostView as string)} />} />
     : <>
     <main className="chat local-chat" inert={panelOpen && panelLayout.sheet}>
       <header className="session-header">
@@ -1766,14 +1795,15 @@ function HostTools({ host, onHost }: { host: RailyardHost; onHost: (host: Railya
 
 const offersCopy = (host: RailyardHost) => host.status === 'attention' && (host.code === 'pi_signin' || host.code === 'pi_no_models');
 
-/** The host panel's list of terminals still open on a host, so forgotten ones can be closed. */
+/** The host page's list of sessions' terminals still open on a host, so forgotten ones can be
+ *  closed. Host terminals (E2) are the page's own tabs, so they are not listed here. */
 function HostTerminals({ host, sessionTitle }: { host: RailyardHost; sessionTitle: (sessionId: string) => string }) {
   const [terminals, setTerminals] = useState<HostTerminalInfo[] | null>(null);
   const [error, setError] = useState('');
   async function load() {
     try {
       const result = await window.railyard!.hosts.terminals(host.id);
-      setTerminals(result.terminals);
+      setTerminals(result.terminals.filter((terminal) => terminal.sessionId));
       setError('');
     } catch (failure) { setError(errorMessage(failure)); }
   }
@@ -1790,13 +1820,13 @@ function HostTerminals({ host, sessionTitle }: { host: RailyardHost; sessionTitl
   }
   const name = (terminal: HostTerminalInfo) => `Terminal ${terminal.number ?? ''}`.trim();
   return <div className="host-terminals" role="group" aria-label={`Terminals open on ${host.label}`}>
-    <p className="host-terminals-title"><SquareTerminal /> Open terminals</p>
+    <p className="host-terminals-title"><SquareTerminal /> Open in sessions</p>
     {error && <p className="host-error" role="alert">{error}</p>}
-    {terminals && !terminals.length && <p className="host-message">No terminals are open on {host.label}.</p>}
+    {terminals && !terminals.length && <p className="host-message">No session terminals are open on {host.label}.</p>}
     {terminals && terminals.length > 0 && <ul>
       {terminals.map((terminal) => <li key={terminal.terminalId}>
-        <span title={terminal.createdAt ? `Opened ${new Date(terminal.createdAt).toLocaleString()}` : undefined}>{name(terminal)} · {sessionTitle(terminal.sessionId)}</span>
-        <button type="button" aria-label={`Close ${name(terminal)} in ${sessionTitle(terminal.sessionId)}`} title="Close this terminal and stop what runs in it" onClick={() => void close(terminal)}><X /></button>
+        <span title={terminal.createdAt ? `Opened ${new Date(terminal.createdAt).toLocaleString()}` : undefined}>{name(terminal)} · {sessionTitle(terminal.sessionId as string)}</span>
+        <button type="button" aria-label={`Close ${name(terminal)} in ${sessionTitle(terminal.sessionId as string)}`} title="Close this terminal and stop what runs in it" onClick={() => void close(terminal)}><X /></button>
       </li>)}
     </ul>}
   </div>;
