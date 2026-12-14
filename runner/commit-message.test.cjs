@@ -93,7 +93,15 @@ test('one Pi call, no session and no tools, with the model, low thinking and the
   const { agentDir, work, pi, env, records, gitOptions } = setup(t);
   fs.writeFileSync(join(work, 'a.txt'), 'one\nsecret-marker-changed\n');
   fs.writeFileSync(join(work, 'untracked.txt'), 'secret-marker-untracked\n');
-  const before = fs.readdirSync(tmpdir()).filter((name) => name.startsWith('railyard-commit-'));
+  // A private temp folder, so other test files running at the same time can't add or remove
+  // their own railyard-commit-* folders in between.
+  const privateTmp = fs.mkdtempSync(join(tmpdir(), 'railyard-commit-tmp-'));
+  const savedTmp = process.env.TMPDIR;
+  process.env.TMPDIR = privateTmp;
+  t.after(() => {
+    if (savedTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = savedTmp;
+    fs.rmSync(privateTmp, { recursive: true, force: true });
+  });
   const message = await writeCommitMessage({ cwd: work, executable: pi, env, modelId: MODEL, gitOptions });
   assert.equal(message, 'feat: update the project files\n\nWritten by the fake Pi from 2 changed files.', 'untracked files count');
 
@@ -116,7 +124,7 @@ test('one Pi call, no session and no tools, with the model, low thinking and the
   ]);
   assert.equal(logged.find((record) => record.commitPrompt)?.commitPrompt.cut, false);
   assert.equal(fs.existsSync(join(agentDir, 'sessions')), false, 'no Pi session file');
-  assert.deepEqual(fs.readdirSync(tmpdir()).filter((name) => name.startsWith('railyard-commit-')), before);
+  assert.deepEqual(fs.readdirSync(privateTmp), [], 'its temporary folder is removed');
   assert.equal(alive(started[0].pid), false, 'Pi has exited');
 });
 
