@@ -563,20 +563,25 @@ class RelayDaemon {
     const meta = this.sessionLog.meta(sessionId);
     if (!meta) throw new RequestError('This session is not on this host.', 'unknown_session');
     const state = this.sessionState(sessionId);
-    if (command === 'compact' && (state.busy || this.runner.isWorking(sessionId))) throw new RequestError('Pi is working on this session. Try /compact when it finishes.', 'busy');
-    await this.ensureCatalog();
-    const lazy = command === 'model' || command === 'thinking';
-    if (!lazy) await this.ensurePi(sessionId, meta.modelId, meta.effort);
-    const outputPath = command === 'export' ? exportPath(meta.cwd) : undefined;
-    if (command === 'compact') state.busy = true;
+    // /compact holds the session like a prompt from the check on, so a prompt that arrives
+    // while its Pi starts is told Pi is busy instead of running alongside it.
+    const claims = command === 'compact';
+    if (claims) {
+      if (state.busy || this.runner.isWorking(sessionId)) throw new RequestError('Pi is working on this session. Try /compact when it finishes.', 'busy');
+      state.busy = true;
+    }
     clearTimeout(state.piTimer);
     this.scheduleIdleExit();
     try {
+      await this.ensureCatalog();
+      const lazy = command === 'model' || command === 'thinking';
+      if (!lazy) await this.ensurePi(sessionId, meta.modelId, meta.effort);
+      const outputPath = command === 'export' ? exportPath(meta.cwd) : undefined;
       const result = await this.runner.runCommand(sessionId, command, { ...args, ...(outputPath ? { outputPath } : {}) });
       this.log(`session ${sessionId} command ${command}`);
       return result;
     } finally {
-      if (command === 'compact') state.busy = false;
+      if (claims) state.busy = false;
       this.afterTurn(sessionId);
     }
   }
