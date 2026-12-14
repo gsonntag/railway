@@ -519,11 +519,23 @@ class RelayDaemon {
       const directory = await canonicalDirectory(resolvePath(cwd, this.paths.home)).catch(() => null);
       if (directory !== this.sessionLog.meta(sessionId).cwd) throw new RequestError('A session cannot change its project folder.');
     }
-    if (!this.runner.isAlive(sessionId)) {
+    await this.ensurePi(sessionId, modelId, thinkingLevel);
+    return { sessionId, cwd: this.sessionLog.meta(sessionId).cwd };
+  }
+
+  // Starts the session's Pi if it is not running. Requests that need it at the same moment (a
+  // prompt, a slash command, start_session) share one start instead of the runner refusing the
+  // second as "already starting".
+  ensurePi(sessionId, modelId, thinkingLevel) {
+    if (this.runner.isAlive(sessionId)) return Promise.resolve();
+    const state = this.sessionState(sessionId);
+    if (state.starting) return state.starting;
+    const starting = (async () => {
       await this.runner.releaseSession(sessionId).catch(() => {});
       await this.runner.startSession({ sessionId, modelId, thinkingLevel });
-    }
-    return { sessionId, cwd: this.sessionLog.meta(sessionId).cwd };
+    })().finally(() => { if (state.starting === starting) state.starting = null; });
+    state.starting = starting;
+    return starting;
   }
 
   // J: a name given by hand. It goes into the session's meta, as a `renamed` event to every
@@ -554,10 +566,7 @@ class RelayDaemon {
     if (command === 'compact' && (state.busy || this.runner.isWorking(sessionId))) throw new RequestError('Pi is working on this session. Try /compact when it finishes.', 'busy');
     await this.ensureCatalog();
     const lazy = command === 'model' || command === 'thinking';
-    if (!lazy && !this.runner.isAlive(sessionId)) {
-      await this.runner.releaseSession(sessionId).catch(() => {});
-      await this.runner.startSession({ sessionId, modelId: meta.modelId, thinkingLevel: meta.effort });
-    }
+    if (!lazy) await this.ensurePi(sessionId, meta.modelId, meta.effort);
     const outputPath = command === 'export' ? exportPath(meta.cwd) : undefined;
     if (command === 'compact') state.busy = true;
     clearTimeout(state.piTimer);
@@ -584,10 +593,7 @@ class RelayDaemon {
     this.scheduleIdleExit();
     try {
       await this.ensureCatalog();
-      if (!this.runner.isAlive(sessionId)) {
-        await this.runner.releaseSession(sessionId).catch(() => {});
-        await this.runner.startSession({ sessionId, modelId, thinkingLevel });
-      }
+      await this.ensurePi(sessionId, modelId, thinkingLevel);
       state.pending = { turnId, held: [] };
       const startedAt = new Date().toISOString();
       const result = await this.runner.prompt({ sessionId, turnId, message, modelId, thinkingLevel, ...(delivery ? { delivery } : {}) });
@@ -684,7 +690,7 @@ class RelayDaemon {
 
   sessionState(sessionId) {
     let state = this.state.get(sessionId);
-    if (!state) this.state.set(sessionId, state = { busy: false, pending: null, piTimer: null });
+    if (!state) this.state.set(sessionId, state = { busy: false, pending: null, piTimer: null, starting: null });
     return state;
   }
 

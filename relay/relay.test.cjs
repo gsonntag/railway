@@ -568,6 +568,42 @@ test('K2: session_command runs the app\'s slash commands through Pi; an export l
   assert.ok((await client.request('session_command', { sessionId: 'slash', command: 'stats' })).tokens);
 });
 
+// Stops the session's Pi through the idle timer and waits for it to exit.
+async function stopIdlePi(argsLog) {
+  const workers = fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.args?.includes('--session-id'));
+  for (const { pid } of workers) await waitFor(() => !alive(pid), { message: 'the idle Pi process is stopped' });
+}
+
+test('K2: a slash command and a prompt that both start a stopped Pi share one start', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const argsLog = join(fixture.root, 'pi-args.log');
+  const { client, events, close } = await connectLocal(fixture, { env: { RAILYARD_FAKE_ARGS_LOG: argsLog, RAILYARD_RELAY_PI_IDLE_MS: '300' } });
+  t.after(close);
+  await startSession(client, fixture, 'shared');
+  await client.request('subscribe', { sessionId: 'shared', afterSeq: 0 });
+  await client.request('prompt', { sessionId: 'shared', turnId: 'turn-0', message: 'First', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => settledCount(events, 'shared') === 1);
+  await stopIdlePi(argsLog);
+  const [stats, prompted] = await Promise.allSettled([
+    client.request('session_command', { sessionId: 'shared', command: 'stats' }),
+    client.request('prompt', { sessionId: 'shared', turnId: 'turn-1', message: 'Hello', modelId: MODEL, thinkingLevel: 'low' }),
+  ]);
+  assert.equal(stats.status, 'fulfilled', stats.reason?.message);
+  assert.equal(prompted.status, 'fulfilled', prompted.reason?.message);
+  assert.equal(prompted.value.accepted, true);
+  await waitFor(() => settledCount(events, 'shared') === 2);
+  await stopIdlePi(argsLog);
+  // The same the other way round, and with start_session.
+  const results = await Promise.allSettled([
+    client.request('prompt', { sessionId: 'shared', turnId: 'turn-2', message: 'Again', modelId: MODEL, thinkingLevel: 'low' }),
+    client.request('session_command', { sessionId: 'shared', command: 'copy' }),
+    client.request('start_session', { sessionId: 'shared', cwd: fixture.project, modelId: MODEL, thinkingLevel: 'low' }),
+  ]);
+  for (const result of results) assert.equal(result.status, 'fulfilled', result.reason?.message);
+  await waitFor(() => settledCount(events, 'shared') === 3);
+});
+
 test('K3: list_commands and set_extensions are validated', () => {
   const request = (type, params) => JSON.stringify({ id: 'r1', type, ...params });
   assert.equal(parseRequest(request('list_commands', { sessionId: 's1' })).params.sessionId, 's1');
