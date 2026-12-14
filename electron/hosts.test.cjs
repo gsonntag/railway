@@ -578,3 +578,44 @@ test('K3: "Load Pi extensions" is validated by host ID, saved per host, and reac
   assert.equal(ctx.registry.local.server.extensions, true);
   assert.equal(ctx.registry.list()[0].extensions, true);
 });
+
+test('a live event during a relay-log reset does not start a second catch-up: synced is sent once', async (t) => {
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_DELAY_MS: '50' } });
+  const added = await ctx.registry.add('dev@lima', 'Lima');
+  const host = ctx.registry.hosts.get(added.id);
+  const sessionId = 'remote-reset-gap';
+  fs.mkdirSync(join(ctx.fixture.home('lima'), 'work'));
+  ctx.registry.openSession(sessionId, added.id);
+  await ctx.registry.startSession({ sessionId, hostId: added.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  await ctx.registry.prompt({ sessionId, turnId: 'turn-1', message: 'First', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => ctx.store.get(sessionId)?.state === 'idle');
+  // The cache has seen seq 20; the host's log (restored) ends at 2. Between the first reply and
+  // the replay from 0, a live event (seq 3) arrives.
+  ctx.store.setCursor(sessionId, 20);
+  ctx.registry.cursors.set(sessionId, 20);
+  const calls = [];
+  const replays = [];
+  const finishReplay = () => { for (const resolve of replays.splice(0)) resolve({ lastSeq: 3, state: 'idle', replayed: 3 }); };
+  const request = host.request;
+  t.after(() => { finishReplay(); host.request = request; });
+  host.request = async (type, params) => {
+    if (type !== 'subscribe') return request.call(host, type, params);
+    calls.push([type, params?.afterSeq]);
+    if (params.afterSeq === 20) return { lastSeq: 2, state: 'idle', replayed: 0 };
+    return new Promise((resolve) => {
+      replays.push(resolve);
+      if (replays.length === 1) setImmediate(() => host.emit('relay-event', { sessionId, seq: 3, event: { type: 'state', state: 'idle' } }));
+    });
+  };
+  const synced = () => ctx.events.filter((event) => event.type === 'synced' && event.sessionId === sessionId).length;
+  const before = synced();
+  ctx.registry.syncing.delete(sessionId);
+  const catchUp = ctx.registry.subscribe(host, sessionId);
+  await waitFor(() => replays.length > 0);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  finishReplay();
+  await catchUp;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(calls.filter(([type]) => type === 'subscribe'), [['subscribe', 20], ['subscribe', 0]], 'one reset, no second catch-up');
+  assert.equal(synced() - before, 1);
+});

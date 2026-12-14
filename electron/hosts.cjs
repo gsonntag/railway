@@ -975,6 +975,8 @@ class HostRegistry {
     const cursor = this.cursor(sessionId);
     if (seq <= cursor) return; // Already applied.
     if (seq !== cursor + 1) {
+      // A catch-up on its way (a relay-log reset replaying from 0) will bring it, in order.
+      if (this.syncing.has(sessionId)) return;
       // A gap should not happen; resubscribe from what the cache has.
       this.syncing.delete(sessionId);
       this.subscribe(host, sessionId).catch(() => {});
