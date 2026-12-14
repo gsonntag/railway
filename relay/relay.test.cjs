@@ -567,3 +567,55 @@ test('K2: session_command runs the app\'s slash commands through Pi; an export l
   assert.deepEqual(await client.request('session_command', { sessionId: 'slash', command: 'model', modelId: 'test/other-model' }), { applied: false });
   assert.ok((await client.request('session_command', { sessionId: 'slash', command: 'stats' })).tokens);
 });
+
+test('K3: list_commands and set_extensions are validated', () => {
+  const request = (type, params) => JSON.stringify({ id: 'r1', type, ...params });
+  assert.equal(parseRequest(request('list_commands', { sessionId: 's1' })).params.sessionId, 's1');
+  assert.equal(parseRequest(request('set_extensions', { enabled: true })).params.enabled, true);
+  for (const [type, params] of [
+    ['list_commands', {}], ['list_commands', { sessionId: '../x' }], ['list_commands', { sessionId: 's1', path: '/tmp' }],
+    ['set_extensions', {}], ['set_extensions', { enabled: 'yes' }], ['set_extensions', { enabled: true, path: '/x' }],
+  ]) assert.throws(() => parseRequest(request(type, params)), /list_commands|set_extensions|sessionId|enabled|path/u, JSON.stringify([type, params]));
+});
+
+test('K3: a remote session offers Pi\'s templates and skills; extensions load only after set_extensions, which restarts idle Pi', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const agent = join(fixture.home, '.pi', 'agent');
+  fs.mkdirSync(join(agent, 'prompts'), { recursive: true });
+  fs.mkdirSync(join(agent, 'skills', 'fixture-skill'), { recursive: true });
+  fs.mkdirSync(join(agent, 'extensions'), { recursive: true });
+  fs.writeFileSync(join(agent, 'prompts', 'fixture-review.md'), '---\ndescription: Review the fixture\n---\nReview $@\n');
+  fs.writeFileSync(join(agent, 'skills', 'fixture-skill', 'SKILL.md'), '---\nname: fixture-skill\ndescription: A fixture skill\n---\nBody\n');
+  fs.writeFileSync(join(agent, 'extensions', 'fixture-hello.js'), 'export default function () {}\n');
+  fs.mkdirSync(join(fixture.project, '.pi', 'prompts'), { recursive: true });
+  fs.writeFileSync(join(fixture.project, '.pi', 'prompts', 'project-fix.md'), 'Fix it\n');
+  const argsLog = join(fixture.root, 'pi-args.log');
+  const { client, events, hello, close } = await connectLocal(fixture, { env: { RAILYARD_FAKE_ARGS_LOG: argsLog } });
+  t.after(close);
+  assert.ok(hello.features.includes('pi_commands'));
+  const list = async (sessionId) => (await client.request('list_commands', { sessionId })).commands.map(({ name, source, needsApproval }) => `${source}:${name}${needsApproval ? ':needs-approval' : ''}`).sort();
+
+  assert.deepEqual(await list('k3'), []);
+  await startSession(client, fixture, 'k3');
+  assert.deepEqual(await list('k3'), ['prompt:fixture-review', 'prompt:project-fix:needs-approval', 'skill:skill:fixture-skill']);
+  assert.equal((await client.request('inspect')).models.some(({ id }) => id === 'ext/ext-model'), false);
+
+  assert.deepEqual(await client.request('set_extensions', { enabled: true }), { extensions: true, changed: true });
+  assert.deepEqual(await list('k3'), [], 'the idle Pi stopped');
+  assert.ok((await client.request('inspect')).models.some(({ id }) => id === 'ext/ext-model'));
+  await startSession(client, fixture, 'k3');
+  assert.deepEqual(await list('k3'), ['extension:fixture-hello', 'prompt:fixture-review', 'prompt:project-fix:needs-approval', 'skill:skill:fixture-skill']);
+  const worker = fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.args?.includes('--session-id')).at(-1);
+  assert.equal(worker.args.includes('--no-extensions'), false);
+  assert.ok(!worker.args.includes('--no-skills') && !worker.args.includes('--no-prompt-templates') && worker.args.includes('--no-mcp'));
+
+  // An extension command settles at once, with no turn of its own from Pi.
+  await client.request('subscribe', { sessionId: 'k3', afterSeq: 0 });
+  await client.request('prompt', { sessionId: 'k3', turnId: 'turn-1', message: '/fixture-hello world', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => settledCount(events, 'k3') === 1);
+  assert.deepEqual(await client.request('set_extensions', { enabled: true }), { extensions: true, changed: false });
+  const relayLog = fs.readFileSync(join(fixture.home, '.railyard', 'relay', 'relay.log'), 'utf8');
+  assert.match(relayLog, /Pi extensions on/u);
+  assert.doesNotMatch(relayLog, /fixture-hello|fixture-review/u);
+});

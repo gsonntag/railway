@@ -287,6 +287,8 @@ class RelayDaemon {
       case 'stop': return this.runner.stopSession(params.sessionId);
       case 'rename_session': return this.renameSession(params);
       case 'session_command': return this.sessionCommand(params);
+      case 'list_commands': return this.runner.listCommands(params.sessionId);
+      case 'set_extensions': return this.setExtensions(params.enabled);
       case 'subscribe': return this.subscribe(client, requestId, params);
       case 'unsubscribe': client.subscriptions.delete(params.sessionId); return { unsubscribed: true };
       // E2: `home: true` names a host terminal, in the relay's own home folder; otherwise the
@@ -457,6 +459,18 @@ class RelayDaemon {
     await this.runner.resetCatalog();
     this.log(`Pi setup changed; stopped ${stopped} idle Pi process${stopped === 1 ? '' : 'es'} and dropped the model catalog`);
     return { stopped };
+  }
+
+  // K3: whether Pi loads extensions here, as the host's setting in Railyard says. A change
+  // stops idle Pi processes and drops the catalog, as reload_pi does.
+  async setExtensions(enabled) {
+    const changed = this.runner.extensions !== enabled;
+    this.runner.extensions = enabled;
+    if (changed) {
+      await this.reloadPi();
+      this.log(`Pi extensions ${enabled ? 'on' : 'off'}`);
+    }
+    return { extensions: enabled, changed };
   }
 
   // Railyard's setup names the Pi to start (H3). A different Pi, or reload after an update in

@@ -213,6 +213,7 @@ One commit per goal, T1 to T7, each passing `npm run typecheck`, `npm test` and 
 - **Push is never forced**, and it never prompts for credentials.
 - **Not logged:** terminal input and output, diffs and commit messages are never written to logs, the session event log or Railyard's cache. Only remote terminals' 256 KiB scrollback is kept, in the relay's memory.
 - **AI commit messages send the diff to the session's model provider**, as the chat already does with files Pi reads. The README says so.
+- **Pi's templates, skills and extensions (slash commands, item K3):** session workers now load Pi's prompt templates and skills (no `--no-prompt-templates` or `--no-skills`). A project's own (`.pi`, `.agents/skills`) load only under Pi's own trust rules: Railyard never passes `--approve` and never writes Pi's `trust.json`; in RPC mode Pi skips an unapproved folder's resources, and Railyard lists those by name only as "needs approval in Pi". Extensions stay off (`--no-extensions`) unless the user turns on "Load Pi extensions on <host>" (This computer: the app's `settings.json`; a remote host: `hosts.json`; set through IPC by host ID only); then workers and the model catalog load them. MCP stays off. The model catalog, commit messages and Test Pi keep every `--no-*` flag. Extension dialogs are cancelled at once. The window gets command names, one-line descriptions and sources, never paths.
 
 ## Risks
 

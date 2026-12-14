@@ -244,6 +244,26 @@ export function LocalApp() {
     return window.railyard?.hosts.setAutoReconnect(host.id, enabled).catch(() => show(!enabled));
   }
 
+  // K3: "Load Pi extensions on <host>". Shown at once, put back if saving fails. Pi's model list
+  // is read again, since an extension can add models.
+  function setExtensions(hostId: string, enabled: boolean) {
+    const api = window.railyard;
+    if (!api?.hosts.setExtensions) return;
+    const show = (extensions: boolean) => {
+      if (hostId === LOCAL) setRuntimes((known) => ({ ...known, [LOCAL]: { ...known[LOCAL], extensions } }));
+      else {
+        hostsRef.current = hostsRef.current.map((entry) => entry.id === hostId ? { ...entry, extensions } : entry);
+        setHosts(hostsRef.current);
+      }
+    };
+    show(enabled);
+    api.hosts.setExtensions(hostId, enabled).then(() => {
+      const host = hostsRef.current.find(({ id }) => id === hostId);
+      if (hostId === LOCAL) api.inspect().then((result) => setRuntime(LOCAL, result)).catch(() => {});
+      else if (host?.status === 'connected') api.inspect(hostId).then((result) => setRuntime(hostId, result)).catch(() => {});
+    }).catch(() => show(!enabled));
+  }
+
   // Catch-up finished for a remote session: reload its transcript from the cache if events
   // were replayed, and adopt the relay's view of whether Pi is still working.
   function onSynced(event: Extract<PiEvent, { type: 'synced' }>) {
@@ -1408,6 +1428,7 @@ export function LocalApp() {
       onCopySetup={(direction) => setCopySetup({ hostId: hostView as string, direction })}
       onOpenFix={(fix, command) => openFix(hostView as string, fix, command)}
       onAutoReconnect={(host, enabled) => void setAutoReconnect(host, enabled)}
+      onExtensions={(enabled) => setExtensions(hostView as string, enabled)}
       onRemove={(host) => void removeHost(host)}
       sessionTitle={(id) => sessions.find((entry) => entry.id === id)?.title ?? 'Another session'}
       terminals={<HostTerminalTabs hostId={hostView as string} label={pageHost?.label ?? 'This computer'} remote={Boolean(pageHost)} unavailable={hostTerminalUnavailable(hostView as string)}
@@ -1649,6 +1670,7 @@ type HostPageProps = {
   onCopySetup: (direction: PiSetupDirection) => void;
   onOpenFix: OpenFix;
   onAutoReconnect: (host: RailyardHost, enabled: boolean) => void;
+  onExtensions: (enabled: boolean) => void;
   onRemove: (host: RailyardHost) => void;
   sessionTitle: (sessionId: string) => string;
   /** E2: the page's terminal tabs. */
@@ -1660,7 +1682,7 @@ type HostPageProps = {
  * sessions, its terminals, and its settings and tools. This computer's page has no Connect,
  * Disconnect or Remove.
  */
-function HostPage({ host, runtime, sessions, onOpenSession, onNewSession, onRecheckLocal, onHost, onCopySetup, onOpenFix, onAutoReconnect, onRemove, sessionTitle, terminals }: HostPageProps) {
+function HostPage({ host, runtime, sessions, onOpenSession, onNewSession, onRecheckLocal, onHost, onCopySetup, onOpenFix, onAutoReconnect, onExtensions, onRemove, sessionTitle, terminals }: HostPageProps) {
   const api = window.railyard?.hosts;
   const label = host?.label ?? 'This computer';
   const connected = host?.status === 'connected';
@@ -1713,6 +1735,13 @@ function HostPage({ host, runtime, sessions, onOpenSession, onNewSession, onRech
         {terminals}
         {host && connected && api?.terminals && <HostTerminals host={host} sessionTitle={sessionTitle} />}
       </section>
+      {api?.setExtensions && <section className="host-page-section" aria-labelledby="host-page-pi">
+        <h2 id="host-page-pi">Pi</h2>
+        <label className="host-setting"><input type="checkbox" checked={(host ? host.extensions : runtime?.extensions) === true}
+          onChange={(event) => onExtensions(event.target.checked)} aria-describedby="host-page-extensions-note" />
+          <span>Load Pi extensions on {label}</span></label>
+        <p className="host-message host-setting-note" id="host-page-extensions-note">Extensions run code with your account’s access on {label} and may need Pi’s terminal UI, which {PRODUCT_NAME} does not show. Pi’s prompt templates and skills load either way; a project’s own load once you approve its folder in Pi.</p>
+      </section>}
       {host && <section className="host-page-section" aria-labelledby="host-page-settings">
         <h2 id="host-page-settings">Connection and tools</h2>
         <label className="host-setting"><input type="checkbox" checked={host.autoReconnect}

@@ -121,6 +121,57 @@ if (process.env.RAILYARD_FAKE_MODELS_FROM_FILES === '1') {
     }
   }
 }
+// K3: like Pi, the resources a run loads depend on its flags and folders. Prompt templates
+// (<agent>/prompts/*.md), skills (<agent>/skills/<name>/SKILL.md) and extensions
+// (<agent>/extensions/*.js, each one command named after its file, plus one model
+// ext/ext-model) load unless --no-prompt-templates, --no-skills or --no-extensions. A project's
+// .pi/prompts and .pi/skills load only when Pi trusts the folder: <agent>/trust.json says true
+// for it (or a parent), or <agent>/settings.json has defaultProjectTrust "always". Never asked.
+const fs = require('node:fs');
+function listDir(dir) { try { return fs.readdirSync(dir).sort(); } catch { return []; } }
+function frontmatter(file) {
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    const block = /^---\n([\s\S]*?)\n---/u.exec(text)?.[1] ?? '';
+    const field = (name) => new RegExp(`^${name}:\\s*(.*)$`, 'mu').exec(block)?.[1]?.replace(/^["']|["']$/gu, '').trim();
+    return { name: field('name'), description: field('description') ?? text.replace(/^---[\s\S]*?---\n/u, '').split('\n').find(Boolean) ?? '' };
+  } catch { return null; }
+}
+function projectTrusted() {
+  const trust = readAgentFile('trust.json') ?? {};
+  let dir = fs.realpathSync(process.cwd());
+  for (;;) {
+    if (trust[dir] === true) return true;
+    if (trust[dir] === false) return false;
+    const parent = require('node:path').dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return readAgentFile('settings.json')?.defaultProjectTrust === 'always';
+}
+const extensionsOn = !args.includes('--no-extensions');
+const extensionNames = extensionsOn ? listDir(join(agentDir(), 'extensions')).filter((name) => name.endsWith('.js')).map((name) => name.slice(0, -3)) : [];
+function piCommands() {
+  const commands = [];
+  for (const name of extensionNames) commands.push({ name, description: `Extension command ${name}`, source: 'extension', sourceInfo: { path: join(agentDir(), 'extensions', `${name}.js`), source: 'local', scope: 'user', origin: 'top-level' } });
+  const trusted = projectTrusted();
+  const roots = [['user', agentDir()], ...(trusted ? [['project', join(process.cwd(), '.pi')]] : [])];
+  if (!args.includes('--no-prompt-templates')) {
+    for (const [scope, root] of roots) for (const file of listDir(join(root, 'prompts')).filter((name) => name.endsWith('.md'))) {
+      const path = join(root, 'prompts', file);
+      commands.push({ name: file.slice(0, -3), description: frontmatter(path)?.description ?? '', source: 'prompt', sourceInfo: { path, source: 'local', scope, origin: 'top-level' } });
+    }
+  }
+  if (!args.includes('--no-skills')) {
+    for (const [scope, root] of roots) for (const dir of listDir(join(root, 'skills'))) {
+      const path = join(root, 'skills', dir, 'SKILL.md');
+      const meta = frontmatter(path);
+      if (meta?.description) commands.push({ name: `skill:${meta.name || dir}`, description: meta.description, source: 'skill', sourceInfo: { path, source: 'local', scope, origin: 'top-level' } });
+    }
+  }
+  return commands;
+}
+if (extensionNames.length) models.push({ id: 'ext-model', name: 'Extension Model', provider: 'ext' });
 const scopedModels = process.env.RAILYARD_FAKE_SCOPED?.split(',').map((id) => models.find((model) => model.id === id)).filter(Boolean) ?? [];
 const cycleModels = scopedModels.length ? scopedModels : models;
 let currentModel = cycleModels[0];
@@ -178,7 +229,9 @@ function logRequest(request) {
   const { type, provider, modelId, level, customInstructions, outputPath } = request;
   log({ request: { type, ...(provider ? { provider } : {}), ...(modelId ? { modelId } : {}), ...(level ? { level } : {}),
     // K2: whether compact got instructions, and where export_html was told to write (a path, never content).
-    ...(customInstructions !== undefined ? { instructions: true } : {}), ...(outputPath ? { outputPath } : {}) } });
+    ...(customInstructions !== undefined ? { instructions: true } : {}), ...(outputPath ? { outputPath } : {}),
+    // K3: the command a "/name args" prompt names (never the rest of the message).
+    ...(type === 'prompt' && /^\/(\S+)/u.test(request.message ?? '') ? { slash: /^\/(\S+)/u.exec(request.message)[1] } : {}) } });
 }
 // K2: what Pi's own session RPCs report. The last assistant reply, token totals and a count of
 // compactions, as Pi's get_last_assistant_text, get_session_stats and compact would.
@@ -243,6 +296,7 @@ async function handle(request) {
     case 'set_model':
       currentModel = models.find((model) => model.provider === request.provider && model.id === request.modelId) ?? currentModel;
       return respond(request, { model: currentModel });
+    case 'get_commands': return respond(request, { commands: piCommands() });
     case 'get_available_thinking_levels': return respond(request, { levels: ['low', 'medium', 'high'] });
     case 'set_thinking_level': return respond(request);
     // K2: Pi's session RPCs behind the app's slash commands. RAILYARD_FAKE_COMPACT_DELAY_MS
@@ -270,6 +324,12 @@ async function handle(request) {
     }
     case 'get_last_assistant_text': return respond(request, { text: lastAssistantText });
     case 'prompt': {
+      // K3: an extension command runs in Pi itself: "handled", with no turn.
+      const extension = /^\/(\S+)/u.exec(request.message)?.[1];
+      if (extension && extensionNames.includes(extension)) {
+        log({ extensionCommand: extension });
+        return respond(request, { disposition: 'handled' });
+      }
       if (process.env.RAILYARD_FAKE_ACCEPT_DELAY_MS) await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_ACCEPT_DELAY_MS)));
       respond(request, { disposition: 'started' });
       messages++;

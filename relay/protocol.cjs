@@ -24,7 +24,9 @@ const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ma
 // 'home_terminals' (E2): terminal requests take `home: true` in place of a session ID, for a
 // host terminal in the relay's own home folder.
 // 'session_commands' (K2): the app's slash commands for a session (session_command).
-const FEATURES = ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session', 'home_terminals', 'session_commands'];
+// 'pi_commands' (K3): Pi's own commands for a session (list_commands), and whether Pi loads
+// extensions on this host (set_extensions).
+const FEATURES = ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session', 'home_terminals', 'session_commands', 'pi_commands'];
 const TERMINAL_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
 const COMMIT_REQUEST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/u;
 const DIFF_VIEWS = new Set(['uncommitted', 'unpushed', 'branch']);
@@ -161,6 +163,30 @@ function cleanCommandResult(command, data) {
   }
 }
 
+// K3: Pi's own commands (get_commands) as the window may see them: a name, a one-line
+// description and where it came from. Paths and Pi's other details are dropped. Extension
+// commands only with extensions on; needsApproval only on entries the runner added itself.
+const PI_COMMAND_SOURCES = new Set(['prompt', 'skill', 'extension']);
+const PI_COMMAND_NAME = /^[A-Za-z0-9][\w.:-]{0,79}$/u;
+const MAX_PI_COMMANDS = 300;
+const MAX_PI_COMMAND_DESCRIPTION = 300;
+function cleanPiCommands(data, { extensions = false, keepApproval = false } = {}) {
+  const list = isObject(data) && Array.isArray(data.commands) ? data.commands : [];
+  const commands = [];
+  const seen = new Set();
+  for (const command of list) {
+    if (commands.length >= MAX_PI_COMMANDS) break;
+    if (!isObject(command) || typeof command.name !== 'string' || !PI_COMMAND_NAME.test(command.name) || !PI_COMMAND_SOURCES.has(command.source)) continue;
+    if (command.source === 'extension' && !extensions) continue;
+    if (seen.has(command.name.toLowerCase())) continue;
+    seen.add(command.name.toLowerCase());
+    const description = typeof command.description === 'string'
+      ? command.description.replace(/[\u0000-\u001f\u007f]+/gu, ' ').trim().slice(0, MAX_PI_COMMAND_DESCRIPTION) : '';
+    commands.push({ name: command.name, description, source: command.source, ...(keepApproval && command.needsApproval === true ? { needsApproval: true } : {}) });
+  }
+  return commands;
+}
+
 // Every request type, with a check per allowed parameter. Unknown parameters are rejected.
 const REQUESTS = {
   hello: { protocol: (value) => Number.isInteger(value) && value > 0 && value < 1000, relayVersion: optional((value) => typeof value === 'string' && VERSION_PATTERN.test(value)) },
@@ -220,6 +246,9 @@ const REQUESTS = {
   // K2: one of the app's slash commands for a session. Which arguments go with which command is
   // checked by sessionCommandArgs; an export's file is always named by the relay.
   session_command: { sessionId: id, command: (value) => typeof value === 'string' && Object.hasOwn(SESSION_COMMANDS, value), ...COMMAND_ARGUMENTS },
+  // K3: Pi's own commands for a session whose Pi runs, and the host's extensions setting.
+  list_commands: { sessionId: id },
+  set_extensions: { enabled: (value) => typeof value === 'boolean' },
 };
 const REQUIRED = {
   hello: ['protocol'], use_pi: ['path'], check_auth: ['modelId'], thinking_levels: ['modelId'], start_session: ['sessionId', 'modelId', 'thinkingLevel'], prompt: ['sessionId', 'turnId', 'message', 'modelId', 'thinkingLevel'], stop: ['sessionId'], subscribe: ['sessionId', 'afterSeq'], unsubscribe: ['sessionId'],
@@ -227,7 +256,7 @@ const REQUIRED = {
   terminal_resize: ['terminalId', 'cols', 'rows'], terminal_ack: ['terminalId', 'count'], terminal_busy: ['terminalId'], terminal_close: ['terminalId'],
   git_status: ['sessionId'], git_diff: ['sessionId', 'view'], git_branches: ['sessionId'], git_commit: ['sessionId', 'message'], git_push: ['sessionId'],
   commit_message: ['sessionId', 'requestId'], commit_message_cancel: ['requestId'], rename_session: ['sessionId', 'name'],
-  session_command: ['sessionId', 'command'],
+  session_command: ['sessionId', 'command'], list_commands: ['sessionId'], set_extensions: ['enabled'],
 };
 
 // A terminal request names its owner: a session, or (E2) the host's home. One of them is
@@ -334,5 +363,5 @@ function turnsFromEvents(events) {
 
 module.exports = {
   PROTOCOL_VERSION, MAX_LINE_BYTES, MAX_ERROR_MESSAGE, cleanErrorMessage, MAX_SESSION_NAME, cleanSessionName, ID_PATTERN, VERSION_PATTERN, FEATURES, TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, MAX_COMMIT_MESSAGE, RequestError, LineReader, splitsPair,
-  parseRequest, SESSION_COMMANDS, sessionCommandArgs, cleanCommandResult, turnFromStarted, settledStatus, settledState, applyEvent, turnsFromEvents,
+  parseRequest, SESSION_COMMANDS, sessionCommandArgs, cleanCommandResult, cleanPiCommands, turnFromStarted, settledStatus, settledState, applyEvent, turnsFromEvents,
 };

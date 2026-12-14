@@ -232,7 +232,7 @@ class SshHost extends EventEmitter {
   // there. nodeCacheDir: where this computer keeps the pinned Node.js archive it uploads.
   // recordedPi: the Pi hosts.json recorded for this host, preferred while it is still there
   // and supported.
-  constructor({ id, alias, relay, sshPath = 'ssh', keyscanPath = 'ssh-keyscan', configFile = process.env.RAILYARD_SSH_CONFIG || undefined, env = process.env, recordedNode = null, nodeCacheDir = null, recordedPi = null }) {
+  constructor({ id, alias, relay, sshPath = 'ssh', keyscanPath = 'ssh-keyscan', configFile = process.env.RAILYARD_SSH_CONFIG || undefined, env = process.env, recordedNode = null, nodeCacheDir = null, recordedPi = null, extensions = false }) {
     super();
     this.id = id;
     this.alias = validateAlias(alias);
@@ -250,6 +250,8 @@ class SshHost extends EventEmitter {
     // The Node.js the relay runs with: { path, version, source, installed }.
     this.node = null;
     this.recordedPi = recordedPi;
+    // K3: the host's "Load Pi extensions" setting, sent to the relay on each connect.
+    this.extensions = extensions === true;
     // The Pi the relay runs: { path, version, source, onPath, installed, updated, from }.
     this.pi = null;
     // The ssh processes of run() still going.
@@ -840,6 +842,10 @@ class SshHost extends EventEmitter {
             this.closeRelay();
             throw new HostError(`The relay on ${this.alias} could not switch to Pi ${this.pi.version} at ${this.pi.path}. Retry to connect again.`, 'pi_switch');
           });
+        }
+        // K3: a relay that was already running may have the other setting from before.
+        if (Array.isArray(hello?.features) && hello.features.includes('pi_commands')) {
+          await this.request('set_extensions', { enabled: this.extensions }, CHECK_TIMEOUT_MS).catch(() => {});
         }
         return hello;
       } catch (error) {

@@ -4,25 +4,30 @@
 const { spawn, execFile } = require('node:child_process');
 const { StringDecoder } = require('node:string_decoder');
 const { promisify } = require('node:util');
-const { access, realpath, stat } = require('node:fs/promises');
+const { access, readdir, realpath, stat } = require('node:fs/promises');
 const { constants } = require('node:fs');
-const { delimiter, isAbsolute, join } = require('node:path');
+const { delimiter, dirname, isAbsolute, join } = require('node:path');
 const { homedir } = require('node:os');
 const { randomUUID } = require('node:crypto');
-const { cleanErrorMessage, cleanSessionName, cleanCommandResult, sessionCommandArgs } = require('../relay/protocol.cjs');
+const { cleanErrorMessage, cleanSessionName, cleanCommandResult, cleanPiCommands, sessionCommandArgs } = require('../relay/protocol.cjs');
 const { PRODUCT_NAME } = require('../product.cjs');
 
 const execFileAsync = promisify(execFile);
 const MIN_PI_VERSION = [1, 9, 1];
 const TOOLS = 'read,bash,edit,write,grep,find,ls';
-const BASE_ARGS = [
-  '--mode', 'rpc', '--no-extensions', '--no-mcp', '--no-skills',
-  '--no-prompt-templates', '--tools', TOOLS,
-];
+// K3: session workers load Pi's prompt templates and skills (a project's own only when Pi
+// trusts its folder; Railyard never approves one). Extensions load only when the host's
+// setting is on; MCP never. The catalog only reads models, so it loads no templates or skills,
+// but it loads extensions with the setting on, since an extension can add models.
+const baseArgs = (extensions) => ['--mode', 'rpc', ...(extensions ? [] : ['--no-extensions']), '--no-mcp', '--tools', TOOLS];
 // The model catalog never saves a Pi session. Session workers save to Pi's
 // normal per-project session folder under the Railyard session ID.
-const CATALOG_ARGS = ['--no-session', ...BASE_ARGS];
-const workerArgs = (sessionId) => ['--session-id', sessionId, ...BASE_ARGS];
+const catalogArgs = (extensions = false) => ['--no-session', ...baseArgs(extensions), '--no-skills', '--no-prompt-templates'];
+const CATALOG_ARGS = catalogArgs();
+const workerArgs = (sessionId, extensions = false) => ['--session-id', sessionId, ...baseArgs(extensions)];
+// Pi's dialogs from an extension (select, confirm, input, editor) wait for an answer that
+// Railyard has no UI for: each is cancelled at once, so Pi never hangs on one.
+const EXTENSION_DIALOGS = new Set(['select', 'confirm', 'input', 'editor']);
 const TITLE_LENGTH = 44;
 const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 const STOPPED_SESSION = 'This Pi session has stopped. Send your message again to restart it.';
@@ -77,6 +82,8 @@ class PiRpc {
         this.pending.delete(record.id);
         if (record.success) pending.resolve(record.data);
         else pending.reject(new Error('Pi could not complete that request.'));
+      } else if (record.type === 'extension_ui_request' && typeof record.id === 'string' && EXTENSION_DIALOGS.has(record.method)) {
+        if (this.process.stdin.writable) this.process.stdin.write(`${JSON.stringify({ type: 'extension_ui_response', id: record.id, cancelled: true })}\n`, () => {});
       } else if (typeof record.type === 'string') {
         this.onEvent(record);
       }
@@ -133,7 +140,7 @@ class PiRpc {
 }
 
 class PiRunner {
-  constructor({ executablePath = process.env.RAILYARD_PI_PATH, env = process.env, platform = process.platform, emit = () => {}, store = null } = {}) {
+  constructor({ executablePath = process.env.RAILYARD_PI_PATH, env = process.env, platform = process.platform, emit = () => {}, store = null, extensions = false } = {}) {
     this.executablePath = executablePath;
     this.env = { ...env, PATH: buildPath(env.PATH) };
     this.platform = platform;
@@ -155,6 +162,43 @@ class PiRunner {
     this.inspectPromise = null;
     this.catalogQueue = Promise.resolve();
     this.catalogGeneration = 0;
+    // K3: whether Pi loads extensions on this host (the host's setting, off by default).
+    this.extensions = extensions === true;
+  }
+
+  // K3: turns extensions on or off. The catalog is read again, and each idle session's Pi stops
+  // so its next start uses the setting; working sessions pick it up when their Pi next starts.
+  async setExtensions(enabled) {
+    if (typeof enabled !== 'boolean') throw new Error('Invalid setting.');
+    if (enabled === this.extensions) return { changed: false };
+    this.extensions = enabled;
+    for (const sessionId of [...this.sessions.keys()]) await this.releaseSession(sessionId).catch(() => false);
+    await this.resetCatalog();
+    return { changed: true };
+  }
+
+  // K3: Pi's own commands for a running session, read when its Pi started. Empty otherwise.
+  listCommands(sessionId) {
+    validateId(sessionId, 'session');
+    const session = this.sessions.get(sessionId);
+    return { commands: session?.commands ? session.commands.map((command) => ({ ...command })) : [] };
+  }
+
+  // Pi's get_commands, cleaned, plus the project's own templates and skills that Pi left out
+  // because it does not trust the folder: shown as needing approval in Pi, never offered.
+  async readCommands(worker, directory) {
+    let data;
+    try { data = await worker.request('get_commands', {}, 10_000); } catch { return []; }
+    const commands = cleanPiCommands(data, { extensions: this.extensions });
+    const projectLoaded = Array.isArray(data?.commands) && data.commands.some((command) => command?.sourceInfo?.scope === 'project');
+    if (projectLoaded) return commands;
+    const offered = new Set(commands.map(({ name }) => name.toLowerCase()));
+    for (const name of await projectResources(directory)) {
+      if (offered.has(name.toLowerCase())) continue;
+      offered.add(name.toLowerCase());
+      commands.push({ name, description: '', source: name.startsWith('skill:') ? 'skill' : 'prompt', needsApproval: true });
+    }
+    return cleanPiCommands({ commands }, { extensions: this.extensions, keepApproval: true });
   }
 
   // Forgets the cached model catalog and closes its Pi process, so the next inspect() starts
@@ -202,7 +246,7 @@ class PiRunner {
     }
 
     if (this.closing) throw new Error(`${PRODUCT_NAME} is closing.`);
-    const catalog = new PiRpc(executable, homedir(), this.env);
+    const catalog = new PiRpc(executable, homedir(), this.env, () => {}, catalogArgs(this.extensions));
     catalog.generation = this.catalogGeneration;
     this.track(catalog);
     this.catalog = catalog;
@@ -456,7 +500,7 @@ class PiRunner {
     const executable = this.catalog?.process.spawnfile || await findPi(this.executablePath, this.env.PATH);
     if (!executable) throw new Error(`Pi was not found. Install Pi or set RAILYARD_PI_PATH, then restart ${PRODUCT_NAME}.`);
     if (this.closing) throw new Error(`${PRODUCT_NAME} is closing.`);
-    const worker = new PiRpc(executable, directory, this.env, (event) => this.handleEvent(sessionId, event), workerArgs(sessionId));
+    const worker = new PiRpc(executable, directory, this.env, (event) => this.handleEvent(sessionId, event), workerArgs(sessionId, this.extensions));
     this.track(worker);
     try {
       const available = await worker.request('get_available_models');
@@ -475,8 +519,9 @@ class PiRunner {
       const manual = this.manualName(sessionId);
       if (manual && state?.sessionName !== manual) await worker.request('set_session_name', { name: manual }).catch(() => {});
       const named = Boolean(manual) || Boolean(saved) || (typeof state?.sessionName === 'string' && state.sessionName.length > 0);
+      const commands = await this.readCommands(worker, directory);
       if (this.cancelledStarts.delete(sessionId)) throw new Error('Pi session startup was stopped.');
-      this.sessions.set(sessionId, { worker, cwd: directory, named, activeTurn: null, hasPrompt: false, configuring: false, stopRequested: false, stopping: false, turnFailed: false, turnError: undefined, authenticatedModels: new Set([modelId]) });
+      this.sessions.set(sessionId, { worker, cwd: directory, named, commands, activeTurn: null, hasPrompt: false, configuring: false, stopRequested: false, stopping: false, turnFailed: false, turnError: undefined, authenticatedModels: new Set([modelId]) });
       return { sessionId };
     } catch (error) {
       await worker.close();
@@ -530,8 +575,14 @@ class PiRunner {
 
       session.configuring = false;
       const startedAt = new Date().toISOString();
-      await session.worker.request('prompt', { message }, 15_000);
+      const accepted = await session.worker.request('prompt', { message }, 15_000);
       this.recordAccepted(sessionId, session, { turnId, message, modelId, thinkingLevel, delivery, startedAt });
+      // K3: Pi ran an extension command itself ("handled"): no turn starts and none settles.
+      if (accepted?.disposition === 'handled' && session.activeTurn === turnId) {
+        session.activeTurn = null;
+        this.recordSettled(sessionId, session, turnId, 'done', 'idle');
+        this.emit({ type: 'settled', sessionId, turnId, aborted: false, failed: false });
+      }
       if (!session.named) {
         session.named = true;
         session.worker.request('set_session_name', { name: this.manualName(sessionId) ?? sessionTitle(message) }).catch(() => {});
@@ -777,4 +828,30 @@ function safeToolName(name) {
   return /^[a-zA-Z0-9_-]{1,32}$/u.test(name) ? name : 'tool';
 }
 
-module.exports = { PiRunner, PiRpc, findPi, MIN_PI_VERSION, SAFE_EFFORTS, CATALOG_ARGS, workerArgs, buildPath, isSupportedVersion, sessionTitle, validateId, canonicalDirectory };
+// K3: the names of a project folder's own prompt templates and skills, the ones Pi loads only
+// from a folder it trusts: <cwd>/.pi/prompts/*.md, <cwd>/.pi/skills/<name>/SKILL.md, and
+// .agents/skills/<name>/SKILL.md in the folder or a parent (not the one in the home folder).
+// Only names are read, never a file's contents.
+async function projectResources(directory) {
+  const names = [];
+  const list = async (dir) => { try { return (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name)); } catch { return []; } };
+  const skills = async (dir) => {
+    for (const entry of await list(dir)) {
+      if (entry.isDirectory() && await access(join(dir, entry.name, 'SKILL.md')).then(() => true, () => false)) names.push(`skill:${entry.name}`);
+    }
+  };
+  for (const entry of await list(join(directory, '.pi', 'prompts'))) {
+    if (entry.isFile() && entry.name.endsWith('.md')) names.push(entry.name.slice(0, -3));
+  }
+  await skills(join(directory, '.pi', 'skills'));
+  const home = homedir();
+  for (let dir = directory, depth = 0; depth < 64; depth++) {
+    if (dir !== home) await skills(join(dir, '.agents', 'skills'));
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return names;
+}
+
+module.exports = { PiRunner, PiRpc, findPi, MIN_PI_VERSION, SAFE_EFFORTS, CATALOG_ARGS, catalogArgs, workerArgs, buildPath, isSupportedVersion, sessionTitle, validateId, canonicalDirectory };

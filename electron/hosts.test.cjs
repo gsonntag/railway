@@ -138,7 +138,7 @@ test('hosts.json, remove confirmation, and input validation', async (t) => {
   const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
   assert.deepEqual(Object.keys(handlers).filter((name) => name.startsWith('hosts:')).sort(), [
     'hosts:accept-host-key', 'hosts:add', 'hosts:apply-pi-setup-copy', 'hosts:cancel-host-key', 'hosts:cancel-pi-setup-copy', 'hosts:close-terminal', 'hosts:connect', 'hosts:disconnect', 'hosts:enable-linger', 'hosts:list', 'hosts:list-directories',
-    'hosts:plan-pi-setup-copy', 'hosts:reload-environment', 'hosts:remove', 'hosts:remove-railyard', 'hosts:scan-host-key', 'hosts:set-auto-reconnect', 'hosts:terminals', 'hosts:test-pi',
+    'hosts:plan-pi-setup-copy', 'hosts:reload-environment', 'hosts:remove', 'hosts:remove-railyard', 'hosts:scan-host-key', 'hosts:set-auto-reconnect', 'hosts:set-extensions', 'hosts:terminals', 'hosts:test-pi',
   ]);
   // H6: the host panel's actions take a host ID only, and removal an explicit true.
   for (const channel of ['hosts:reload-environment', 'hosts:test-pi', 'hosts:remove-railyard']) {
@@ -523,4 +523,58 @@ test('J: a remote session is renamed on its relay, a second registry sees it, an
     await assert.rejects(() => handlers['local:rename-session'](id, name), /identifier|session name/u);
   }
   assert.equal(meta().title, 'Sent on reconnect');
+});
+
+test('K3: "Load Pi extensions" is validated by host ID, saved per host, and reaches the relay now and on each connect', async (t) => {
+  const argsLog = join(require('node:os').tmpdir(), `railyard-k3-hosts-${process.pid}-${Date.now()}.log`);
+  t.after(() => fs.rmSync(argsLog, { force: true }));
+  const ctx = await setup(t, { env: { RAILYARD_FAKE_ARGS_LOG: argsLog } });
+  const handlers = createLocalHandlers({ hosts: ctx.registry, store: ctx.store, chooseFolder: async () => null });
+  for (const [hostId, enabled, pattern] of [['../x', true, /Invalid host identifier/u], [42, true, /Invalid host identifier/u], [null, true, /Invalid host identifier/u],
+    ['local', 'yes', /Invalid setting/u], [HOST_A, 1, /Invalid setting/u], [HOST_A, true, /not in/u]]) {
+    await assert.rejects(handlers['hosts:set-extensions'](hostId, enabled), pattern, JSON.stringify([hostId, enabled]));
+  }
+  assert.equal(fs.existsSync(join(ctx.userData, 'settings.json')), false);
+
+  // This computer: app settings, and the local Pi's setting.
+  assert.equal((await handlers['local:inspect']()).extensions, false);
+  assert.deepEqual(await handlers['hosts:set-extensions']('local', true), { extensions: true });
+  assert.deepEqual(JSON.parse(fs.readFileSync(join(ctx.userData, 'settings.json'), 'utf8')), { localExtensions: true, version: 1 });
+  assert.equal(ctx.registry.local.server.extensions, true);
+  assert.equal((await handlers['local:inspect']()).extensions, true);
+
+  // A saved host: hosts.json. Set while disconnected, it is sent when Railyard connects.
+  const host = await ctx.registry.add('dev@kilo', 'Kilo');
+  await ctx.registry.disconnect(host.id);
+  assert.equal(ctx.registry.list()[0].extensions, false);
+  assert.deepEqual(await handlers['hosts:set-extensions'](host.id, true), { extensions: true });
+  assert.equal(JSON.parse(fs.readFileSync(join(ctx.userData, 'hosts.json'), 'utf8')).hosts[0].extensions, true);
+  assert.equal(ctx.registry.list()[0].extensions, true);
+  assert.ok(ctx.events.some((event) => event.type === 'host' && event.host.extensions === true));
+  const agent = join(ctx.fixture.home('kilo'), '.pi', 'agent');
+  fs.mkdirSync(join(agent, 'extensions'), { recursive: true });
+  fs.writeFileSync(join(agent, 'extensions', 'fixture-hello.js'), 'export default function () {}\n');
+  fs.mkdirSync(join(ctx.fixture.home('kilo'), 'work'), { recursive: true });
+  await ctx.registry.connect(host.id);
+  ctx.registry.openSession('k3-remote', host.id);
+  await ctx.registry.startSession({ sessionId: 'k3-remote', hostId: host.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  const workers = () => fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.args?.includes('--session-id'));
+  assert.equal(workers().at(-1).args.includes('--no-extensions'), false);
+  assert.deepEqual((await handlers['local:list-commands']('k3-remote')).commands, [{ name: 'fixture-hello', description: 'Extension command fixture-hello', source: 'extension' }]);
+  await assert.rejects(handlers['local:list-commands']('../x'), /identifier/u);
+
+  // Turned off while connected: the relay hears it at once and stops the idle Pi.
+  await handlers['hosts:set-extensions'](host.id, false);
+  assert.equal('extensions' in JSON.parse(fs.readFileSync(join(ctx.userData, 'hosts.json'), 'utf8')).hosts[0], false);
+  assert.deepEqual(await handlers['local:list-commands']('k3-remote'), { commands: [] });
+  await ctx.registry.startSession({ sessionId: 'k3-remote', hostId: host.id, cwd: '~/work', modelId: MODEL, thinkingLevel: 'low' });
+  assert.ok(workers().at(-1).args.includes('--no-extensions'));
+  assert.deepEqual(await handlers['local:list-commands']('k3-remote'), { commands: [] });
+
+  // Both settings survive a relaunch.
+  await handlers['hosts:set-extensions'](host.id, true);
+  await ctx.registry.close();
+  ctx.reopen();
+  assert.equal(ctx.registry.local.server.extensions, true);
+  assert.equal(ctx.registry.list()[0].extensions, true);
 });

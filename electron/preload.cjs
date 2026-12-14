@@ -15,6 +15,7 @@ const api = Object.freeze({
   runCommand: (sessionId, command, args) => ipcRenderer.invoke('local:run-command', sessionId, command, args),
   // K2: /new on this computer: a project ID for a session's folder, found by main.
   projectFromSession: (sessionId) => ipcRenderer.invoke('local:project-from-session', sessionId),
+  listCommands: (sessionId) => ipcRenderer.invoke('local:list-commands', sessionId),
   listSessions: () => ipcRenderer.invoke('local:list-sessions'),
   loadSession: (sessionId) => ipcRenderer.invoke('local:load-session', sessionId),
   openSession: (sessionId, hostId) => ipcRenderer.invoke('local:open-session', sessionId, hostId),
@@ -29,6 +30,7 @@ const api = Object.freeze({
     disconnect: (hostId) => ipcRenderer.invoke('hosts:disconnect', hostId),
     listDirectories: (hostId, path) => ipcRenderer.invoke('hosts:list-directories', hostId, path),
     setAutoReconnect: (hostId, enabled) => ipcRenderer.invoke('hosts:set-auto-reconnect', hostId, enabled),
+    setExtensions: (hostId, enabled) => ipcRenderer.invoke('hosts:set-extensions', hostId, enabled),
     planPiSetupCopy: (hostId, direction) => ipcRenderer.invoke('hosts:plan-pi-setup-copy', hostId, direction),
     applyPiSetupCopy: (token, choices) => ipcRenderer.invoke('hosts:apply-pi-setup-copy', token, choices),
     cancelPiSetupCopy: (token) => ipcRenderer.invoke('hosts:cancel-pi-setup-copy', token),

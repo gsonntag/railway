@@ -21,7 +21,7 @@ Defaults chosen for this plan (change them before starting if needed):
   - `models.json`: custom providers (`baseUrl`, `api`, `apiKey`, `models`).
   - `settings.json`: the model selection (`enabledModels`) and, if present, the default provider, model and thinking level.
 
-  Nothing else is copied: no sessions, extensions, packages, skills, memory, keybindings or caches. Railyard runs Pi with `--no-extensions --no-skills --no-mcp` anyway.
+  Nothing else is copied: no sessions, extensions, packages, skills, memory, keybindings or caches. Railyard runs Pi with `--no-mcp`, and with `--no-extensions` unless the host's "Load Pi extensions" setting is on (item K3).
 - **One-shot transport.** The host side is a new subcommand of the relay file Railyard already installs, `railyard-relay pi-setup <summary|export|apply>`. It is run over SSH with its payload on stdin and its result on stdout. It needs no running daemon, so it works before Pi is signed in (when `connect` stops at `pi_signin` or `no-models`).
 - **Secrets stay in Electron's main process.** The renderer only sees a summary: provider names, kinds, model counts and a same/different/missing status per provider. It never sees key values, `baseUrl` secrets or tokens.
 

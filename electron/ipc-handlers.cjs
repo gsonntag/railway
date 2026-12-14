@@ -110,6 +110,8 @@ function createHostHandlers({ hosts, store, chooseFolder, chooseExportPath }) {
     'local:rename-session': async (sessionId, name) => hosts.renameSession(...renameArgs(sessionId, name)),
     'local:run-command': async (sessionId, command, args) => hosts.runCommand(...commandArgs(sessionId, command, args), chooseExportPath),
     'local:project-from-session': async (sessionId) => hosts.projectFromSession(validateSessionId(sessionId)),
+    // K3: Pi's own commands for a session whose Pi runs (names and descriptions, no paths).
+    'local:list-commands': async (sessionId) => hosts.listCommands(validateSessionId(sessionId)),
     'local:open-session': async (sessionId, hostId) => hosts.openSession(sessionId === null ? null : sessionId, optionalHostId(hostId)),
     'local:list-sessions': async () => (store ? store.list() : [])
       .filter((entry) => entry.host?.kind === 'local' || (entry.host?.kind === 'ssh' && typeof entry.host.id === 'string'))
@@ -130,6 +132,12 @@ function createHostHandlers({ hosts, store, chooseFolder, chooseExportPath }) {
     'hosts:disconnect': async (hostId) => hosts.disconnect(hostId),
     'hosts:list-directories': (hostId, path) => hosts.listDirectories(hostId, path),
     'hosts:set-auto-reconnect': async (hostId, enabled) => hosts.setAutoReconnect(hostId, enabled),
+    // K3: "Load Pi extensions on <host>", for 'local' (This computer) or a saved host's ID.
+    'hosts:set-extensions': async (hostId, enabled) => {
+      if (hostId !== 'local') validateHostId(hostId);
+      if (typeof enabled !== 'boolean') throw new Error('Invalid setting.');
+      return hosts.setExtensions(hostId, enabled);
+    },
     // The host panel's list of terminals still open on a host, and closing one. No output.
     'hosts:terminals': async (hostId) => hosts.listTerminals(hostId),
     'hosts:close-terminal': async (hostId, terminalId) => {
@@ -177,6 +185,7 @@ function createLocalHandlers({ server, store, chooseFolder, chooseExportPath, ho
     'local:rename-session': async (sessionId, name) => server.renameSession(...renameArgs(sessionId, name)),
     'local:run-command': async (sessionId, command, args) => server.runSessionCommand(...commandArgs(sessionId, command, args), chooseExportPath),
     'local:project-from-session': async (sessionId) => { validateSessionId(sessionId); return server.projectFromSession(sessionId); },
+    'local:list-commands': async (sessionId) => server.listCommands(validateSessionId(sessionId)),
     'local:list-sessions': async () => (store ? store.list() : [])
       .filter((entry) => entry.host?.kind === 'local')
       .map((entry) => pick(entry, ENTRY_FIELDS)),

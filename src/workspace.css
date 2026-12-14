@@ -283,6 +283,7 @@ li[aria-disabled='true'] .slash-name, li[aria-disabled='true'] .slash-descriptio
 .folder-chooser-actions { justify-content: flex-end; }
 .host-setting { display: flex; align-items: flex-start; gap: 6px; color: var(--muted); line-height: 1.35; cursor: pointer; }
 .host-setting input { margin: 1px 0 0; accent-color: var(--accent); }
+.host-setting-note { margin: 4px 0 0 20px; font-size: 12px; }
 
 /* Copying a Pi setup */
 .banner-action + .banner-action { margin-left: 0; }

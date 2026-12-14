@@ -9,7 +9,7 @@ const { join } = require('node:path');
 const { SshHost, HostError, validateAlias, checkRuntime, checkAuthInfo, checkLevels, checkListing } = require('./ssh-host.cjs');
 const { validNodePath, VERSION_PATTERN: NODE_VERSION_PATTERN } = require('./host-node.cjs');
 const { piRecord } = require('./host-pi.cjs');
-const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState, cleanErrorMessage, cleanSessionName, cleanCommandResult } = require('../relay/protocol.cjs');
+const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState, cleanErrorMessage, cleanSessionName, cleanCommandResult, cleanPiCommands } = require('../relay/protocol.cjs');
 const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-runner.cjs');
 const { agentDir, piModelsCheck, piModelList } = require('../runner/pi-setup.cjs');
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
@@ -130,14 +130,14 @@ class RemoteHost extends EventEmitter {
 
   // What every SshHost for this host is made with.
   sshOptions() {
-    return { id: this.id, alias: this.record.alias, relay: this.relay, env: this.env, recordedNode: this.record.node ?? null, nodeCacheDir: this.nodeCacheDir, recordedPi: this.record.pi ?? null };
+    return { id: this.id, alias: this.record.alias, relay: this.relay, env: this.env, recordedNode: this.record.node ?? null, nodeCacheDir: this.nodeCacheDir, recordedPi: this.record.pi ?? null, extensions: this.record.extensions === true };
   }
   get connected() { return this.status === 'connected' && Boolean(this.ssh?.connected); }
 
   info() {
     const { id, label, alias, autoReconnect } = this.record;
     // The code lets the window offer a fix, e.g. copying a Pi setup when Pi isn't signed in.
-    return { id, kind: 'ssh', label, alias, autoReconnect, status: this.status, ...(this.message ? { message: this.message } : {}), ...(this.code && this.status !== 'connected' ? { code: this.code } : {}),
+    return { id, kind: 'ssh', label, alias, autoReconnect, extensions: this.record.extensions === true, status: this.status, ...(this.message ? { message: this.message } : {}), ...(this.code && this.status !== 'connected' ? { code: this.code } : {}),
       ...(this.steps ? { steps: this.steps.map((step) => ({ ...step, ...(step.action ? { action: { ...step.action } } : {}), ...(step.log ? { log: [...step.log] } : {}) })) } : {}),
       ...(this.record.removed ? { removed: true } : {}),
       ...(this.environment && this.status === 'connected' ? { environment: { ...this.environment, message: environmentMessage(this.environment, label) } } : {}) };
@@ -251,7 +251,10 @@ class HostRegistry {
   constructor({ dir, localServer, store, relay = null, env = process.env, emit = () => {}, makeSsh = (options) => new SshHost(options), retryBaseMs, retryMaxMs, idleMs, localAgentDir } = {}) {
     this.path = join(dir, 'hosts.json');
     this.dir = dir;
+    // K3: this computer's own settings (<userData>/settings.json): whether its Pi loads extensions.
+    this.settingsPath = join(dir, 'settings.json');
     this.local = new LocalHost(localServer);
+    if (localServer) localServer.extensions = this.readSettings().localExtensions === true;
     this.store = store;
     this.relay = relay;
     this.env = env;
@@ -293,14 +296,14 @@ class HostRegistry {
         validateAlias(record.alias);
         const node = nodeRecord(record.node);
         const pi = piRecord(record.pi);
-        this.addRemote({ id: record.id, kind: 'ssh', label: validateLabel(record.label, record.alias), alias: record.alias, autoReconnect: record.autoReconnect === true, ...(node ? { node } : {}), ...(pi ? { pi } : {}), ...(record.removed === true ? { removed: true } : {}) });
+        this.addRemote({ id: record.id, kind: 'ssh', label: validateLabel(record.label, record.alias), alias: record.alias, autoReconnect: record.autoReconnect === true, ...(record.extensions === true ? { extensions: true } : {}), ...(node ? { node } : {}), ...(pi ? { pi } : {}), ...(record.removed === true ? { removed: true } : {}) });
       } catch {}
     }
     return this.list();
   }
 
   save() {
-    const hosts = [...this.hosts.values()].map(({ record: { id, kind, label, alias, autoReconnect, node, pi, removed } }) => ({ id, kind, label, alias, autoReconnect, ...(node ? { node } : {}), ...(pi ? { pi } : {}), ...(removed ? { removed: true } : {}) }));
+    const hosts = [...this.hosts.values()].map(({ record: { id, kind, label, alias, autoReconnect, extensions, node, pi, removed } }) => ({ id, kind, label, alias, autoReconnect, ...(extensions ? { extensions: true } : {}), ...(node ? { node } : {}), ...(pi ? { pi } : {}), ...(removed ? { removed: true } : {}) }));
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const temp = `${this.path}.tmp-${process.pid}`;
     fs.writeFileSync(temp, `${JSON.stringify({ version: HOSTS_VERSION, hosts }, null, 2)}\n`, { mode: 0o600 });
@@ -398,6 +401,48 @@ class HostRegistry {
     return host.info();
   }
 
+  readSettings() {
+    try {
+      const data = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8'));
+      return data?.version === 1 && isObject(data) ? data : {};
+    } catch { return {}; }
+  }
+
+  writeSettings(settings) {
+    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const temp = `${this.settingsPath}.tmp-${process.pid}`;
+    fs.writeFileSync(temp, `${JSON.stringify({ ...settings, version: 1 }, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(temp, this.settingsPath);
+  }
+
+  // K3: "Load Pi extensions on <host>". This computer's setting is in settings.json, a saved
+  // host's in hosts.json. Idle Pi processes stop so the next start uses it; a connected relay
+  // hears it now, and any relay again on each connect.
+  async setExtensions(hostId, enabled) {
+    if (typeof enabled !== 'boolean') throw new Error('Invalid setting.');
+    if (hostId === LOCAL) {
+      this.writeSettings({ ...this.readSettings(), localExtensions: enabled });
+      await this.local.server.setExtensions(enabled);
+      return { extensions: enabled };
+    }
+    const host = this.remote(hostId);
+    if (enabled) host.record.extensions = true;
+    else delete host.record.extensions;
+    this.save();
+    if (host.connected && hasFeature(host, 'pi_commands')) await host.request('set_extensions', { enabled }, 30_000).catch(() => {});
+    host.emit('status', host.info());
+    return { extensions: enabled };
+  }
+
+  // K3: Pi's own commands for a session whose Pi runs. A remote session's come from its relay.
+  async listCommands(sessionId) {
+    const host = this.sessionHost(sessionId);
+    if (host === this.local) return this.local.server.listCommands(sessionId);
+    if (!host.connected || !hasFeature(host, 'pi_commands')) return { commands: [] };
+    const result = await host.request('list_commands', { sessionId }, 30_000).catch(() => null);
+    return { commands: cleanPiCommands(result, { extensions: host.record.extensions === true, keepApproval: true }) };
+  }
+
   setAutoReconnect(hostId, enabled) {
     if (typeof enabled !== 'boolean') throw new Error('Invalid setting.');
     const host = this.remote(hostId);
@@ -417,7 +462,7 @@ class HostRegistry {
 
   async inspect(hostId) {
     const host = this.host(hostId);
-    if (host === this.local) return host.inspect();
+    if (host === this.local) return { ...await host.inspect(), extensions: this.local.server.extensions === true };
     if (!host.connected) throw new HostError(`${PRODUCT_NAME} is not connected to ${host.record.label}.`, 'disconnected');
     host.runtime = checkRuntime(await host.request('inspect'));
     return host.runtime;

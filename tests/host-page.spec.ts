@@ -5,7 +5,7 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 
-type Fake = { log: string[]; local: PiRuntimeInfo; emitTerminal: (event: TerminalEvent) => void; running: RemoteTerminalInfo[] };
+type Fake = { log: string[]; local: PiRuntimeInfo; failExtensions?: boolean; emitTerminal: (event: TerminalEvent) => void; running: RemoteTerminalInfo[] };
 const DEV = '11111111-1111-4111-8111-111111111111';
 const OLD = '22222222-2222-4222-8222-222222222222';
 const models = [{ id: 'test/test-model', name: 'Test Model', provider: 'test' }];
@@ -34,7 +34,7 @@ async function openApp(page: Page, options: Options = {}, size = { width: 1280, 
       { id: OLD, kind: 'ssh', label: 'Old box', alias: 'old-box', status: 'disconnected', autoReconnect: false, message: 'Not connected.' },
     ];
     (window as unknown as { railyard: unknown }).railyard = {
-      inspect: async (hostId?: string) => !hostId ? fake.local : hostId === DEV ? { status: 'ready', version: '1.10.0', models } : { status: 'unsupported', message: 'Not connected.' },
+      inspect: async (hostId?: string) => !hostId ? (fake.log.push('inspect:local'), fake.local) : hostId === DEV ? { status: 'ready', version: '1.10.0', models } : { status: 'unsupported', message: 'Not connected.' },
       checkAuth: async () => ({ status: 'ready', provider: 'test', source: 'api-key' }),
       thinkingLevels: async () => ['low', 'medium', 'high'],
       chooseProject: async () => null,
@@ -75,6 +75,13 @@ async function openApp(page: Page, options: Options = {}, size = { width: 1280, 
         disconnect: async (id: string) => { fake.log.push(`disconnect:${id}`); return { ...hosts.find((host) => host.id === id), status: 'disconnected' }; },
         remove: async (id: string) => { fake.log.push(`remove:${id}`); return { removed: true }; },
         setAutoReconnect: async (id: string, enabled: boolean) => { fake.log.push(`auto:${id}:${enabled}`); return { ...hosts.find((host) => host.id === id), autoReconnect: enabled }; },
+        // K3: "Load Pi extensions on <host>", by host ID ('local' for This computer).
+        setExtensions: async (id: string, enabled: boolean) => {
+          fake.log.push(`extensions:${id}:${enabled}`);
+          if (fake.failExtensions) throw new Error('Could not save the setting.');
+          if (id === 'local') fake.local = { ...fake.local, extensions: enabled };
+          return { extensions: enabled };
+        },
         listDirectories: async () => ({ path: '/home/me', parent: '/home', home: '/home/me', entries: ['proj'] }),
         planPiSetupCopy: async () => { throw new Error('not used'); },
         applyPiSetupCopy: async () => { throw new Error('not used'); },
@@ -304,4 +311,33 @@ test('E2: the host page with a terminal fits 850 × 560', async ({ page }) => {
   expect(box!.x + box!.width).toBeLessThanOrEqual(850);
   expect(box!.height).toBeGreaterThanOrEqual(200);
   await page.screenshot({ path: `review/host-page-850x560-${process.platform}.png`, caret: 'hide' });
+});
+
+test('K3: each host page has "Load Pi extensions on <host>", off by default, with a note; it is saved by host ID', async ({ page }) => {
+  await openApp(page);
+  await hostRow(page, /^Dev box/u).click();
+  const dev = hostPage(page, 'Dev box');
+  const devBox = dev.getByRole('checkbox', { name: 'Load Pi extensions on Dev box' });
+  await expect(devBox).not.toBeChecked();
+  await expect(dev.getByText(/Extensions run code with your account’s access on Dev box and may need Pi’s terminal UI/u)).toBeVisible();
+  await devBox.check();
+  await expect(devBox).toBeChecked();
+  expect(await log(page)).toContain(`extensions:${DEV}:true`);
+
+  // This computer's setting is its own; after a change Railyard reads Pi again (its models may change).
+  await hostRow(page, /^This computer/u).click();
+  const local = hostPage(page, 'This computer');
+  const localBox = local.getByRole('checkbox', { name: 'Load Pi extensions on This computer' });
+  await expect(localBox).not.toBeChecked();
+  const inspects = (await log(page)).filter((entry) => entry === 'inspect:local').length;
+  await localBox.check();
+  await expect(localBox).toBeChecked();
+  await expect.poll(async () => (await log(page)).filter((entry) => entry === 'inspect:local').length).toBeGreaterThan(inspects);
+  expect(await log(page)).toContain('extensions:local:true');
+
+  // A setting that could not be saved goes back.
+  await page.evaluate(() => { (window as unknown as { __fake: Fake }).__fake.failExtensions = true; });
+  await localBox.click();
+  await expect(localBox).toBeChecked();
+  expect(await log(page)).toContain('extensions:local:false');
 });

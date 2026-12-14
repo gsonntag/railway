@@ -12,6 +12,8 @@ declare global {
     version?: string;
     models?: PiModel[];
     message?: string;
+    /** K3: This computer's "Load Pi extensions" setting (only on This computer's result). */
+    extensions?: boolean;
   }
 
   interface PiAuthInfo {
@@ -65,6 +67,8 @@ declare global {
     label: string;
     alias: string;
     autoReconnect: boolean;
+    /** K3: "Load Pi extensions on <host>". Off unless turned on. */
+    extensions?: boolean;
     status: HostStatus;
     message?: string;
     /** Why the host needs attention, e.g. 'pi_signin' or 'pi_no_models'. */
@@ -415,6 +419,8 @@ declare global {
         disconnect(hostId: string): Promise<RailyardHost>;
         listDirectories(hostId: string, path?: string): Promise<RemoteFolderListing>;
         setAutoReconnect(hostId: string, enabled: boolean): Promise<RailyardHost>;
+        /** K3: whether Pi loads extensions on a host: 'local' for This computer, or a saved host's ID. */
+        setExtensions?(hostId: string, enabled: boolean): Promise<{ extensions: boolean }>;
         /** Reads both Pi setups and returns a secret-free plan. */
         planPiSetupCopy(hostId: string, direction: PiSetupDirection): Promise<PiSetupPlan>;
         /** Copies the checked providers. A checked "different" provider is replaced. */

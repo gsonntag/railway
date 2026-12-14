@@ -218,8 +218,12 @@ test('saves session workers in Pi’s session store and keeps the catalog epheme
   assert.equal(valueAfter(worker.args, '--session-id'), sessionId);
   assert.ok(!worker.args.includes('--no-session'));
   assert.equal(worker.cwd, await realpath(project));
+  // K3: session workers load Pi's prompt templates and skills; the catalog never does. Extensions
+  // and MCP stay off for both unless the host's setting turns extensions on.
+  for (const flag of ['--no-extensions', '--no-mcp', '--no-skills', '--no-prompt-templates']) assert.ok(catalog.args.includes(flag), flag);
+  for (const flag of ['--no-extensions', '--no-mcp']) assert.ok(worker.args.includes(flag), flag);
+  for (const flag of ['--no-skills', '--no-prompt-templates']) assert.ok(!worker.args.includes(flag), flag);
   for (const args of [catalog.args, worker.args]) {
-    for (const flag of ['--no-extensions', '--no-mcp', '--no-skills', '--no-prompt-templates']) assert.ok(args.includes(flag), flag);
     assert.equal(valueAfter(args, '--tools'), 'read,bash,edit,write,grep,find,ls');
     assert.equal(valueAfter(args, '--mode'), 'rpc');
   }
@@ -279,7 +283,7 @@ test('the bridge exposes no path-taking method and resumes only sessions in the 
   const fixture = await recorded(t, { RAILYARD_FAKE_ARGS_LOG: log });
   const { handlers } = fixture;
   assert.deepEqual(Object.keys(handlers).sort(), [
-    'local:archive-session', 'local:check-auth', 'local:choose-project', 'local:inspect', 'local:list-sessions', 'local:load-session',
+    'local:archive-session', 'local:check-auth', 'local:choose-project', 'local:inspect', 'local:list-commands', 'local:list-sessions', 'local:load-session',
     'local:project-from-session', 'local:prompt', 'local:rename-session', 'local:run-command', 'local:start-session', 'local:stop-session', 'local:thinking-levels', 'local:unarchive-session',
   ]);
   const workers = async () => (await readLog(log)).filter((entry) => entry.args?.includes('--session-id')).length;
@@ -729,4 +733,118 @@ test('K2: /new gets a project ID for a session\'s folder from main; the window n
   await handlers['local:start-session']({ sessionId: 'slash-4', projectId: saved.id, modelId, thinkingLevel: 'low' });
   const starts = (await readLog(fixture.log)).filter((entry) => entry.args?.includes('--session-id'));
   assert.equal(starts.at(-1).cwd, await realpath(fixture.project));
+});
+
+// ---- K3: Pi's own prompt templates, skills and (opt-in) extensions ------------------------
+
+// A temp HOME and Pi agent folder: one user prompt template, one user skill and one extension,
+// and a project with its own .pi prompt template that Pi has not been told to trust.
+async function piResources(t, { trust } = {}) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'railyard-k3-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  const agent = join(root, 'agent');
+  await mkdir(join(agent, 'prompts'), { recursive: true });
+  await mkdir(join(agent, 'skills', 'fixture-skill'), { recursive: true });
+  await mkdir(join(agent, 'extensions'), { recursive: true });
+  await mkdir(home, { recursive: true });
+  await writeFile(join(agent, 'prompts', 'fixture-review.md'), '---\ndescription: Review the fixture\n---\nReview $@\n');
+  await writeFile(join(agent, 'skills', 'fixture-skill', 'SKILL.md'), '---\nname: fixture-skill\ndescription: A fixture skill\n---\nDo the fixture thing.\n');
+  await writeFile(join(agent, 'extensions', 'fixture-hello.js'), 'export default function () {}\n');
+  const env = { HOME: home, PI_CODING_AGENT_DIR: agent };
+  return { root, home, agent, env, trust: (project, value) => writeFile(join(agent, 'trust.json'), JSON.stringify({ [project]: value })), ...(trust ? {} : {}) };
+}
+
+async function addProjectTemplate(project) {
+  await mkdir(join(project, '.pi', 'prompts'), { recursive: true });
+  await writeFile(join(project, '.pi', 'prompts', 'project-fix.md'), '---\ndescription: Fix the project\n---\nFix it\n');
+}
+
+const names = (commands) => commands.map(({ name, source, needsApproval }) => `${source}:${name}${needsApproval ? ':needs-approval' : ''}`).sort();
+
+test('K3: a session offers Pi\'s templates and skills, an unapproved project template needs approval, and extensions stay off', async (t) => {
+  const pi = await piResources(t);
+  const log = join(pi.root, 'pi.log');
+  const fixture = await recorded(t, { ...pi.env, RAILYARD_FAKE_ARGS_LOG: log, RAILYARD_FAKE_LOG_REQUESTS: '1' });
+  await addProjectTemplate(fixture.project);
+  const { handlers } = fixture;
+  // Nothing is listed for a session whose Pi has not started.
+  assert.deepEqual(await handlers['local:list-commands']('k3-session'), { commands: [] });
+  await assert.rejects(() => handlers['local:list-commands']('../x'), /identifier/u);
+  assert.deepEqual((await fixture.server.inspect()).models.map(({ id }) => id), [modelId], 'no extension model');
+
+  await handlers['local:start-session']({ sessionId: 'k3-session', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  const { commands } = await handlers['local:list-commands']('k3-session');
+  assert.deepEqual(names(commands), ['prompt:fixture-review', 'prompt:project-fix:needs-approval', 'skill:skill:fixture-skill']);
+  assert.deepEqual(commands.find(({ name }) => name === 'fixture-review'), { name: 'fixture-review', description: 'Review the fixture', source: 'prompt' });
+  assert.equal(JSON.stringify(commands).includes(pi.root), false, 'no path reaches the window');
+
+  // A template runs as an ordinary message: Pi expands it.
+  await handlers['local:prompt']({ sessionId: 'k3-session', turnId: 'turn-1', message: '/fixture-review the header', modelId, thinkingLevel: 'low' });
+  const settled = await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-1');
+  assert.equal(settled.failed, false);
+  const requests = (await readLog(log)).filter((entry) => entry.request?.type === 'prompt').map((entry) => entry.request);
+  assert.deepEqual(requests, [{ type: 'prompt', slash: 'fixture-review' }]);
+
+  // Pi never approved the project's folder, and nothing approved it for Pi.
+  await assert.rejects(() => readFile(join(pi.agent, 'trust.json')), { code: 'ENOENT' });
+  const starts = (await readLog(log)).filter((entry) => entry.args?.includes('--mode'));
+  for (const { args } of starts) {
+    assert.ok(args.includes('--no-extensions'));
+    assert.equal(args.includes('--approve'), false);
+  }
+});
+
+test('K3: a project folder Pi trusts offers its template; Pi restarting reads the commands again', async (t) => {
+  const pi = await piResources(t);
+  const fixture = await recorded(t, pi.env);
+  await addProjectTemplate(fixture.project);
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'k3-trust', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  assert.ok((await handlers['local:list-commands']('k3-trust')).commands.some(({ name, needsApproval }) => name === 'project-fix' && needsApproval));
+  // The user approves the folder in Pi; the cached list holds until Pi starts again.
+  await pi.trust(await realpath(fixture.project), true);
+  assert.ok((await handlers['local:list-commands']('k3-trust')).commands.some(({ name, needsApproval }) => name === 'project-fix' && needsApproval));
+  await handlers['local:prompt']({ sessionId: 'k3-trust', turnId: 'turn-1', message: 'Save me', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-1');
+  await fixture.server.closeSessions();
+  assert.deepEqual(await handlers['local:list-commands']('k3-trust'), { commands: [] });
+  await handlers['local:start-session']({ sessionId: 'k3-trust', modelId, thinkingLevel: 'low' });
+  const project = (await handlers['local:list-commands']('k3-trust')).commands.find(({ name }) => name === 'project-fix');
+  assert.deepEqual(project, { name: 'project-fix', description: 'Fix the project', source: 'prompt' });
+});
+
+test('K3: with extensions on, Pi loads them: an extension command and model appear, and the command settles as handled', async (t) => {
+  const pi = await piResources(t);
+  const log = join(pi.root, 'pi.log');
+  const fixture = await recorded(t, { ...pi.env, RAILYARD_FAKE_ARGS_LOG: log, RAILYARD_FAKE_LOG_REQUESTS: '1' });
+  const { handlers, server } = fixture;
+  await handlers['local:start-session']({ sessionId: 'k3-before', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  assert.equal((await handlers['local:list-commands']('k3-before')).commands.some(({ source }) => source === 'extension'), false);
+
+  await server.setExtensions(true);
+  // The idle session's Pi stopped, so it starts again with extensions.
+  assert.deepEqual(await handlers['local:list-commands']('k3-before'), { commands: [] });
+  assert.ok((await server.inspect()).models.some(({ id }) => id === 'ext/ext-model'), 'the extension\'s model is offered');
+  await handlers['local:start-session']({ sessionId: 'k3-ext', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  const { commands } = await handlers['local:list-commands']('k3-ext');
+  assert.deepEqual(names(commands), ['extension:fixture-hello', 'prompt:fixture-review', 'skill:skill:fixture-skill']);
+  const starts = (await readLog(log)).filter((entry) => entry.args?.includes('--mode'));
+  const latest = (kind) => starts.filter((entry) => entry.args.includes(kind)).at(-1).args;
+  assert.equal(latest('--no-session').includes('--no-extensions'), false, 'the catalog loads extensions');
+  assert.equal(latest('--session-id').includes('--no-extensions'), false, 'the worker loads extensions');
+  assert.ok(latest('--no-session').includes('--no-skills') && latest('--no-session').includes('--no-prompt-templates'));
+  assert.ok(latest('--session-id').includes('--no-mcp'));
+
+  // Pi runs the extension command itself and starts no turn: the turn settles at once.
+  await handlers['local:prompt']({ sessionId: 'k3-ext', turnId: 'turn-1', message: '/fixture-hello world', modelId, thinkingLevel: 'low' });
+  const settled = await waitFor(fixture.events, (event) => event.type === 'settled' && event.turnId === 'turn-1');
+  assert.deepEqual([settled.aborted, settled.failed], [false, false]);
+  assert.equal(fixture.store.get('k3-ext').state, 'idle');
+
+  // Off again: extensions do not load in the next Pi.
+  await server.setExtensions(false);
+  await handlers['local:start-session']({ sessionId: 'k3-off', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  assert.equal((await handlers['local:list-commands']('k3-off')).commands.some(({ source }) => source === 'extension'), false);
+  assert.equal((await server.inspect()).models.some(({ id }) => id === 'ext/ext-model'), false);
 });
