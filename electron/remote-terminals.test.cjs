@@ -192,7 +192,8 @@ test('E2: a host terminal opens in the host\'s home by host ID, survives its win
   assert.notEqual(first.terminalId, second.terminalId);
   await waitFor(() => one.text(first.terminalId).includes('$ '));
   await handlers['terminals:input'](one.owner, first.terminalId, 'echo "at:$(pwd)"\r');
-  await waitFor(() => one.text(first.terminalId).includes(`at:${fs.realpathSync(home)}`));
+  // macOS: the temp home sits under /var, a link to /private/var, so pwd may print either.
+  await waitFor(() => [home, fs.realpathSync(home)].some((dir) => one.text(first.terminalId).includes(`at:${dir}\r`)));
   // A session's requests never name a host terminal.
   await assert.rejects(handlers['terminals:attach'](one.owner, 'remote-term', first.terminalId), /closed/u);
   assert.deepEqual((await handlers['terminals:list'](one.owner, 'remote-term')).terminals, []);

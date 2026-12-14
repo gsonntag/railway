@@ -166,7 +166,8 @@ test('E2: a host terminal starts in the relay\'s HOME, is reached by home: true 
   assert.equal(first.sessionId, undefined);
   assert.equal(first.home, true);
   await waitFor(() => one.text(first.terminalId).includes('$ '), { message: 'the first prompt' });
-  assert.equal(await run(one, home, first.terminalId, 'pwd'), fs.realpathSync(fixture.home));
+  // macOS: the temp home sits under /var, a link to /private/var, so pwd may print either.
+  assert.ok([fixture.home, fs.realpathSync(fixture.home)].includes(await run(one, home, first.terminalId, 'pwd')));
   // Its output and exit carry home: true, never a session ID.
   const seen = [];
   one.client.on('terminal', (message) => seen.push(message));
@@ -195,7 +196,7 @@ test('E2: a host terminal starts in the relay\'s HOME, is reached by home: true 
   const attached = await again.client.request('terminal_attach', { ...home, terminalId: first.terminalId });
   assert.equal(attached.home, true);
   assert.match(attached.data, /before-leaving/u);
-  assert.equal(await run(again, home, first.terminalId, 'pwd'), fs.realpathSync(fixture.home));
+  assert.ok([fixture.home, fs.realpathSync(fixture.home)].includes(await run(again, home, first.terminalId, 'pwd')));
   await again.client.request('terminal_close', { ...home, terminalId: first.terminalId });
   await again.close();
   await waitFor(() => !alive(pid), { timeout: 5_000, message: 'the relay shut down once idle' });
