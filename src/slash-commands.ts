@@ -15,6 +15,10 @@ export interface SlashEntry {
   argumentHint?: string;
   /** K3: a project-local template or skill Pi has not been allowed to load. Shown, never offered. */
   needsApproval?: boolean;
+  /** K2: an argument's entry (a model, a level) shows this instead of "/name"… */
+  label?: string;
+  /** …and puts this in the composer when chosen. */
+  insert?: string;
 }
 
 /** The app's own commands, run through Pi's RPC (never sent to the model as text). */
@@ -60,8 +64,33 @@ export function matchCommands(entries: readonly SlashEntry[], query: string): Sl
   return [...starts, ...contains];
 }
 
-/** The composer text once an entry is chosen: its name and a space, ready for arguments. */
-export const completeCommand = (entry: SlashEntry) => `/${entry.name} `;
+/** The composer text once an entry is chosen: its name and a space, ready for arguments, or
+ *  for an argument's entry the whole command. */
+export const completeCommand = (entry: SlashEntry) => entry.insert ?? `/${entry.name} `;
+
+export const BUILTIN_NAMES: ReadonlySet<string> = new Set(BUILTIN_COMMANDS.map(({ name }) => name));
+
+/** K2: "/model <id>" and "/thinking <level>" complete their argument: the command and what is
+ *  typed after its space, while that is one word. */
+export function argumentQuery(draft: string): { command: 'model' | 'thinking'; query: string } | null {
+  const match = /^\/(model|thinking) (\S*)$/u.exec(draft);
+  return match ? { command: match[1] as 'model' | 'thinking', query: match[2] } : null;
+}
+
+/** K2: the entries for an argument: the catalog's models, or the model's thinking levels. */
+export function argumentEntries(command: 'model' | 'thinking', models: readonly PiModel[], levels: readonly string[], current: string): SlashEntry[] {
+  if (command === 'model') {
+    return models.map((model) => ({ name: model.id, label: model.id, insert: `/model ${model.id}`, source: 'railyard' as const,
+      description: `${model.name} · ${model.provider}${model.id === current ? ' (current)' : ''}` }));
+  }
+  return levels.map((level) => ({ name: level, label: level, insert: `/thinking ${level}`, source: 'railyard' as const, description: level === current ? 'current' : '' }));
+}
+
+/** K2: a message that is a slash command: its name and the rest, trimmed. */
+export function parseCommand(text: string): { name: string; args: string } | null {
+  const match = /^\/([^\s/][^\s]*)(?:\s+([\s\S]*))?$/u.exec(text.trim());
+  return match ? { name: match[1], args: (match[2] ?? '').trim() } : null;
+}
 
 /** The next entry that can be chosen from `from`, moving by `step` and wrapping; -1 when none can. */
 export function nextEnabled(entries: readonly SlashEntry[], from: number, step: 1 | -1): number {

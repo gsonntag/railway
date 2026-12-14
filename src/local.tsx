@@ -8,7 +8,7 @@ import { closeTerminal, focusTerminal, onTerminalEnded, terminalBusy, terminalSh
 import { HostTerminalTabs } from './host-terminals';
 import { MAX_SESSION_NAME, cleanSessionName } from './session-name';
 import { PRODUCT_NAME } from './product';
-import { BUILTIN_COMMANDS, commandQuery, completeCommand, matchCommands, mergeCommands, nextEnabled, sourceLabel } from './slash-commands';
+import { BUILTIN_COMMANDS, BUILTIN_NAMES, argumentEntries, argumentQuery, commandQuery, completeCommand, matchCommands, mergeCommands, nextEnabled, parseCommand, sourceLabel } from './slash-commands';
 import type { SlashEntry } from './slash-commands';
 
 type TurnStatus = 'active' | 'done' | 'error' | 'stopped';
@@ -166,6 +166,8 @@ export function LocalApp() {
   const [slashPick, setSlashPick] = useState<{ sessionId: string; query: string; index: number } | null>(null);
   const [slashClosedAt, setSlashClosedAt] = useState<string | null>(null);
   const [composerFocused, setComposerFocused] = useState(false);
+  // K2: sessions whose conversation Pi is compacting: messages sent meanwhile are queued.
+  const compacting = useRef(new Set<string>());
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const undoButton = useRef<HTMLButtonElement>(null);
   const chatArea = useRef<HTMLDivElement>(null);
@@ -778,6 +780,7 @@ export function LocalApp() {
     const draftId = createSession();
     const target = hostId === LOCAL ? null : hostId;
     if (sessionsRef.current.find(({ id }) => id === draftId)?.hostId !== target) chooseHost(draftId, target);
+    return draftId;
   }
 
   /** The user chose a session: a remote one opened by the launch now connects its host. */
@@ -998,6 +1001,12 @@ export function LocalApp() {
     if (!selected || !selected.draft.trim()) return;
     const session = selected;
     setPassiveId(null);
+    // K2: the app's own slash commands run now, through Pi's RPC; they are never a message.
+    // Anything else that looks like one goes to Pi as text only if Pi listed it, or the user says so.
+    const command = parseCommand(session.draft);
+    if (command && BUILTIN_NAMES.has(command.name)) { void runBuiltin(session, command.name, command.args); return; }
+    if (command && !(session.runnerStarted && piCommands[session.id]?.some(({ name, needsApproval }) => name === command.name && !needsApproval))
+      && !window.confirm(`Send '/${command.name}' to Pi as text?`)) return;
     // A1: sending a message to an archived session unarchives it first. The unarchive request
     // reaches main before the message does.
     if (session.archivedAt) void unarchive(session.id);
@@ -1017,7 +1026,7 @@ export function LocalApp() {
       updateSession(session.id, (current) => ({ ...current, notice }));
       return;
     }
-    if (busyPhases.has(session.phase) || mode === 'queue') {
+    if (busyPhases.has(session.phase) || compacting.current.has(session.id) || mode === 'queue') {
       updateSession(session.id, (current) => {
         const queue = [...current.queue];
         if (mode === 'send') {
@@ -1029,6 +1038,111 @@ export function LocalApp() {
       return;
     }
     void runTurn(session.id, turn, false, session.draft);
+  }
+
+  // ---- K2: the app's slash commands -----------------------------------------------------
+
+  /** Starts Pi for a session that has a conversation but no running Pi in this window, as the
+   *  next message would. False (with a notice) when it cannot. */
+  async function ensureStarted(sessionId: string) {
+    const api = window.railyard;
+    const session = sessionsRef.current.find(({ id }) => id === sessionId);
+    if (!api || !session) return false;
+    if (session.runnerStarted) return true;
+    if (!session.modelId || runtimesRef.current[runtimeKey(session)]?.status !== 'ready') {
+      updateSession(sessionId, (current) => ({ ...current, notice: runtimesRef.current[runtimeKey(session)]?.message ?? 'Pi is not ready.' }));
+      return false;
+    }
+    const target = session.hostId && !session.saved ? { hostId: session.hostId, cwd: session.cwd ?? '' } : session.projectId ? { projectId: session.projectId } : {};
+    const started = await api.startSession({ sessionId, ...target, modelId: session.modelId, thinkingLevel: session.effort || 'medium' });
+    updateSession(sessionId, (current) => ({ ...current, runnerStarted: true, cwd: started.cwd ?? current.cwd }));
+    await sendUnsentName(sessionId);
+    return true;
+  }
+
+  /** Runs one of the app's commands (BUILTIN_COMMANDS) typed in a session's composer. */
+  async function runBuiltin(session: LocalSession, name: string, args: string) {
+    const api = window.railyard;
+    const sessionId = session.id;
+    const say = (notice: string) => updateSession(sessionId, (current) => ({ ...current, notice }));
+    const clear = (notice = '') => updateSession(sessionId, (current) => ({ ...current, draft: '', notice }));
+    const where = session.hostId ? hostLabel(session.hostId) : 'this computer';
+    if (name === 'model') {
+      const models = runtimesRef.current[runtimeKey(session)]?.models ?? [];
+      const model = models.find(({ id }) => id === args);
+      if (!model) { say(args ? `Pi has no model “${args}” on ${where}. Type /model and a space to see the models it offers.` : 'Type a model after /model, for example /model provider/id.'); return; }
+      updateSession(sessionId, (current) => ({ ...current, modelId: model.id, draft: '', notice: '' }));
+      if (session.runnerStarted && api?.runCommand) api.runCommand(sessionId, 'model', { modelId: model.id }).catch((error: unknown) => say(errorMessage(error)));
+      return;
+    }
+    if (name === 'thinking') {
+      const levels = session.levels;
+      if (!levels.includes(args)) { say(args ? `“${args}” is not a thinking level for this model. Choose one of: ${levels.join(', ') || 'none yet'}.` : `Type a level after /thinking: ${levels.join(', ')}.`); return; }
+      updateSession(sessionId, (current) => ({ ...current, effort: args, draft: '', notice: '' }));
+      if (session.runnerStarted && api?.runCommand) api.runCommand(sessionId, 'thinking', { level: args }).catch((error: unknown) => say(errorMessage(error)));
+      return;
+    }
+    if (name === 'name') {
+      if (!args) { say('Type a name after /name.'); return; }
+      clear();
+      void renameSession(sessionId, args);
+      return;
+    }
+    if (name === 'new') {
+      clear();
+      await newFromSession(session);
+      return;
+    }
+    // compact, stats, export and copy need the session's Pi.
+    if (!session.saved && !session.turns.length) { say(name === 'compact' ? 'Nothing to compact yet: send a message first.' : 'This session has no conversation yet: send a message first.'); return; }
+    if (name === 'compact' && (busyPhases.has(session.phase) || compacting.current.has(sessionId))) { say('Pi is working on this session. Try /compact when it finishes.'); return; }
+    if (!api?.runCommand) { say(`/${name} needs the desktop app.`); return; }
+    clear(name === 'compact' ? 'Compacting the conversation…' : '');
+    if (name === 'compact') compacting.current.add(sessionId);
+    try {
+      if (!(await ensureStarted(sessionId))) return;
+      if (name === 'compact') {
+        const result = await api.runCommand(sessionId, 'compact', args ? { instructions: args } : {});
+        say(`Pi compacted the conversation: about ${count(result.tokensBefore)} → ${count(result.estimatedTokensAfter)} tokens.`);
+      } else if (name === 'stats') {
+        say(statsNotice(await api.runCommand(sessionId, 'stats', {})));
+      } else if (name === 'export') {
+        const result = await api.runCommand(sessionId, 'export', {});
+        say(result.cancelled ? '' : `Saved this session to ${result.path}${session.hostId ? ` on ${where}` : ''}.`);
+      } else if (name === 'copy') {
+        const { text } = await api.runCommand(sessionId, 'copy', {});
+        say(text === null ? 'Pi has no reply to copy yet.' : await copyText(text) ? 'Copied Pi’s last reply.' : 'The reply could not be copied to the clipboard.');
+      }
+    } catch (error) {
+      updateSession(sessionId, (current) => ({ ...current, notice: errorMessage(error), runnerStarted: errorMessage(error) === stoppedSession ? false : current.runnerStarted }));
+    } finally {
+      if (name === 'compact') {
+        compacting.current.delete(sessionId);
+        // Messages sent while Pi compacted were queued: the first one goes now.
+        const current = sessionsRef.current.find(({ id }) => id === sessionId);
+        if (current && !busyPhases.has(current.phase) && !current.queuePaused && current.queue.length) {
+          const [turn, ...queue] = current.queue;
+          updateSession(sessionId, (latest) => ({ ...latest, queue, phase: 'starting' }));
+          void runTurn(sessionId, turn, true);
+        }
+      }
+    }
+  }
+
+  /** /new: the window's draft, on the same host and in the same folder. A local folder is named
+   *  to main by the session it came from; main gives the draft a project ID for it. */
+  async function newFromSession(session: LocalSession) {
+    const draftId = createSessionOn(session.hostId ?? LOCAL);
+    if (!session.cwd || draftId === session.id) return;
+    const folder = (projectId: string | null, cwd: string) => updateSession(draftId, (current) => current.turns.length || current.saved ? current : { ...current, projectId, cwd, notice: '' });
+    if (session.hostId) { folder(null, session.cwd); return; }
+    if (session.projectId) { folder(session.projectId, session.cwd); return; }
+    try {
+      const project = await window.railyard?.projectFromSession?.(session.id);
+      if (project) folder(project.id, project.path);
+    } catch (error) {
+      updateSession(draftId, (current) => ({ ...current, notice: errorMessage(error) }));
+    }
   }
 
   function refreshAuth(modelId: string) {
@@ -1204,9 +1318,14 @@ export function LocalApp() {
   const pageHost = hostView === LOCAL ? null : hostView ? hosts.find(({ id }) => id === hostView) : undefined;
   // K1: the slash list while "/name" is typed at the start of the message: the app's commands,
   // and Pi's once its Pi has started for this session.
-  const slashQuery = commandQuery(selected.draft);
-  const slashEntries = slashQuery === null ? [] : matchCommands(mergeCommands(BUILTIN_COMMANDS, selected.runnerStarted ? piCommands[selected.id] ?? [] : []), slashQuery);
-  const slashOpen = composerFocused && slashEntries.length > 0 && slashClosedAt !== selected.draft;
+  // K2: after "/model " or "/thinking ", the models or levels.
+  const argumentSlash = argumentQuery(selected.draft);
+  const slashQuery = argumentSlash ? `${argumentSlash.command} ${argumentSlash.query}` : commandQuery(selected.draft);
+  const slashEntries = argumentSlash ? matchCommands(argumentEntries(argumentSlash.command, runtime.models ?? [], selected.levels, argumentSlash.command === 'model' ? selected.modelId : selected.effort), argumentSlash.query)
+    : slashQuery === null ? [] : matchCommands(mergeCommands(BUILTIN_COMMANDS, selected.runnerStarted ? piCommands[selected.id] ?? [] : []), slashQuery);
+  // A command typed in full closes the list, so Enter runs it.
+  const slashTyped = slashEntries.some((entry) => completeCommand(entry).trimEnd() === selected.draft.trimEnd());
+  const slashOpen = composerFocused && slashEntries.length > 0 && !slashTyped && slashClosedAt !== selected.draft;
   const pickedIndex = slashPick && slashPick.sessionId === selected.id && slashPick.query === slashQuery ? slashPick.index : -1;
   const slashActive = slashOpen ? (slashEntries[pickedIndex] && !slashEntries[pickedIndex].needsApproval ? pickedIndex : nextEnabled(slashEntries, -1, 1)) : -1;
   const chooseSlash = (entry: SlashEntry) => {
@@ -1377,9 +1496,9 @@ export function LocalApp() {
           {slashEntries.map((entry, index) => <li key={entry.name} id={`slash-option-${index}`} role="option" aria-selected={index === slashActive}
             aria-disabled={entry.needsApproval ? true : undefined} ref={index === slashActive ? (element) => element?.scrollIntoView({ block: 'nearest' }) : undefined}
             onMouseDown={(event) => event.preventDefault()} onClick={() => { if (!entry.needsApproval) chooseSlash(entry); }}>
-            <span className="slash-label"><span className="slash-name">/{entry.name}</span>{entry.argumentHint && <span className="slash-hint">{entry.argumentHint}</span>}</span>
+            <span className="slash-label"><span className="slash-name">{entry.label ?? `/${entry.name}`}</span>{entry.argumentHint && <span className="slash-hint">{entry.argumentHint}</span>}</span>
             <span className="slash-description">{entry.needsApproval ? 'needs approval in Pi' : entry.description}</span>
-            <span className="slash-source">{sourceLabel(entry.source)}</span>
+            {!entry.label && <span className="slash-source">{sourceLabel(entry.source)}</span>}
           </li>)}
         </ul>}
         <textarea ref={composer} aria-label="Message" placeholder={remote ? `Message Pi on ${machineName}…` : 'Message Pi…'} value={selected.draft} rows={2}
@@ -1894,6 +2013,13 @@ function HostTerminals({ host, sessionTitle }: { host: RailyardHost; sessionTitl
       </li>)}
     </ul>}
   </div>;
+}
+
+// K2: numbers in notices, as "150,000".
+const count = (value: number) => Math.round(value).toLocaleString('en-US');
+function statsNotice({ tokens, cost, contextUsage }: SessionStats) {
+  const context = contextUsage && contextUsage.percent !== null ? ` · context ${Math.round(contextUsage.percent)}% of ${count(contextUsage.contextWindow)}` : '';
+  return `This session used ${count(tokens.total)} tokens (${count(tokens.input)} in, ${count(tokens.output)} out, ${count(tokens.cacheRead)} cache read, ${count(tokens.cacheWrite)} cache write) · $${cost.toFixed(2)}${context}.`;
 }
 
 function errorMessage(error: unknown) {

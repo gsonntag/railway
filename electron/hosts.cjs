@@ -9,7 +9,7 @@ const { join } = require('node:path');
 const { SshHost, HostError, validateAlias, checkRuntime, checkAuthInfo, checkLevels, checkListing } = require('./ssh-host.cjs');
 const { validNodePath, VERSION_PATTERN: NODE_VERSION_PATTERN } = require('./host-node.cjs');
 const { piRecord } = require('./host-pi.cjs');
-const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState, cleanErrorMessage, cleanSessionName } = require('../relay/protocol.cjs');
+const { ID_PATTERN, TERMINAL_ID_PATTERN, turnFromStarted, settledStatus, settledState, cleanErrorMessage, cleanSessionName, cleanCommandResult } = require('../relay/protocol.cjs');
 const { sessionTitle, validateId, findPi, buildPath } = require('../runner/pi-runner.cjs');
 const { agentDir, piModelsCheck, piModelList } = require('../runner/pi-setup.cjs');
 const { PiSetupCopies, localEnd, remoteEnd } = require('./pi-setup-copy.cjs');
@@ -726,6 +726,29 @@ class HostRegistry {
     if (!host.connected) return { title, synced: false, reason: 'disconnected' };
     if (!hasFeature(host, 'rename_session')) return { title, synced: false, reason: 'relay_outdated' };
     return this.sendTitle(host, sessionId, title);
+  }
+
+  // K2: one of the app's slash commands (checked by the IPC handler). A local session's runs in
+  // the local runner, with main's save dialog for /export; a remote one's in its host's relay
+  // (session_command), whose answer is checked again here because the host is not trusted.
+  async runCommand(sessionId, command, args, chooseExportPath) {
+    const host = this.sessionHost(sessionId);
+    if (host === this.local) return this.local.server.runSessionCommand(sessionId, command, args, chooseExportPath);
+    if (!host.connected && host.connecting) await host.connecting.catch(() => {});
+    if (!host.connected) throw new HostError(`${PRODUCT_NAME} is not connected to ${host.record.label}. Reconnect, then retry.`, 'disconnected');
+    if (!hasFeature(host, 'session_commands')) {
+      throw new HostError(`The relay running on ${host.record.label} is an older version without slash commands. It updates itself once nothing is running there: let Pi finish, then disconnect and reconnect ${host.record.label}.`, 'relay_outdated');
+    }
+    const result = await host.request('session_command', { sessionId, command, ...args }, command === 'compact' ? 16 * 60_000 : 130_000);
+    return cleanCommandResult(command, result);
+  }
+
+  // K2: /new on this computer gets a project ID for a session's folder. A remote session's
+  // folder is a path on its host, which the window already has.
+  async projectFromSession(sessionId) {
+    const host = this.sessionHost(sessionId);
+    if (host !== this.local) throw new Error('This session runs on another host.');
+    return this.local.server.projectFromSession(sessionId);
   }
 
   async sendTitle(host, sessionId, title) {

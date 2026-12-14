@@ -23,7 +23,8 @@ const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ma
 // 'rename_session' (J): a session's name given by hand, logged as a `renamed` event.
 // 'home_terminals' (E2): terminal requests take `home: true` in place of a session ID, for a
 // host terminal in the relay's own home folder.
-const FEATURES = ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session', 'home_terminals'];
+// 'session_commands' (K2): the app's slash commands for a session (session_command).
+const FEATURES = ['terminals', 'git', 'use_pi', 'shell_env', 'test_pi', 'rename_session', 'home_terminals', 'session_commands'];
 const TERMINAL_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
 const COMMIT_REQUEST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/u;
 const DIFF_VIEWS = new Set(['uncommitted', 'unpushed', 'branch']);
@@ -96,6 +97,70 @@ const dimension = (value) => Number.isInteger(value) && value >= 1 && value <= 1
 // The full check (git check-ref-format rules) runs in runner/git.cjs before git does.
 const branch = (value) => typeof value === 'string' && value.length > 0 && value.length <= 255 && !value.startsWith('-') && !/[\0\s]/u.test(value);
 
+// K2: the app's slash commands that go through Pi's RPC (/name and /new stay in the app), with
+// the arguments each takes. Compact's instructions go to Pi's compaction, never as a message.
+const MAX_COMPACT_INSTRUCTIONS = 10_000;
+const COMMAND_ARGUMENTS = {
+  instructions: (value) => typeof value === 'string' && value.length <= MAX_COMPACT_INSTRUCTIONS && !value.includes('\0'),
+  modelId,
+  level: effort,
+};
+const SESSION_COMMANDS = {
+  compact: { allowed: ['instructions'], required: [] },
+  model: { allowed: ['modelId'], required: ['modelId'] },
+  thinking: { allowed: ['level'], required: ['level'] },
+  stats: { allowed: [], required: [] },
+  export: { allowed: [], required: [] },
+  copy: { allowed: [], required: [] },
+};
+
+// Checks one command and its arguments (a plain object) and returns a fresh object with only
+// those arguments. Throws a RequestError naming what is wrong.
+function sessionCommandArgs(command, args) {
+  if (typeof command !== 'string' || !Object.hasOwn(SESSION_COMMANDS, command)) throw new RequestError('Unknown command.');
+  if (!isObject(args) || Object.getPrototypeOf(args) !== Object.prototype) throw new RequestError(`Invalid ${command} arguments.`);
+  const { allowed, required } = SESSION_COMMANDS[command];
+  const checked = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (!allowed.includes(key) || !COMMAND_ARGUMENTS[key](value)) throw new RequestError(`Invalid ${command} argument: ${key.slice(0, 40)}.`);
+    checked[key] = value;
+  }
+  for (const key of required) if (checked[key] === undefined) throw new RequestError(`Missing ${command} argument: ${key}.`);
+  return checked;
+}
+
+// K2: a command's result as the window may see it: counts, a model ID or level, an export's
+// path and Pi's last reply. Anything else (Pi's summary, its session file) is dropped. The same
+// check runs on what Pi returns and on what a host's relay sends back.
+const MAX_COPY_TEXT = 1_000_000;
+const count = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+const countOrNull = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+function cleanCommandResult(command, data) {
+  const value = isObject(data) ? data : {};
+  switch (command) {
+    case 'compact': return { tokensBefore: count(value.tokensBefore), estimatedTokensAfter: count(value.estimatedTokensAfter) };
+    case 'model': return value.applied === true && modelId(value.modelId) ? { applied: true, modelId: value.modelId } : { applied: false };
+    case 'thinking': return value.applied === true && effort(value.level) ? { applied: true, level: value.level } : { applied: false };
+    case 'stats': {
+      const tokens = isObject(value.tokens) ? value.tokens : {};
+      const messages = isObject(value.messages) ? value.messages : {};
+      const context = isObject(value.contextUsage) ? value.contextUsage : null;
+      return {
+        messages: { user: count(messages.user), assistant: count(messages.assistant), toolCalls: count(messages.toolCalls) },
+        tokens: { input: count(tokens.input), output: count(tokens.output), cacheRead: count(tokens.cacheRead), cacheWrite: count(tokens.cacheWrite), total: count(tokens.total) },
+        cost: count(value.cost),
+        contextUsage: context && countOrNull(context.contextWindow) ? { tokens: countOrNull(context.tokens), contextWindow: count(context.contextWindow), percent: countOrNull(context.percent) } : null,
+      };
+    }
+    case 'export':
+      if (value.cancelled === true) return { cancelled: true };
+      if (typeof value.path !== 'string' || !value.path.startsWith('/') || value.path.length > 4096 || /[\u0000-\u001f\u007f]/u.test(value.path)) throw new RequestError('Pi did not say where it saved the export.', 'invalid_response');
+      return { path: value.path };
+    case 'copy': return { text: typeof value.text === 'string' && value.text.length <= MAX_COPY_TEXT ? value.text : null };
+    default: throw new RequestError('Unknown command.');
+  }
+}
+
 // Every request type, with a check per allowed parameter. Unknown parameters are rejected.
 const REQUESTS = {
   hello: { protocol: (value) => Number.isInteger(value) && value > 0 && value < 1000, relayVersion: optional((value) => typeof value === 'string' && VERSION_PATTERN.test(value)) },
@@ -152,6 +217,9 @@ const REQUESTS = {
   commit_message_cancel: { requestId: (value) => typeof value === 'string' && COMMIT_REQUEST_PATTERN.test(value) },
   // J: a name given by hand. The relay cleans it again with cleanSessionName.
   rename_session: { sessionId: id, name: (value) => cleanSessionName(value) !== undefined },
+  // K2: one of the app's slash commands for a session. Which arguments go with which command is
+  // checked by sessionCommandArgs; an export's file is always named by the relay.
+  session_command: { sessionId: id, command: (value) => typeof value === 'string' && Object.hasOwn(SESSION_COMMANDS, value), ...COMMAND_ARGUMENTS },
 };
 const REQUIRED = {
   hello: ['protocol'], use_pi: ['path'], check_auth: ['modelId'], thinking_levels: ['modelId'], start_session: ['sessionId', 'modelId', 'thinkingLevel'], prompt: ['sessionId', 'turnId', 'message', 'modelId', 'thinkingLevel'], stop: ['sessionId'], subscribe: ['sessionId', 'afterSeq'], unsubscribe: ['sessionId'],
@@ -159,6 +227,7 @@ const REQUIRED = {
   terminal_resize: ['terminalId', 'cols', 'rows'], terminal_ack: ['terminalId', 'count'], terminal_busy: ['terminalId'], terminal_close: ['terminalId'],
   git_status: ['sessionId'], git_diff: ['sessionId', 'view'], git_branches: ['sessionId'], git_commit: ['sessionId', 'message'], git_push: ['sessionId'],
   commit_message: ['sessionId', 'requestId'], commit_message_cancel: ['requestId'], rename_session: ['sessionId', 'name'],
+  session_command: ['sessionId', 'command'],
 };
 
 // A terminal request names its owner: a session, or (E2) the host's home. One of them is
@@ -182,6 +251,10 @@ function parseRequest(line) {
   for (const key of REQUIRED[type] ?? []) if (params[key] === undefined) fail(`Missing ${type} parameter: ${key}.`);
   if (params.home !== undefined && params.sessionId !== undefined) fail(`Invalid ${type} parameter: home.`);
   if (TERMINAL_OWNER.has(type) && params.home === undefined && params.sessionId === undefined) fail(`Missing ${type} parameter: sessionId.`);
+  if (type === 'session_command') {
+    const { sessionId: _session, command, ...args } = params;
+    try { sessionCommandArgs(command, args); } catch (error) { fail(`Invalid session_command parameter: ${error.message}`); }
+  }
   return { id: requestId, type, params };
 }
 
@@ -261,5 +334,5 @@ function turnsFromEvents(events) {
 
 module.exports = {
   PROTOCOL_VERSION, MAX_LINE_BYTES, MAX_ERROR_MESSAGE, cleanErrorMessage, MAX_SESSION_NAME, cleanSessionName, ID_PATTERN, VERSION_PATTERN, FEATURES, TERMINAL_ID_PATTERN, MAX_TERMINAL_INPUT, MAX_COMMIT_MESSAGE, RequestError, LineReader, splitsPair,
-  parseRequest, turnFromStarted, settledStatus, settledState, applyEvent, turnsFromEvents,
+  parseRequest, SESSION_COMMANDS, sessionCommandArgs, cleanCommandResult, turnFromStarted, settledStatus, settledState, applyEvent, turnsFromEvents,
 };

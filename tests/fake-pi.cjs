@@ -175,9 +175,16 @@ process.stdin.on('data', (chunk) => {
 // a prompt's text), so tests can check the model and thinking level a call used.
 function logRequest(request) {
   if (process.env.RAILYARD_FAKE_LOG_REQUESTS !== '1') return;
-  const { type, provider, modelId, level } = request;
-  log({ request: { type, ...(provider ? { provider } : {}), ...(modelId ? { modelId } : {}), ...(level ? { level } : {}) } });
+  const { type, provider, modelId, level, customInstructions, outputPath } = request;
+  log({ request: { type, ...(provider ? { provider } : {}), ...(modelId ? { modelId } : {}), ...(level ? { level } : {}),
+    // K2: whether compact got instructions, and where export_html was told to write (a path, never content).
+    ...(customInstructions !== undefined ? { instructions: true } : {}), ...(outputPath ? { outputPath } : {}) } });
 }
+// K2: what Pi's own session RPCs report. The last assistant reply, token totals and a count of
+// compactions, as Pi's get_last_assistant_text, get_session_stats and compact would.
+let lastAssistantText = null;
+let compactions = 0;
+const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 // "Let AI write it": a prompt starting with runner/commit-message.cjs's instruction gets a commit
 // message back. RAILYARD_FAKE_COMMIT_MESSAGE replaces the reply, RAILYARD_FAKE_COMMIT_DELAY_MS
@@ -238,6 +245,30 @@ async function handle(request) {
       return respond(request, { model: currentModel });
     case 'get_available_thinking_levels': return respond(request, { levels: ['low', 'medium', 'high'] });
     case 'set_thinking_level': return respond(request);
+    // K2: Pi's session RPCs behind the app's slash commands. RAILYARD_FAKE_COMPACT_DELAY_MS
+    // delays compact; RAILYARD_FAKE_COMPACT_FAIL=1 makes it fail as Pi does with nothing to compact.
+    case 'compact': {
+      await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_COMPACT_DELAY_MS || 20)));
+      if (process.env.RAILYARD_FAKE_COMPACT_FAIL === '1' || messages === 0) return send({ id: request.id, type: 'response', command: request.type, success: false, error: 'Nothing to compact' });
+      compactions++;
+      const tokensBefore = usage.input + usage.output;
+      return respond(request, { summary: `Summary ${compactions}${request.customInstructions ? ' (focused)' : ''}`, firstKeptEntryId: 'entry-1', tokensBefore, estimatedTokensAfter: Math.round(tokensBefore / 4),
+        usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 } }, details: {} });
+    }
+    case 'get_session_stats': {
+      const total = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+      return respond(request, { sessionFile: sessionFile ?? '/tmp/fake-session.jsonl', sessionId: sessionIndex >= 0 ? args[sessionIndex + 1] : 'none',
+        userMessages: messages, assistantMessages: messages, toolCalls: messages, toolResults: messages, totalMessages: messages * 4,
+        tokens: { ...usage, total }, cost: Math.round(total * 0.0003 * 100) / 100, contextUsage: { tokens: Math.round(total / (compactions + 1)), contextWindow: 200000, percent: Math.round(total / (compactions + 1) / 2000) } });
+    }
+    case 'export_html': {
+      const path = request.outputPath || join(process.cwd(), `pi-session-${Date.now()}.html`);
+      try { require('node:fs').writeFileSync(path, `<!doctype html><title>Pi session</title><p>${messages} messages</p>\n`); } catch (error) {
+        return send({ id: request.id, type: 'response', command: request.type, success: false, error: error.message });
+      }
+      return respond(request, { path });
+    }
+    case 'get_last_assistant_text': return respond(request, { text: lastAssistantText });
     case 'prompt': {
       if (process.env.RAILYARD_FAKE_ACCEPT_DELAY_MS) await new Promise((resolve) => setTimeout(resolve, Number(process.env.RAILYARD_FAKE_ACCEPT_DELAY_MS)));
       respond(request, { disposition: 'started' });
@@ -303,6 +334,9 @@ async function handle(request) {
         }
         if (cancelled()) return;
         saveMessage('assistant', text);
+        lastAssistantText = text;
+        usage.input += 1000 + request.message.length;
+        usage.output += text.length;
         send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } });
         send({ type: 'agent_settled', aborted: false });
         active = false;

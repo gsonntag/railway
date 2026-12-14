@@ -3,7 +3,7 @@
 const { assertWorkspaceFrame } = require('./bridge-guard.cjs');
 const { validateSessionId } = require('./session-store.cjs');
 const { validateHostId } = require('./hosts.cjs');
-const { TERMINAL_ID_PATTERN, cleanSessionName } = require('../relay/protocol.cjs');
+const { TERMINAL_ID_PATTERN, cleanSessionName, sessionCommandArgs } = require('../relay/protocol.cjs');
 const { PRODUCT_NAME } = require('../product.cjs');
 
 const ENTRY_FIELDS = ['id', 'title', 'titleSource', 'titlePending', 'cwd', 'modelId', 'effort', 'createdAt', 'updatedAt', 'state', 'archivedAt'];
@@ -84,9 +84,17 @@ function renameArgs(sessionId, name) {
   return [sessionId, title];
 }
 
+// K2: a slash command by session ID: a command name from a fixed set and only that command's
+// arguments (relay/protocol.cjs sessionCommandArgs), checked here before main sees them. No
+// command takes a path: an export's file is chosen in main's save dialog.
+function commandArgs(sessionId, command, args) {
+  validateSessionId(sessionId);
+  return [sessionId, command, sessionCommandArgs(command, args)];
+}
+
 // With a host registry, session methods are routed to each session's host (from the cache,
 // or the hostId given for a new session) and the hosts:* methods are added.
-function createHostHandlers({ hosts, store, chooseFolder }) {
+function createHostHandlers({ hosts, store, chooseFolder, chooseExportPath }) {
   // Every handler is async, so invalid input always becomes a rejected promise.
   const handlers = {
     'local:inspect': (hostId) => hosts.inspect(optionalHostId(hostId)),
@@ -100,6 +108,8 @@ function createHostHandlers({ hosts, store, chooseFolder }) {
     'local:prompt': (options) => hosts.prompt(options),
     'local:stop-session': (sessionId) => hosts.stopSession(sessionId),
     'local:rename-session': async (sessionId, name) => hosts.renameSession(...renameArgs(sessionId, name)),
+    'local:run-command': async (sessionId, command, args) => hosts.runCommand(...commandArgs(sessionId, command, args), chooseExportPath),
+    'local:project-from-session': async (sessionId) => hosts.projectFromSession(validateSessionId(sessionId)),
     'local:open-session': async (sessionId, hostId) => hosts.openSession(sessionId === null ? null : sessionId, optionalHostId(hostId)),
     'local:list-sessions': async () => (store ? store.list() : [])
       .filter((entry) => entry.host?.kind === 'local' || (entry.host?.kind === 'ssh' && typeof entry.host.id === 'string'))
@@ -151,8 +161,8 @@ function createHostHandlers({ hosts, store, chooseFolder }) {
   return Object.fromEntries(Object.entries(handlers).map(([channel, handler]) => [channel, async (...args) => handler(...args)]));
 }
 
-function createLocalHandlers({ server, store, chooseFolder, hosts }) {
-  if (hosts) return createHostHandlers({ hosts, store, chooseFolder });
+function createLocalHandlers({ server, store, chooseFolder, chooseExportPath, hosts }) {
+  if (hosts) return createHostHandlers({ hosts, store, chooseFolder, chooseExportPath });
   return {
     'local:inspect': () => server.inspect(),
     'local:check-auth': (modelId) => server.checkAuth(modelId),
@@ -165,6 +175,8 @@ function createLocalHandlers({ server, store, chooseFolder, hosts }) {
     'local:prompt': (options) => server.prompt(options),
     'local:stop-session': (sessionId) => server.stopSession(sessionId),
     'local:rename-session': async (sessionId, name) => server.renameSession(...renameArgs(sessionId, name)),
+    'local:run-command': async (sessionId, command, args) => server.runSessionCommand(...commandArgs(sessionId, command, args), chooseExportPath),
+    'local:project-from-session': async (sessionId) => { validateSessionId(sessionId); return server.projectFromSession(sessionId); },
     'local:list-sessions': async () => (store ? store.list() : [])
       .filter((entry) => entry.host?.kind === 'local')
       .map((entry) => pick(entry, ENTRY_FIELDS)),

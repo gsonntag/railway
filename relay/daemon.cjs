@@ -21,7 +21,7 @@ const { PRODUCT_NAME } = require('../product.cjs');
 const MINUTE = 60_000;
 const MAX_COMMIT_MESSAGES = 8;
 // Requests that start Pi or git, which wait until the user's shell environment is resolved.
-const USES_ENV = new Set(['inspect', 'check_auth', 'thinking_levels', 'start_session', 'prompt', 'commit_message', 'test_pi',
+const USES_ENV = new Set(['inspect', 'check_auth', 'thinking_levels', 'start_session', 'prompt', 'session_command', 'commit_message', 'test_pi',
   'git_status', 'git_diff', 'git_branches', 'git_commit', 'git_push']);
 const LOCK_START_GRACE_MS = 10_000;
 const envMs = (name, fallback) => {
@@ -59,6 +59,15 @@ class RelayRunner extends PiRunner {
   isAlive(sessionId) {
     // The runner forgets a session whose Pi process exited.
     return this.sessions.has(sessionId);
+  }
+}
+
+// K2: a new file in a session's folder for /export: pi-session-<time>.html, never overwriting.
+function exportPath(folder) {
+  const stamp = new Date().toISOString().replace(/[:.]/gu, '-');
+  for (let index = 1; ; index++) {
+    const path = join(folder, `pi-session-${stamp}${index > 1 ? `-${index}` : ''}.html`);
+    if (!fs.existsSync(path)) return path;
   }
 }
 
@@ -277,6 +286,7 @@ class RelayDaemon {
       case 'prompt': return this.prompt(params);
       case 'stop': return this.runner.stopSession(params.sessionId);
       case 'rename_session': return this.renameSession(params);
+      case 'session_command': return this.sessionCommand(params);
       case 'subscribe': return this.subscribe(client, requestId, params);
       case 'unsubscribe': client.subscriptions.delete(params.sessionId); return { unsubscribed: true };
       // E2: `home: true` names a host terminal, in the relay's own home folder; otherwise the
@@ -498,6 +508,35 @@ class RelayDaemon {
     }
     await this.runner.sendName(sessionId, title);
     return { title };
+  }
+
+  // K2: one of the app's slash commands for a session, through Pi's RPC (never as a message).
+  // A Pi stopped while idle starts again for it, except for /model and /thinking, which the
+  // next prompt sets anyway. An export is written into the session's folder under a new name,
+  // never a path from the client. relay.log names the command only.
+  async sessionCommand({ sessionId, command, ...args }) {
+    const meta = this.sessionLog.meta(sessionId);
+    if (!meta) throw new RequestError('This session is not on this host.', 'unknown_session');
+    const state = this.sessionState(sessionId);
+    if (command === 'compact' && (state.busy || this.runner.isWorking(sessionId))) throw new RequestError('Pi is working on this session. Try /compact when it finishes.', 'busy');
+    await this.ensureCatalog();
+    const lazy = command === 'model' || command === 'thinking';
+    if (!lazy && !this.runner.isAlive(sessionId)) {
+      await this.runner.releaseSession(sessionId).catch(() => {});
+      await this.runner.startSession({ sessionId, modelId: meta.modelId, thinkingLevel: meta.effort });
+    }
+    const outputPath = command === 'export' ? exportPath(meta.cwd) : undefined;
+    if (command === 'compact') state.busy = true;
+    clearTimeout(state.piTimer);
+    this.scheduleIdleExit();
+    try {
+      const result = await this.runner.runCommand(sessionId, command, { ...args, ...(outputPath ? { outputPath } : {}) });
+      this.log(`session ${sessionId} command ${command}`);
+      return result;
+    } finally {
+      if (command === 'compact') state.busy = false;
+      this.afterTurn(sessionId);
+    }
   }
 
   // Only one prompt runs per session. Events that arrive before Pi accepts the prompt are

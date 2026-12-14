@@ -10,6 +10,11 @@ const api = Object.freeze({
   stopSession: (sessionId) => ipcRenderer.invoke('local:stop-session', sessionId),
   // J: a name given by hand, by session ID. Main cleans and saves it, and tells Pi (or the relay).
   renameSession: (sessionId, name) => ipcRenderer.invoke('local:rename-session', sessionId, name),
+  // K2: the app's slash commands, by session ID, a command name and its arguments (never a path:
+  // /export's file is chosen in main's save dialog, or by the host's relay).
+  runCommand: (sessionId, command, args) => ipcRenderer.invoke('local:run-command', sessionId, command, args),
+  // K2: /new on this computer: a project ID for a session's folder, found by main.
+  projectFromSession: (sessionId) => ipcRenderer.invoke('local:project-from-session', sessionId),
   listSessions: () => ipcRenderer.invoke('local:list-sessions'),
   loadSession: (sessionId) => ipcRenderer.invoke('local:load-session', sessionId),
   openSession: (sessionId, hostId) => ipcRenderer.invoke('local:open-session', sessionId, hostId),

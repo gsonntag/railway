@@ -506,3 +506,64 @@ test('J: rename_session names a draft, keeps the name through its first message,
   assert.match(relayLog, /session named renamed/u);
   assert.doesNotMatch(relayLog, /Release notes|while Pi slept/u);
 });
+
+test('K2: session_command is validated: a command from a fixed set and only that command\'s arguments', () => {
+  const request = (params) => JSON.stringify({ id: 'a', type: 'session_command', ...params });
+  assert.deepEqual(parseRequest(request({ sessionId: 's1', command: 'compact', instructions: 'Focus' })).params, { sessionId: 's1', command: 'compact', instructions: 'Focus' });
+  assert.deepEqual(parseRequest(request({ sessionId: 's1', command: 'model', modelId: MODEL })).params, { sessionId: 's1', command: 'model', modelId: MODEL });
+  assert.deepEqual(parseRequest(request({ sessionId: 's1', command: 'thinking', level: 'high' })).params, { sessionId: 's1', command: 'thinking', level: 'high' });
+  for (const command of ['stats', 'export', 'copy', 'compact']) assert.equal(parseRequest(request({ sessionId: 's1', command })).params.command, command);
+  assert.throws(() => parseRequest(request({ sessionId: 's1' })), /Missing session_command parameter: command/u);
+  for (const params of [
+    { sessionId: 's1', command: 'bash' }, { sessionId: 's1', command: 'prompt' }, { sessionId: '../x', command: 'stats' },
+    { sessionId: 's1', command: 'compact', instructions: 'x'.repeat(10_001) }, { sessionId: 's1', command: 'compact', instructions: 'a\0b' },
+    { sessionId: 's1', command: 'model' }, { sessionId: 's1', command: 'model', modelId: 'nope' }, { sessionId: 's1', command: 'thinking', level: 'turbo' },
+    { sessionId: 's1', command: 'thinking' }, { sessionId: 's1', command: 'stats', modelId: MODEL }, { sessionId: 's1', command: 'compact', level: 'low' },
+    { sessionId: 's1', command: 'export', outputPath: '/tmp/x.html' }, { sessionId: 's1', command: 'export', path: '/tmp/x.html' },
+  ]) assert.throws(() => parseRequest(request(params)), /session_command/u, JSON.stringify(params));
+});
+
+test('K2: session_command runs the app\'s slash commands through Pi; an export lands in the session folder; relay.log has only the command name', async (t) => {
+  const fixture = await makeHome();
+  t.after(() => fixture.cleanup());
+  const argsLog = join(fixture.root, 'pi-args.log');
+  const models = JSON.stringify([{ id: 'test-model', name: 'Test Model', provider: 'test' }, { id: 'other-model', name: 'Other Model', provider: 'test' }]);
+  const env = { RAILYARD_FAKE_ARGS_LOG: argsLog, RAILYARD_FAKE_LOG_REQUESTS: '1', RAILYARD_FAKE_MODELS: models, RAILYARD_RELAY_PI_IDLE_MS: '300' };
+  const { client, events, hello, close } = await connectLocal(fixture, { env });
+  t.after(close);
+  assert.ok(hello.features.includes('session_commands'));
+  await assert.rejects(client.request('session_command', { sessionId: 'nowhere', command: 'stats' }), (error) => error.code === 'unknown_session');
+  await startSession(client, fixture, 'slash');
+  await client.request('subscribe', { sessionId: 'slash', afterSeq: 0 });
+  await client.request('prompt', { sessionId: 'slash', turnId: 'turn-1', message: 'Secret prompt text', modelId: MODEL, thinkingLevel: 'low' });
+  await waitFor(() => settledCount(events, 'slash') === 1);
+  const requests = () => fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.request).map((entry) => entry.request);
+  const before = requests().length;
+  const compacted = await client.request('session_command', { sessionId: 'slash', command: 'compact', instructions: 'Secret instructions' });
+  assert.ok(compacted.tokensBefore > 0 && typeof compacted.estimatedTokensAfter === 'number');
+  assert.deepEqual(await client.request('session_command', { sessionId: 'slash', command: 'model', modelId: 'test/other-model' }), { applied: true, modelId: 'test/other-model' });
+  assert.deepEqual(await client.request('session_command', { sessionId: 'slash', command: 'thinking', level: 'high' }), { applied: true, level: 'high' });
+  const stats = await client.request('session_command', { sessionId: 'slash', command: 'stats' });
+  assert.ok(stats.tokens.total > 0);
+  assert.deepEqual(await client.request('session_command', { sessionId: 'slash', command: 'copy' }), { text: 'Fake Pi completed: Secret prompt text (turn 1)' });
+  const exported = await client.request('session_command', { sessionId: 'slash', command: 'export' });
+  assert.equal(fs.realpathSync(join(exported.path, '..')), fs.realpathSync(fixture.project), 'in the session folder');
+  assert.match(exported.path, /\/pi-session-[0-9TZ-]+\.html$/u);
+  assert.ok(fs.existsSync(exported.path));
+  const second = await client.request('session_command', { sessionId: 'slash', command: 'export' });
+  assert.notEqual(second.path, exported.path, 'a second export does not overwrite the first');
+  assert.deepEqual(requests().slice(before).map(({ type }) => type),
+    ['compact', 'set_model', 'get_available_thinking_levels', 'set_thinking_level', 'get_session_stats', 'get_last_assistant_text', 'export_html', 'export_html']);
+  // Nothing was logged as a turn, and relay.log names only the commands.
+  assert.equal(settledCount(events, 'slash'), 1);
+  assert.equal(events.filter((event) => event.event.type === 'turn_started').length, 1);
+  const relayLog = fs.readFileSync(join(fixture.home, '.railyard', 'relay', 'relay.log'), 'utf8');
+  assert.match(relayLog, /session slash command compact/u);
+  assert.doesNotMatch(relayLog, /Secret|other-model|pi-session-/u);
+
+  // Pi stopped while idle: a model change waits for the next prompt; a stats request starts Pi again.
+  const worker = fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).find((entry) => entry.args?.includes('--session-id')).pid;
+  await waitFor(() => !alive(worker), { message: 'the idle Pi process is stopped' });
+  assert.deepEqual(await client.request('session_command', { sessionId: 'slash', command: 'model', modelId: 'test/other-model' }), { applied: false });
+  assert.ok((await client.request('session_command', { sessionId: 'slash', command: 'stats' })).tokens);
+});

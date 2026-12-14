@@ -6,10 +6,10 @@ const { StringDecoder } = require('node:string_decoder');
 const { promisify } = require('node:util');
 const { access, realpath, stat } = require('node:fs/promises');
 const { constants } = require('node:fs');
-const { delimiter, join } = require('node:path');
+const { delimiter, isAbsolute, join } = require('node:path');
 const { homedir } = require('node:os');
 const { randomUUID } = require('node:crypto');
-const { cleanErrorMessage, cleanSessionName } = require('../relay/protocol.cjs');
+const { cleanErrorMessage, cleanSessionName, cleanCommandResult, sessionCommandArgs } = require('../relay/protocol.cjs');
 const { PRODUCT_NAME } = require('../product.cjs');
 
 const execFileAsync = promisify(execFile);
@@ -27,6 +27,9 @@ const TITLE_LENGTH = 44;
 const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 const STOPPED_SESSION = 'This Pi session has stopped. Send your message again to restart it.';
 const SAFE_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+// K2: a manual compaction asks the model for a summary of the whole conversation.
+const COMPACT_TIMEOUT_MS = 15 * 60_000;
+const BUSY_COMPACT = 'Pi is working on this session. Try /compact when it finishes.';
 
 class PiRpc {
   constructor(executable, cwd, env, onEvent = () => {}, args = CATALOG_ARGS) {
@@ -321,7 +324,7 @@ class PiRunner {
   async releaseSession(sessionId) {
     validateId(sessionId, 'session');
     const session = this.sessions.get(sessionId);
-    if (!session || session.activeTurn || session.configuring) return false;
+    if (!session || session.activeTurn || session.configuring || session.compacting) return false;
     this.sessions.delete(sessionId);
     await session.worker.close();
     return true;
@@ -368,7 +371,51 @@ class PiRunner {
 
   isWorking(sessionId) {
     const session = this.sessions.get(sessionId);
-    return Boolean(session?.activeTurn || session?.configuring);
+    return Boolean(session?.activeTurn || session?.configuring || session?.compacting);
+  }
+
+  // K2: one of the app's slash commands for a running session, through Pi's RPC. Never a
+  // message to the model. /model and /thinking change a running Pi now; when Pi is not running
+  // (or is busy) they report applied: false and the next prompt sets them as it always does.
+  // An export's outputPath comes from main's save dialog or the relay, never from the window.
+  async runCommand(sessionId, command, args = {}) {
+    validateId(sessionId, 'session');
+    const { outputPath, ...rest } = args ?? {};
+    const checked = sessionCommandArgs(command, rest);
+    const session = this.sessions.get(sessionId);
+    if (command === 'model' || command === 'thinking') {
+      if (command === 'model' && !this.models.some(({ id }) => id === checked.modelId)) throw new Error('Choose a model provided by Pi.');
+      if (!session || session.activeTurn || session.configuring || session.compacting) return { applied: false };
+      if (command === 'model') {
+        const [provider, modelName] = splitModelId(checked.modelId);
+        await session.worker.request('set_model', { provider, modelId: modelName });
+        return { applied: true, modelId: checked.modelId };
+      }
+      const levels = await session.worker.request('get_available_thinking_levels');
+      if (!Array.isArray(levels?.levels) || !levels.levels.includes(checked.level)) throw new Error('The selected thinking level is not supported by this model.');
+      await session.worker.request('set_thinking_level', { level: checked.level });
+      return { applied: true, level: checked.level };
+    }
+    if (!session) throw new Error(STOPPED_SESSION);
+    if (command === 'compact') {
+      if (session.activeTurn || session.configuring || session.compacting) throw new Error(BUSY_COMPACT);
+      session.compacting = true;
+      try {
+        const result = await session.worker.request('compact', checked.instructions ? { customInstructions: checked.instructions } : {}, COMPACT_TIMEOUT_MS)
+          .catch(() => { throw new Error('Pi could not compact this conversation.'); });
+        return cleanCommandResult('compact', result);
+      } finally { session.compacting = false; }
+    }
+    if (command === 'stats') {
+      const stats = await session.worker.request('get_session_stats');
+      return cleanCommandResult('stats', { ...stats, messages: { user: stats?.userMessages, assistant: stats?.assistantMessages, toolCalls: stats?.toolCalls } });
+    }
+    if (command === 'export') {
+      if (typeof outputPath !== 'string' || !isAbsolute(outputPath) || outputPath.includes('\0')) throw new Error('Choose where to save the export.');
+      const result = await session.worker.request('export_html', { outputPath }, 120_000);
+      return cleanCommandResult('export', { path: typeof result?.path === 'string' ? result.path : outputPath });
+    }
+    return cleanCommandResult('copy', await session.worker.request('get_last_assistant_text'));
   }
 
   async startSession(options) {
@@ -448,6 +495,7 @@ class PiRunner {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error(STOPPED_SESSION);
     if (session.activeTurn || session.configuring) throw new Error('Pi is already working on this session.');
+    if (session.compacting) throw new Error('Pi is compacting this session. Send your message when it finishes.');
     if (!this.models.some(({ id }) => id === modelId)) throw new Error('Choose a model provided by Pi.');
     if (!SAFE_EFFORTS.has(thinkingLevel)) throw new Error('Choose a supported thinking level.');
     if (delivery !== undefined && delivery !== 'next' && delivery !== 'queued') throw new Error('Invalid message delivery.');
@@ -508,6 +556,8 @@ class PiRunner {
       this.cancelledStarts.add(sessionId);
       return { stopped: true };
     }
+    // K2: a compaction runs to its end; Stop is for turns.
+    if (session?.compacting && !session.activeTurn) return { stopped: false };
     if (session && !session.activeTurn && !session.hasPrompt) {
       this.sessions.delete(sessionId);
       this.cancelledPrompts.add(sessionId);

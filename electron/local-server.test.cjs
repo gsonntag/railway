@@ -280,7 +280,7 @@ test('the bridge exposes no path-taking method and resumes only sessions in the 
   const { handlers } = fixture;
   assert.deepEqual(Object.keys(handlers).sort(), [
     'local:archive-session', 'local:check-auth', 'local:choose-project', 'local:inspect', 'local:list-sessions', 'local:load-session',
-    'local:prompt', 'local:rename-session', 'local:start-session', 'local:stop-session', 'local:thinking-levels', 'local:unarchive-session',
+    'local:project-from-session', 'local:prompt', 'local:rename-session', 'local:run-command', 'local:start-session', 'local:stop-session', 'local:thinking-levels', 'local:unarchive-session',
   ]);
   const workers = async () => (await readLog(log)).filter((entry) => entry.args?.includes('--session-id')).length;
   // A folder named by the renderer is ignored: without a projectId only a cached ID can start.
@@ -612,4 +612,121 @@ test('J: the rename channel answers only the workspace top frame', async () => {
   assert.deepEqual(calls, []);
   assert.deepEqual(await rename({ sender: webContents, senderFrame: topFrame }, 'keep-1', ' Name\t'), { title: 'Name' });
   assert.deepEqual(calls, [['keep-1', 'Name']]);
+});
+
+// ---- K2: the app's slash commands, run through Pi's RPC ----------------------------------
+
+async function commandFixture(t, env = {}) {
+  const log = join(tmpdir(), `railyard-commands-${process.pid}-${Date.now()}.log`);
+  t.after(() => rm(log, { force: true }));
+  const models = JSON.stringify([{ id: 'test-model', name: 'Test Model', provider: 'test' }, { id: 'other-model', name: 'Other Model', provider: 'test' }]);
+  const fixture = await recorded(t, { RAILYARD_FAKE_ARGS_LOG: log, RAILYARD_FAKE_LOG_REQUESTS: '1', RAILYARD_FAKE_MODELS: models, ...env });
+  const exports = [];
+  await mkdir(join(fixture.root, 'exports'));
+  let exportPath = join(fixture.root, 'exports', 'Session.html');
+  const handlers = createLocalHandlers({ server: fixture.server, store: fixture.store, chooseFolder: async () => fixture.project,
+    chooseExportPath: async (name) => { exports.push(name); return exportPath; } });
+  const requests = async () => (await readLog(log)).filter((entry) => entry.request).map((entry) => entry.request);
+  return { ...fixture, handlers, log, exports, requests, setExportPath: (path) => { exportPath = path; } };
+}
+
+test('K2: /compact, /model, /thinking, /stats, /export and /copy run through Pi\'s RPC by session ID, never as a message', async (t) => {
+  const fixture = await commandFixture(t);
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'slash-1', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  await handlers['local:prompt']({ sessionId: 'slash-1', turnId: 'turn-1', message: 'Write the first fixture', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled');
+  const before = (await fixture.requests()).length;
+  const run = (command, args) => handlers['local:run-command']('slash-1', command, args);
+
+  const compacted = await run('compact', { instructions: 'Keep the test names' });
+  assert.equal(typeof compacted.tokensBefore, 'number');
+  assert.equal(typeof compacted.estimatedTokensAfter, 'number');
+  assert.equal('summary' in compacted, false, 'the summary stays in Pi');
+  assert.deepEqual(await run('compact', {}), { tokensBefore: compacted.tokensBefore, estimatedTokensAfter: compacted.estimatedTokensAfter });
+  assert.deepEqual(await run('model', { modelId: 'test/other-model' }), { applied: true, modelId: 'test/other-model' });
+  assert.deepEqual(await run('thinking', { level: 'high' }), { applied: true, level: 'high' });
+  const stats = await run('stats', {});
+  assert.deepEqual(Object.keys(stats).sort(), ['contextUsage', 'cost', 'messages', 'tokens']);
+  assert.ok(stats.tokens.total > 0 && stats.tokens.input > 0 && typeof stats.cost === 'number');
+  assert.equal(JSON.stringify(stats).includes('/'), false, 'no session file path reaches the window');
+  const exported = await run('export', {});
+  assert.equal(exported.path, join(fixture.root, 'exports', 'Session.html'));
+  assert.match(await readFile(exported.path, 'utf8'), /Pi session/u);
+  assert.deepEqual(fixture.exports, ['Write the first fixture.html'], 'main suggests a file name from the session title');
+  // Cancelling the save dialog sends nothing to Pi.
+  fixture.setExportPath(null);
+  assert.deepEqual(await run('export', {}), { cancelled: true });
+  assert.deepEqual(await run('copy', {}), { text: 'Fake Pi completed: Write the first fixture (turn 1)' });
+
+  const sent = (await fixture.requests()).slice(before);
+  assert.deepEqual(sent.map(({ type }) => type), ['compact', 'compact', 'set_model', 'get_available_thinking_levels', 'set_thinking_level', 'get_session_stats', 'export_html', 'get_last_assistant_text']);
+  assert.equal(sent[0].instructions, true);
+  assert.equal(sent[1].instructions, undefined);
+  assert.deepEqual(sent[2], { type: 'set_model', provider: 'test', modelId: 'other-model' });
+  assert.deepEqual(sent[4], { type: 'set_thinking_level', level: 'high' });
+  assert.equal(sent[6].outputPath, join(fixture.root, 'exports', 'Session.html'));
+  assert.equal(sent.some(({ type }) => type === 'prompt'), false, 'no command reached the model as text');
+});
+
+test('K2: run-command checks the command name and each command\'s arguments before Pi sees them', async (t) => {
+  const fixture = await commandFixture(t);
+  const { handlers } = fixture;
+  await handlers['local:start-session']({ sessionId: 'slash-2', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  const before = (await fixture.requests()).length;
+  const bad = [
+    ['../x', 'stats', {}], ['slash-2', 'bash', {}], ['slash-2', 'prompt', {}], ['slash-2', 'export_html', {}], ['slash-2', 'Compact', {}], ['slash-2', 42, {}],
+    ['slash-2', 'compact', { instructions: 'x'.repeat(10_001) }], ['slash-2', 'compact', { instructions: 7 }], ['slash-2', 'compact', { customInstructions: 'x' }],
+    ['slash-2', 'model', {}], ['slash-2', 'model', { modelId: 'no-slash' }], ['slash-2', 'model', { modelId: 'test/other-model', level: 'low' }],
+    ['slash-2', 'thinking', { level: 'turbo' }], ['slash-2', 'thinking', {}],
+    ['slash-2', 'export', { outputPath: '/tmp/elsewhere.html' }], ['slash-2', 'export', { path: '/etc/passwd' }],
+    ['slash-2', 'stats', { all: true }], ['slash-2', 'copy', []], ['slash-2', 'copy', null], ['slash-2', 'stats', Object.create({ inherited: 1 })],
+  ];
+  for (const [id, command, args] of bad) {
+    await assert.rejects(() => handlers['local:run-command'](id, command, args), /identifier|command|argument|instructions|model|level/iu, JSON.stringify([id, command, args]));
+  }
+  assert.deepEqual(fixture.exports, [], 'no save dialog for a refused request');
+  assert.equal((await fixture.requests()).length, before, 'nothing reached Pi');
+  // A model Pi does not offer, and a session whose Pi is not running.
+  await assert.rejects(() => handlers['local:run-command']('slash-2', 'model', { modelId: 'test/missing' }), /model provided by Pi/u);
+  assert.deepEqual(await handlers['local:run-command']('not-running', 'model', { modelId: 'test/other-model' }), { applied: false });
+  await assert.rejects(() => handlers['local:run-command']('not-running', 'stats', {}), /stopped/u);
+});
+
+test('K2: the run-command and project-from-session channels answer only the workspace top frame', async () => {
+  const { registerLocalHandlers } = require('./ipc-handlers.cjs');
+  const calls = [];
+  const server = { runSessionCommand: async (id, command, args) => { calls.push([id, command, args]); return { ok: true }; }, projectFromSession: async (id) => { calls.push([id]); return { id: 'p', path: '/x' }; } };
+  const registered = new Map();
+  const ipcMain = { handle: (channel, listener) => registered.set(channel, listener) };
+  const topFrame = { url: 'railyard://workspace/' };
+  const webContents = { mainFrame: topFrame };
+  registerLocalHandlers(ipcMain, createLocalHandlers({ server, store: null, chooseFolder: async () => null, chooseExportPath: async () => null }), () => ({ webContents }));
+  for (const [channel, args] of [['local:run-command', ['keep-1', 'stats', {}]], ['local:project-from-session', ['keep-1']]]) {
+    const handler = registered.get(channel);
+    await assert.rejects(() => handler({ sender: webContents, senderFrame: { url: 'https://evil.example/' } }, ...args), /not available/u);
+    await assert.rejects(() => handler({ sender: {}, senderFrame: topFrame }, ...args), /not available/u);
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await registered.get('local:run-command')({ sender: webContents, senderFrame: topFrame }, 'keep-1', 'stats', {}), { ok: true });
+  assert.deepEqual(calls, [['keep-1', 'stats', {}]]);
+});
+
+test('K2: /new gets a project ID for a session\'s folder from main; the window never sends a path', async (t) => {
+  const fixture = await commandFixture(t);
+  const { handlers } = fixture;
+  await assert.rejects(() => handlers['local:project-from-session']('unknown-1'), /not saved/u);
+  await assert.rejects(() => handlers['local:project-from-session']('../x'), /identifier/u);
+  await handlers['local:start-session']({ sessionId: 'slash-3', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  const running = await handlers['local:project-from-session']('slash-3');
+  assert.equal(running.path, await realpath(fixture.project));
+  await handlers['local:prompt']({ sessionId: 'slash-3', turnId: 'turn-1', message: 'Save me', modelId, thinkingLevel: 'low' });
+  await waitFor(fixture.events, (event) => event.type === 'settled');
+  await fixture.server.closeSessions();
+  const saved = await handlers['local:project-from-session']('slash-3');
+  assert.equal(saved.path, await realpath(fixture.project));
+  // The new project ID starts a new session in the same folder.
+  await handlers['local:start-session']({ sessionId: 'slash-4', projectId: saved.id, modelId, thinkingLevel: 'low' });
+  const starts = (await readLog(fixture.log)).filter((entry) => entry.args?.includes('--session-id'));
+  assert.equal(starts.at(-1).cwd, await realpath(fixture.project));
 });

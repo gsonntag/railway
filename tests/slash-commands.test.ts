@@ -41,3 +41,21 @@ test('K1: arrows skip entries that need approval and wrap', () => {
   assert.equal(nextEnabled(entries, 0, -1), 2);
   assert.equal(nextEnabled([entries[1]], -1, 1), -1);
 });
+
+test('K2: a message that is a command, and the argument completion for /model and /thinking', async () => {
+  const { parseCommand, argumentQuery, argumentEntries, BUILTIN_NAMES } = await import('../src/slash-commands');
+  assert.deepEqual(parseCommand('/compact  keep the tests \n'), { name: 'compact', args: 'keep the tests' });
+  assert.deepEqual(parseCommand('/stats'), { name: 'stats', args: '' });
+  assert.deepEqual(parseCommand('/skill:pdf-tools extract a.pdf'), { name: 'skill:pdf-tools', args: 'extract a.pdf' });
+  assert.equal(parseCommand('hello /compact'), null);
+  assert.equal(parseCommand('/ compact'), null);
+  assert.equal(parseCommand('//comment'), null);
+  assert.deepEqual([...BUILTIN_NAMES], ['compact', 'model', 'thinking', 'name', 'new', 'stats', 'export', 'copy']);
+  assert.deepEqual(argumentQuery('/model te'), { command: 'model', query: 'te' });
+  assert.deepEqual(argumentQuery('/thinking '), { command: 'thinking', query: '' });
+  assert.equal(argumentQuery('/model a b'), null);
+  assert.equal(argumentQuery('/compact x'), null);
+  const models = [{ id: 'test/test-model', name: 'Test Model', provider: 'test' }];
+  assert.deepEqual(argumentEntries('model', models, [], 'test/test-model').map(({ insert, description }) => [insert, description]), [['/model test/test-model', 'Test Model · test (current)']]);
+  assert.deepEqual(argumentEntries('thinking', [], ['low', 'high'], 'high').map(({ insert }) => insert), ['/thinking low', '/thinking high']);
+});

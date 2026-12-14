@@ -138,6 +138,11 @@ app.whenReady().then(async () => {
       const result = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory', 'createDirectory'] });
       return result.canceled ? null : result.filePaths[0];
     },
+    // K2: /export of a local session: the user picks the file here; the window never names it.
+    chooseExportPath: async (name) => {
+      const result = await dialog.showSaveDialog(mainWindow, { defaultPath: join(app.getPath('documents'), name), filters: [{ name: 'Web page', extensions: ['html'] }], properties: ['createDirectory', 'showOverwriteConfirmation'] });
+      return result.canceled || !result.filePath ? null : result.filePath;
+    },
   }), () => mainWindow);
   await createWindow();
   // No host is contacted at launch, except hosts with auto-reconnect on and a session last seen working.

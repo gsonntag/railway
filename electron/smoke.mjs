@@ -310,7 +310,7 @@ try {
   await expect(page.getByRole('region', { name: 'Hosts' }).getByRole('button', { name: /^This computer/u }).locator('.host-pi')).toHaveText('Pi 1.9.1');
 
   const bridgeKeys = await page.evaluate(() => Object.keys(window.railyard ?? {}).sort());
-  assert.deepEqual(bridgeKeys, ['archiveSession', 'checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'prompt', 'renameSession', 'startSession', 'stopSession', 'terminals', 'thinkingLevels', 'unarchiveSession']);
+  assert.deepEqual(bridgeKeys, ['archiveSession', 'checkAuth', 'chooseProject', 'git', 'hosts', 'inspect', 'listSessions', 'loadSession', 'onEvent', 'openSession', 'projectFromSession', 'prompt', 'renameSession', 'runCommand', 'startSession', 'stopSession', 'terminals', 'thinkingLevels', 'unarchiveSession']);
   assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.terminals).sort()), ['ack', 'attach', 'attachHome', 'busy', 'close', 'input', 'list', 'listHome', 'onEvent', 'open', 'openHome', 'resize']);
   assert.deepEqual(await page.evaluate(() => Object.keys(window.railyard.git).sort()), ['branches', 'cancelCommitMessage', 'commit', 'commitMessage', 'diff', 'push', 'status']);
   const resources = await page.evaluate(() => ({
@@ -718,7 +718,9 @@ try {
   assert.ok(!firstNames.includes('Renamed in the row'), 'Pi is not running for it: the name waits for its next start');
   await quit();
 
-  const renamedPage = await launch(500, { RAILYARD_FAKE_SESSION_FILES: '1' });
+  // K2 uses a second model and logs Pi's RPC requests (their type and settings, never text).
+  const twoModels = JSON.stringify([{ id: 'test-model', name: 'Test Model', provider: 'test' }, { id: 'other-model', name: 'Other Model', provider: 'test' }]);
+  const renamedPage = await launch(500, { RAILYARD_FAKE_SESSION_FILES: '1', RAILYARD_FAKE_MODELS: twoModels, RAILYARD_FAKE_LOG_REQUESTS: '1' });
   await expect(sessionRows(renamedPage).filter({ hasText: /^Renamed in the (header|row)$/u })).toHaveCount(2);
   await sessionRows(renamedPage).filter({ hasText: 'Renamed in the row' }).focus();
   await renamedPage.keyboard.press('Enter');
@@ -730,8 +732,52 @@ try {
   await expect(renamedPage.getByRole('heading', { level: 1 })).toHaveText('Renamed in the row');
   assert.equal((await entryFor(first.id)).title, 'Renamed in the row');
   assert.deepEqual(await piNames(first.id), [...firstNames, 'Renamed in the row'], 'Pi got the name when it started again, once');
+
+  // K2: the app's slash commands, keyboard only, in the session whose Pi now runs. "/" lists
+  // them; /model and /thinking change the pickers and Pi; /compact goes to Pi's compact;
+  // /name renames; /export saves where main's save dialog says. None reaches Pi as a message.
+  const requestsBefore = (await readFile(argsLog, 'utf8')).trim().split('\n').length;
+  const slashMessage = renamedPage.getByRole('combobox', { name: 'Message', exact: true });
+  const commandList = renamedPage.getByRole('listbox', { name: 'Commands' });
+  await expect(slashMessage).toBeFocused();
+  await renamedPage.keyboard.type('/');
+  await expect(commandList).toBeVisible();
+  await expect(commandList.getByRole('option').first()).toContainText('/compact');
+  await renamedPage.keyboard.type('mod');
+  await renamedPage.keyboard.press('Tab');
+  await expect(slashMessage).toHaveValue('/model ');
+  await renamedPage.keyboard.type('test/oth');
+  await renamedPage.keyboard.press('Tab');
+  await expect(slashMessage).toHaveValue('/model test/other-model');
+  await renamedPage.keyboard.press('Enter');
+  await expect(renamedPage.getByLabel('Model')).toHaveValue('test/other-model');
+  await renamedPage.keyboard.type('/thinking high');
+  await renamedPage.keyboard.press('Enter');
+  await expect(renamedPage.getByLabel('Effort')).toHaveValue('high');
+  await renamedPage.keyboard.type('/compact keep the fixtures');
+  await renamedPage.keyboard.press('Enter');
+  await expect(renamedPage.locator('.local-banner')).toContainText('Pi compacted the conversation');
+  await renamedPage.keyboard.type('/name Named with a slash');
+  await renamedPage.keyboard.press('Enter');
+  await expect(renamedPage.getByRole('heading', { level: 1 })).toHaveText('Named with a slash');
+  await expect.poll(async () => (await entryFor(first.id)).title).toBe('Named with a slash');
+  const exportFile = join(root, 'exported.html');
+  await app.evaluate(({ dialog }, filePath) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath }); }, exportFile);
+  await renamedPage.keyboard.type('/export');
+  await renamedPage.keyboard.press('Enter');
+  await expect(renamedPage.locator('.local-banner')).toContainText(`Saved this session to ${exportFile}`);
+  assert.match(await readFile(exportFile, 'utf8'), /Pi session/u);
+  // The session's Pi only (the model catalog's Pi is asked for each model's thinking levels).
+  const logged = (await readFile(argsLog, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+  const workerPids = new Set(logged.filter((entry) => entry.args?.includes('--session-id')).map((entry) => entry.pid));
+  const slashRequests = logged.slice(requestsBefore).filter((entry) => entry.request && workerPids.has(entry.pid)).map((entry) => entry.request);
+  assert.deepEqual(slashRequests.filter(({ type }) => ['set_model', 'set_thinking_level', 'compact', 'export_html', 'prompt'].includes(type)), [
+    { type: 'set_model', provider: 'test', modelId: 'other-model' }, { type: 'set_thinking_level', level: 'high' }, { type: 'compact', instructions: true },
+    { type: 'export_html', outputPath: exportFile },
+  ], 'each command went to its own Pi request, and none as a prompt');
+  assert.doesNotMatch(await readFile(join(firstProject, 'fake-pi.txt'), 'utf8'), /\/(model|thinking|compact|name|export)/u, 'no slash command reached Pi as a message');
   await quit();
-  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, exit closes the tab, no shell left after quit), terminals on This computer's page (E2: by host ID in the home folder, two at once, none left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), drafts (D: one draft for three ⌘/Ctrl+N, never saved, none after a relaunch; an old cached entry with no turns is not listed), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged), and renaming by hand (J: header and row with the keyboard, Esc and an empty name keep the old one, Pi's session file gets the name now or when Pi next starts, the name survives a relaunch and a new message).`);
+  console.log(`Packaged Railyard passed on ${platform}: fake Pi sessions, separate workspaces, credential status, bundled assets, renderer isolation, 1280×800 / 850×560, saved sessions across relaunches (restore, resume, interrupted, long list at 850×560), local terminals (node-pty loads; folder, shell, resize, vi, colors, Ctrl-C, a 50 MB flood, busy close, exit closes the tab, no shell left after quit), terminals on This computer's page (E2: by host ID in the home folder, two at once, none left after quit), the Diff tab (a Pi change shows after its turn settles; commit, publish, branch vs origin/main; Let AI write it, edit, commit), and Pi's own error for a failed turn (under the turn and in the banner, also after a relaunch, never in the console), drafts (D: one draft for three ⌘/Ctrl+N, never saved, none after a relaunch; an old cached entry with no turns is not listed), and archiving (A1: row button, Stop and archive with one confirmation and Cancel, terminals closed, still archived after a relaunch, unarchive, sending unarchives; Pi's session file and the cached transcript unchanged), and renaming by hand (J: header and row with the keyboard, Esc and an empty name keep the old one, Pi's session file gets the name now or when Pi next starts, the name survives a relaunch and a new message), and slash commands (K1/K2: "/" lists them; /model and /thinking change the pickers and Pi, /compact goes to Pi's compact, /name renames, /export saves through main's dialog, none as a message).`);
 } finally {
   try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
 }

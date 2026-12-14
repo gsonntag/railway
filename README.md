@@ -19,6 +19,23 @@ On relaunch the sidebar shows saved sessions without starting Pi. Sending in one
 
 To rename a session, click its title in the chat header (or press Enter or F2 on it), or double-click its row in the sidebar (or press F2 on it). Enter or leaving the field saves, Esc cancels, and an empty name keeps the old one. A name you give is never replaced by the first message's, and Pi gets it too, so `pi --resume` shows it. A remote session's name goes to its host and every Railyard connected there; while the host is disconnected or runs an older relay, the name is kept on this computer and Railyard says so beside the title.
 
+### Slash commands
+
+Type `/` at the start of a message to see the commands for the session, filtered as you type. <kbd>↑</kbd>/<kbd>↓</kbd> move, <kbd>Tab</kbd> or <kbd>Enter</kbd> completes, <kbd>Esc</kbd> closes the list; a command typed in full runs with <kbd>Enter</kbd>. Each entry shows where it comes from. Railyard's own commands run through Pi's RPC and are never sent to the model as text:
+
+| Command | What it does |
+|---|---|
+| `/compact [instructions]` | Pi summarizes the conversation so far to free up context (Pi's `compact`). Messages sent meanwhile wait in the queue. |
+| `/model <provider/id>` | Switches the model picker (and Pi, if it runs for the session). Completes from Pi's model list. |
+| `/thinking <level>` | Switches Effort (and Pi, if it runs). Completes from the model's levels. |
+| `/name <title>` | Renames the session, as above. |
+| `/new` | Opens the window's draft on the same host, in the same folder. |
+| `/stats` | Shows the session's tokens and cost (Pi's `get_session_stats`). |
+| `/export` | Saves the session as a web page (Pi's `export_html`): on this computer you choose the file in a save dialog; for a remote session Pi writes `pi-session-<time>.html` in the session's folder on that host, and Railyard shows the path. |
+| `/copy` | Copies Pi's last reply to the clipboard. |
+
+A draft offers only these until its Pi starts. Any other `/word` is sent to Pi as an ordinary message only after you confirm ("Send '/foo' to Pi as text?"), because Pi's terminal-only commands (`/settings`, `/login`, …) do nothing in Railyard.
+
 Saved sessions contain everything in the conversation: prompts, replies, tool arguments, command output, and file contents. To remove saved history, quit Railyard and delete the Railyard data folder above, and the matching project folders under `~/.pi/agent/sessions/` (or delete individual sessions from `pi --resume`). Opening the same session in a terminal with `pi --resume` while Railyard has it open is not supported: both would write to one Pi session file.
 
 If Pi is not found when Railyard is launched from Finder or the desktop, set `RAILYARD_PI_PATH` to the **absolute path** of the Pi executable before launching Railyard. Common Pi install locations are checked automatically. Example when starting the packaged app from a terminal:

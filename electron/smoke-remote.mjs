@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { access, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -176,6 +176,21 @@ try {
   assert.equal(saved.cwd, join(hostHome, 'work'));
   const sessionId = saved.id;
   await page.screenshot({ path: join(repo, 'review', `remote-hosts-1280x800-${platform}.png`), caret: 'hide' });
+
+  // K2: the app's slash commands for a remote session go through its host's relay: /compact
+  // runs Pi's compact there, /export writes a new file in the session's folder on the host.
+  await message.focus();
+  await page.keyboard.type('/compact');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.local-banner')).toContainText('Pi compacted the conversation');
+  await page.keyboard.type('/export');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.local-banner')).toContainText(`Saved this session to ${join(hostHome, 'work')}/pi-session-`);
+  await expect(page.locator('.local-banner')).toContainText('on Remote one');
+  const exports = (await readdir(join(hostHome, 'work'))).filter((name) => /^pi-session-.*\.html$/u.test(name));
+  assert.equal(exports.length, 1, 'the export is in the session folder on the host');
+  await rm(join(hostHome, 'work', exports[0]));
+  assert.equal(await readFile(join(hostHome, 'work', 'fake-pi.txt'), 'utf8'), 'Hello from Railyard\n', 'no slash command reached Pi as a message');
 
   // Criterion 4: Stop ends a remote turn and the relay reports stopped.
   await message.fill('Stop this remote turn');

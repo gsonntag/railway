@@ -29,6 +29,31 @@ declare global {
     needsApproval?: boolean;
   }
 
+  /** K2: the app's slash commands that run through Pi's RPC, their arguments and results. */
+  type SessionCommand = 'compact' | 'model' | 'thinking' | 'stats' | 'export' | 'copy';
+  interface SessionCommandArgs {
+    compact: { instructions?: string };
+    model: { modelId: string };
+    thinking: { level: string };
+    stats: Record<string, never>;
+    export: Record<string, never>;
+    copy: Record<string, never>;
+  }
+  interface SessionStats {
+    messages: { user: number; assistant: number; toolCalls: number };
+    tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+    cost: number;
+    contextUsage: { tokens: number | null; contextWindow: number; percent: number | null } | null;
+  }
+  interface SessionCommandResult {
+    compact: { tokensBefore: number; estimatedTokensAfter: number };
+    model: { applied: boolean; modelId?: string };
+    thinking: { applied: boolean; level?: string };
+    stats: SessionStats;
+    export: { path: string; cancelled?: undefined } | { cancelled: true; path?: undefined };
+    copy: { text: string | null };
+  }
+
   type SavedSessionState = 'idle' | 'working' | 'stopped' | 'failed' | 'interrupted';
 
   type HostStatus = 'disconnected' | 'connecting' | 'connected' | 'attention';
@@ -377,6 +402,11 @@ declare global {
       /** K: Pi's own commands (prompt templates, skills, extension commands) for a session whose
        *  Pi has started, as Pi's get_commands listed them when it started. */
       listCommands?(sessionId: string): Promise<{ commands: PiCommand[] }>;
+      /** K2: one of the app's slash commands for a session, through Pi's RPC. Never takes a path:
+       *  a local /export asks where to save in main's dialog, a remote one writes into the session's folder. */
+      runCommand?<C extends SessionCommand>(sessionId: string, command: C, args: SessionCommandArgs[C]): Promise<SessionCommandResult[C]>;
+      /** K2: /new on this computer: a project ID for a local session's folder. */
+      projectFromSession?(sessionId: string): Promise<{ id: string; path: string }>;
       hosts: {
         list(): Promise<RailyardHost[]>;
         add(alias: string, label?: string): Promise<RailyardHost>;
