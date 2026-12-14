@@ -127,6 +127,8 @@ async function filesUnder(dir) {
   return found;
 }
 const hostRow = (page) => page.getByRole('region', { name: 'Hosts' }).getByRole('button', { name: /Remote one/u });
+// E: a host's row opens its page in place of the chat; a session's row goes back to the chat.
+const hostPage = (page) => page.locator('.host-page');
 
 try {
   // Criterion 1: add a host, start a remote session in a remote folder, send, get a streamed reply.
@@ -434,11 +436,11 @@ try {
   await expect.poll(() => lastTick(page), { timeout: 20_000 }).toBeGreaterThanOrEqual(tickAtQuit + 5);
   const tickAfter = await lastTick(page);
   await expect.poll(() => lastTick(page), { timeout: 10_000 }).toBeGreaterThan(tickAfter);
-  // Criterion 3: the host panel lists the open terminal.
+  // Criterion 3: the host's page lists the open terminal.
   await hostRow(page).click();
   const hostTerminals = page.getByRole('group', { name: 'Terminals open on Remote one' });
   await expect(hostTerminals).toContainText('Terminal 1 · Hello from Railyard');
-  await hostRow(page).click();
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
 
   // Criterion 4: the Diff tab shows a change on the host; commit and push with the host's git.
   await writeFile(join(hostWork, 't6-change.txt'), 'RAILYARD-T6-DIFF-MARKER\n');
@@ -474,7 +476,7 @@ try {
   await confirmClose.getByRole('button', { name: 'Close terminal' }).click();
   await hostRow(page).click();
   await expect(hostTerminals).toContainText('No terminals are open on Remote one.', { timeout: 15_000 });
-  await hostRow(page).click();
+  await rows(page).filter({ hasText: 'Hello from Railyard' }).click();
 
   // C1 and C2: a terminal that survives a relaunch and is reattached, then exits: its tab
   // closes, and no new shell is ever started for it (not by a reconnect either), so the relay
@@ -629,10 +631,10 @@ try {
   await page.getByLabel('Host label').fill('Fresh box');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(freshRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 20_000 });
-  await expect(hostsRegion.getByText('Pi on dev@nosignin-pi is not signed in.', { exact: false })).toBeVisible();
+  await expect(hostPage(page).getByText('Pi on dev@nosignin-pi is not signed in.', { exact: false })).toBeVisible();
 
   // Escape closes the dialog, cancels the plan and returns focus to the button that opened it.
-  const offer = hostsRegion.getByRole('button', { name: 'Copy Pi setup from this computer…' });
+  const offer = hostPage(page).getByRole('button', { name: 'Copy Pi setup from this computer…' });
   await offer.click();
   const copyDialog = page.getByRole('dialog', { name: 'Copy Pi setup to Fresh box' });
   await expect(copyDialog.getByRole('list', { name: 'What to copy' })).toBeVisible({ timeout: 20_000 });
@@ -715,8 +717,8 @@ try {
   await expect(page.getByText('Fake Pi completed: Hello after the copy (turn 1)')).toBeVisible({ timeout: 20_000 });
 
   // Criterion 3: import the host's setup; its models reach this computer's model picker.
-  if (await freshRow.getAttribute('aria-expanded') !== 'true') await freshRow.click();
-  await hostsRegion.getByRole('button', { name: 'Import Pi setup from this host…' }).click();
+  if (await freshRow.getAttribute('aria-current') !== 'page') await freshRow.click();
+  await hostPage(page).getByRole('button', { name: 'Import Pi setup from this host…' }).click();
   const importDialog = page.getByRole('dialog', { name: 'Import Pi setup from Fresh box' });
   await expect(importDialog.getByRole('list', { name: 'What to copy' })).toBeVisible({ timeout: 20_000 });
   await expect(importDialog.getByRole('checkbox', { name: 'hostonly: API key' })).toBeChecked();
@@ -751,7 +753,7 @@ try {
   await page.getByLabel('Host label').fill('No Node box');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(noNodeRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 30_000 });
-  await expect(hostsRegion.getByText('Pi on dev@nodl-app is not signed in.', { exact: false })).toBeVisible();
+  await expect(hostPage(page).getByText('Pi on dev@nodl-app is not signed in.', { exact: false })).toBeVisible();
   const noNodeHome = join(root, 'hosts', 'nodl-app', 'home');
   const installedNode = join(noNodeHome, '.railyard', 'node', 'v22.99.0', 'bin', 'node');
   await access(installedNode);
@@ -762,8 +764,8 @@ try {
   assert.ok(sshText.includes('railyard-node-upload'), 'uploaded from this computer');
   assert.ok(sshText.includes(`railyard-relay '${installedNode}' '${join(root, 'hosts', 'nodl-app', 'bin', 'pi')}' connect`), 'the relay runs with it, and with the Pi found');
   await access(join(profile, 'node-cache'));
-  await hostsRegion.getByText('10 checks passed').click();
-  await expect(hostsRegion.getByText('Installed Node.js v22.99.0 in ~/.railyard/node.', { exact: false })).toBeVisible();
+  await hostPage(page).getByText('10 checks passed').click();
+  await expect(hostPage(page).getByText('Installed Node.js v22.99.0 in ~/.railyard/node.', { exact: false })).toBeVisible();
 
   // H3: a host with no Pi gets Railyard's Pi (npm ci from the pinned lockfile, here the
   // fixture's), and the run reaches the Pi sign-in step, which this Pi has no setup for yet;
@@ -774,14 +776,14 @@ try {
   await page.getByLabel('Host label').fill('No Pi box');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(noPiRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 30_000 });
-  await expect(hostsRegion.getByText('Pi on dev@nopi-app is not signed in.', { exact: false })).toBeVisible();
+  await expect(hostPage(page).getByText('Pi on dev@nopi-app is not signed in.', { exact: false })).toBeVisible();
   const installedPi = join(root, 'hosts', 'nopi-app', 'home', '.railyard', 'pi', '1.99.0', 'node_modules', '.bin', 'pi');
   await access(installedPi);
   const noPiRecord = JSON.parse(await readFile(join(profile, 'hosts.json'), 'utf8')).hosts.find((entry) => entry.alias === 'dev@nopi-app');
   assert.deepEqual(noPiRecord.pi, { path: installedPi, version: '1.99.0', source: 'railyard', railyard: true });
   assert.ok((await readFile(sshLog, 'utf8')).includes(`'${installedPi}' connect`), 'the relay runs Railyard\'s Pi');
-  await hostsRegion.getByText('10 checks passed').click();
-  await expect(hostsRegion.getByText('Installed Pi 1.99.0 in ~/.railyard/pi.', { exact: false })).toBeVisible();
+  await hostPage(page).getByText('10 checks passed').click();
+  await expect(hostPage(page).getByText('Installed Pi 1.99.0 in ~/.railyard/pi.', { exact: false })).toBeVisible();
 
   // H4: one-click fixes through the real bridge. An unknown host key: the fingerprint is shown,
   // and only Trust and connect makes ssh add it to known_hosts (the fixture's temporary file).
@@ -792,13 +794,13 @@ try {
   await page.getByLabel('Host label').fill('New key box');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(newKeyRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 30_000 });
-  await hostsRegion.getByRole('button', { name: 'Check and trust the host key…' }).click();
-  const keyGroup = hostsRegion.getByRole('group', { name: 'Host key fingerprint' });
+  await hostPage(page).getByRole('button', { name: 'Check and trust the host key…' }).click();
+  const keyGroup = hostPage(page).getByRole('group', { name: 'Host key fingerprint' });
   await expect(keyGroup.getByText(/^SHA256:[A-Za-z0-9+/]{43}$/u)).toBeVisible();
   assert.equal(await readFile(knownHosts, 'utf8').catch(() => ''), '', 'nothing trusted before the click');
   await keyGroup.getByRole('button', { name: 'Trust and connect' }).click();
   // Past the host key, the run goes on to the last step: this launch's Pi has no sign-in there.
-  await expect(hostsRegion.getByText('Pi on dev@hostkey-new-app is not signed in.', { exact: false })).toBeVisible({ timeout: 30_000 });
+  await expect(hostPage(page).getByText('Pi on dev@hostkey-new-app is not signed in.', { exact: false })).toBeVisible({ timeout: 30_000 });
   assert.match(await readFile(knownHosts, 'utf8'), /^hostkey-new-app ssh-ed25519 \S+\n$/u);
 
   // Linger: one click runs loginctl enable-linger there, and the run goes on past it.
@@ -808,8 +810,8 @@ try {
   await page.getByLabel('Host label').fill('Linger box');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(lingerRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 30_000 });
-  await hostsRegion.getByRole('button', { name: 'Keep work running after you log out of dev@lingerfix-app' }).click();
-  await expect(hostsRegion.getByText('Pi on dev@lingerfix-app is not signed in.', { exact: false })).toBeVisible({ timeout: 30_000 });
+  await hostPage(page).getByRole('button', { name: 'Keep work running after you log out of dev@lingerfix-app' }).click();
+  await expect(hostPage(page).getByText('Pi on dev@lingerfix-app is not signed in.', { exact: false })).toBeVisible({ timeout: 30_000 });
   await access(join(root, 'hosts', 'lingerfix-app', 'home', '.linger-enabled'));
 
   // H5: a refused key. The button opens ssh-copy-id in a local terminal tab (a real PTY); the
@@ -820,9 +822,9 @@ try {
   await page.getByLabel('Host label').fill('Password box');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(passwordRow.getByRole('img', { name: 'Needs attention' })).toBeVisible({ timeout: 30_000 });
-  await expect(hostsRegion.getByText('ssh-copy-id dev@password-only-app', { exact: true })).toBeVisible();
-  await hostsRegion.getByRole('button', { name: 'Copy your SSH key to dev@password-only-app…' }).click();
-  const fixPanel = page.locator('#side-panel');
+  await expect(hostPage(page).getByText('ssh-copy-id dev@password-only-app', { exact: true })).toBeVisible();
+  await hostPage(page).getByRole('button', { name: 'Copy your SSH key to dev@password-only-app…' }).click();
+  const fixPanel = page.getByRole('group', { name: 'Terminals on Password box' });
   await expect(fixPanel.getByRole('tab', { name: 'Key sign-in · Password box' })).toHaveAttribute('aria-selected', 'true');
   await expect(fixPanel.getByRole('group', { name: 'Command' }).getByText('ssh-copy-id dev@password-only-app', { exact: true })).toBeVisible();
   await expect(fixPanel.locator('.xterm-rows')).toContainText("dev@password-only-app's password:", { timeout: 15_000 });
@@ -832,7 +834,7 @@ try {
   await page.keyboard.type('secret');
   await page.keyboard.press('Enter');
   await expect(fixPanel.getByRole('group', { name: 'Command' })).toContainText('The command finished. Railyard checks Password box again.', { timeout: 15_000 });
-  await expect(hostsRegion.getByText('Pi on dev@password-only-app is not signed in.', { exact: false })).toBeVisible({ timeout: 30_000 });
+  await expect(hostPage(page).getByText('Pi on dev@password-only-app is not signed in.', { exact: false })).toBeVisible({ timeout: 30_000 });
   await access(join(root, 'hosts', 'password-only-app', 'home', '.ssh', 'authorized_keys'));
   await quit();
   // The password went only into the terminal: not into any log, the console or the profile.
@@ -851,8 +853,8 @@ try {
   await page.getByLabel('Host label').fill('Env box');
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(envRow.getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 30_000 });
-  if (await envRow.getAttribute('aria-expanded') !== 'true') await envRow.click();
-  const envTools = envHostsRegion.getByRole('group', { name: 'Railyard on Env box' });
+  if (await envRow.getAttribute('aria-current') !== 'page') await envRow.click();
+  const envTools = hostPage(page).getByRole('group', { name: 'Railyard on Env box' });
   // Test Pi connects if the idle host disconnected meanwhile, and keeps it connected.
   await envTools.getByRole('button', { name: 'Test Pi' }).click();
   await expect(envTools.getByRole('status')).toHaveText(`Pi failed (Test Model): ${azureError}`, { timeout: 30_000 });
@@ -872,7 +874,7 @@ try {
   let removeQuestion = '';
   page.once('dialog', (dialog) => { removeQuestion = dialog.message(); void dialog.accept(); });
   await envTools.getByRole('button', { name: 'Remove Railyard from this host…' }).click();
-  await expect(envHostsRegion.getByText('Railyard was removed from Env box', { exact: false })).toBeVisible({ timeout: 30_000 });
+  await expect(hostPage(page).getByText('Railyard was removed from Env box', { exact: false })).toBeVisible({ timeout: 30_000 });
   assert.match(removeQuestion, /~\/\.pi \(Pi's settings, sign-ins and sessions\) is left alone/u);
   await assert.rejects(access(join(envHome, '.railyard')), '~/.railyard was deleted');
   assert.equal(await readFile(join(envHome, '.pi', 'agent', 'settings.json'), 'utf8'), '{"defaultModel":"test/test-model"}\n', '~/.pi was left alone');
@@ -881,7 +883,7 @@ try {
   assert.equal(envRecord.removed, true);
   assert.equal(envRecord.node, undefined);
   // Connect sets it up again from scratch.
-  await envHostsRegion.getByRole('button', { name: 'Connect', exact: true }).click();
+  await hostPage(page).getByRole('button', { name: 'Connect', exact: true }).click();
   await expect(envRow.getByRole('img', { name: 'Connected', exact: true })).toBeVisible({ timeout: 30_000 });
   await access(join(envHome, '.railyard', 'relay', 'current', 'railyard-relay.cjs'));
   await quit();

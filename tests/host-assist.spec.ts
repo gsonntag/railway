@@ -117,11 +117,14 @@ const bridge = (page: Page) => page.evaluate(() => {
 const emitTerminal = (page: Page, event: unknown) => page.evaluate((value) => (window as unknown as { __bridge: Bridge }).__bridge.emitTerminal(value), event);
 const emitLocal = (page: Page, event: unknown) => page.evaluate((value) => (window as unknown as { __bridge: Bridge }).__bridge.emitLocal(value), event);
 const hostsRegion = (page: Page) => page.getByRole('region', { name: 'Hosts' });
-const step = (page: Page, label: string) => hostsRegion(page).getByRole('list', { name: 'Setup checks' }).getByRole('listitem').filter({ hasText: label });
+const step = (page: Page, label: string) => hostPage(page).getByRole('list', { name: 'Setup checks' }).getByRole('listitem').filter({ hasText: label });
 const openHost = async (page: Page) => {
   await hostsRegion(page).getByRole('button', { name: /Dev box/u }).click();
 };
 const panel = (page: Page) => page.locator('#side-panel');
+// E: a fix started from the host's page opens among that page's terminal tabs.
+const hostPage = (page: Page) => page.locator('.host-page');
+const pageTabs = (page: Page) => page.getByRole('group', { name: 'Terminals on Dev box' });
 const fitsOnScreen = async (page: Page, targets: import('@playwright/test').Locator[]) => {
   for (const target of targets) {
     const box = await target.boundingBox();
@@ -147,18 +150,18 @@ test('a refused key: the button opens ssh-copy-id in a terminal tab, shown exact
   await open.click();
 
   // A terminal tab, not tied to the session's folder: no session shell was opened.
-  const tab = panel(page).getByRole('tab', { name: 'Key sign-in · Dev box' });
+  const tab = pageTabs(page).getByRole('tab', { name: 'Key sign-in · Dev box' });
   await expect(tab).toHaveAttribute('aria-selected', 'true');
-  const command = panel(page).getByRole('group', { name: 'Command' });
+  const command = pageTabs(page).getByRole('group', { name: 'Command' });
   await expect(command.getByText('ssh-copy-id dev-box', { exact: true })).toBeVisible();
   await expect(command).toContainText('Railyard doesn’t see it');
-  await expect(panel(page).locator('.xterm-rows')).toContainText("dev-box's password:");
+  await expect(pageTabs(page).locator('.xterm-rows')).toContainText("dev-box's password:");
   expect((await bridge(page)).calls).toEqual([['openFix', HOST_ID, 'copy_ssh_key', true]]);
   expect((await bridge(page)).inputs, 'Railyard typed nothing').toEqual([]);
   await page.screenshot({ path: `review/assisted-fix-850x560-${process.platform}.png`, caret: 'hide' });
 
   // The user types the password; only that reaches the terminal.
-  await panel(page).locator('.xterm-helper-textarea').focus();
+  await pageTabs(page).locator('.xterm-helper-textarea').focus();
   await page.keyboard.type('pw');
   await page.keyboard.press('Enter');
   await expect.poll(async () => (await bridge(page)).inputs.map(([, data]) => data).join('')).toBe('pw\r');
@@ -201,7 +204,7 @@ test('Pi account sign-in: next to the one-click copy, a terminal runs pi auth lo
   const login = signin.getByRole('group', { name: 'Sign in to openai-codex on dev-box' });
   await expect(login.getByText('ssh -t dev-box /home/me/.railyard/pi/1.10.0/node_modules/.bin/pi auth login openai-codex', { exact: true })).toBeVisible();
   await login.getByRole('button', { name: 'Sign in to openai-codex on dev-box…' }).click();
-  await expect(panel(page).getByRole('tab', { name: 'Pi sign-in · Dev box' })).toHaveAttribute('aria-selected', 'true');
+  await expect(pageTabs(page).getByRole('tab', { name: 'Pi sign-in · Dev box' })).toHaveAttribute('aria-selected', 'true');
   expect((await bridge(page)).calls).toEqual([['openFix', HOST_ID, 'pi_login', true]]);
 });
 
@@ -212,8 +215,8 @@ test('linger refused: the sudo command runs on the host through ssh -t in a term
   await linger.getByRole('button', { name: 'Keep work running after you log out of dev-box' }).click();
   await expect(linger.getByText('ssh -t dev-box sudo loginctl enable-linger me', { exact: true })).toBeVisible();
   await linger.getByRole('button', { name: 'Run it in a terminal…' }).click();
-  await expect(panel(page).getByRole('tab', { name: 'Linger · Dev box' })).toHaveAttribute('aria-selected', 'true');
-  await expect(panel(page).getByRole('group', { name: 'Command' }).getByText('ssh -t dev-box sudo loginctl enable-linger me', { exact: true })).toBeVisible();
+  await expect(pageTabs(page).getByRole('tab', { name: 'Linger · Dev box' })).toHaveAttribute('aria-selected', 'true');
+  await expect(pageTabs(page).getByRole('group', { name: 'Command' }).getByText('ssh -t dev-box sudo loginctl enable-linger me', { exact: true })).toBeVisible();
   expect((await bridge(page)).calls).toEqual([['linger', HOST_ID], ['openFix', HOST_ID, 'sudo_linger', true]]);
   expect((await bridge(page)).inputs).toEqual([]);
 });

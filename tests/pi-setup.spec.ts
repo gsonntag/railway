@@ -98,14 +98,16 @@ async function openApp(page: Page, options: MockOptions) {
 
 const calls = (page: Page) => page.evaluate(() => (window as unknown as { __calls: unknown[][] }).__calls);
 const hostsRegion = (page: Page) => page.getByRole('region', { name: 'Hosts' });
+// E: a host's row opens its page, which offers the copies.
+const hostPage = (page: Page) => page.locator('.host-page');
 
 test('a host stopped at sign-in offers a copy; rows start checked or unchecked by status; Copy names what moves', async ({ page }) => {
   await page.setViewportSize({ width: 850, height: 560 });
   await openApp(page, { hostStatus: 'attention', code: 'pi_signin' });
   await hostsRegion(page).getByRole('button', { name: /Dev box/u }).click();
-  const offer = hostsRegion(page).getByRole('button', { name: 'Copy Pi setup from this computer…' });
-  await expect(hostsRegion(page).getByRole('button', { name: 'Copy Pi setup to this host…' })).toBeVisible();
-  await expect(hostsRegion(page).getByRole('button', { name: 'Import Pi setup from this host…' })).toBeVisible();
+  const offer = hostPage(page).getByRole('button', { name: 'Copy Pi setup from this computer…' });
+  await expect(hostPage(page).getByRole('button', { name: 'Copy Pi setup to this host…' })).toBeVisible();
+  await expect(hostPage(page).getByRole('button', { name: 'Import Pi setup from this host…' })).toBeVisible();
   await offer.click();
   const dialog = page.getByRole('dialog', { name: 'Copy Pi setup to Dev box' });
   await expect(dialog.getByRole('list', { name: 'What to copy' })).toBeVisible();
@@ -177,8 +179,8 @@ test('a host stopped at sign-in offers a copy; rows start checked or unchecked b
 test('keyboard only: focus moves in and stays in the dialog, Escape cancels the plan and returns focus', async ({ page }) => {
   await openApp(page, { hostStatus: 'connected' });
   await hostsRegion(page).getByRole('button', { name: /Dev box/u }).click();
-  await expect(hostsRegion(page).getByRole('button', { name: 'Copy Pi setup from this computer…' })).toHaveCount(0);
-  const opener = hostsRegion(page).getByRole('button', { name: 'Copy Pi setup to this host…' });
+  await expect(hostPage(page).getByRole('button', { name: 'Copy Pi setup from this computer…' })).toHaveCount(0);
+  const opener = hostPage(page).getByRole('button', { name: 'Copy Pi setup to this host…' });
   await opener.focus();
   await page.keyboard.press('Enter');
   const dialog = page.getByRole('dialog', { name: 'Copy Pi setup to Dev box' });
@@ -200,7 +202,7 @@ test('keyboard only: focus moves in and stays in the dialog, Escape cancels the 
 test('an import with a changed base URL shows both URLs and copies that provider only once confirmed', async ({ page }) => {
   await openApp(page, { hostStatus: 'connected' });
   await hostsRegion(page).getByRole('button', { name: /Dev box/u }).click();
-  await hostsRegion(page).getByRole('button', { name: 'Import Pi setup from this host…' }).click();
+  await hostPage(page).getByRole('button', { name: 'Import Pi setup from this host…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Import Pi setup from Dev box' });
   const hostKey = dialog.getByRole('checkbox', { name: 'hostonly: API key' });
   await expect(hostKey).toBeChecked();
@@ -235,7 +237,7 @@ test('an import with a changed base URL shows both URLs and copies that provider
 test('a failed copy shows the error and can start over with a new plan', async ({ page }) => {
   await openApp(page, { hostStatus: 'attention', code: 'pi_no_models', applyFails: true });
   await hostsRegion(page).getByRole('button', { name: /Dev box/u }).click();
-  await hostsRegion(page).getByRole('button', { name: 'Copy Pi setup from this computer…' }).click();
+  await hostPage(page).getByRole('button', { name: 'Copy Pi setup from this computer…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Copy Pi setup to Dev box' });
   await dialog.getByRole('button', { name: 'Copy 1 API key, 1 base URL and 9 models' }).click();
   await expect(dialog.getByRole('alert')).toHaveText('Railyard could not reach dev-box.');

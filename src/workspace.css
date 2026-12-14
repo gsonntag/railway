@@ -235,7 +235,7 @@ select option { background: #24262b; color: var(--text); }
 .host-status.is-connected { background: #7fbf8e; }
 .host-status.is-connecting { background: #d5c896; }
 .host-status.is-attention { background: #d59a90; }
-.host-panel, .host-form { display: grid; gap: 6px; margin: 2px 0 8px; padding: 8px; border: 1px solid #33363d; border-radius: 6px; background: #202226; font-size: 11px; }
+.host-form { display: grid; gap: 6px; margin: 2px 0 8px; padding: 8px; border: 1px solid #33363d; border-radius: 6px; background: #202226; font-size: 11px; }
 .host-form input, .folder-path input { min-width: 0; padding: 5px 7px; border: 1px solid #3b3e46; border-radius: 4px; background: #1a1b1e; color: var(--text); font: inherit; }
 .host-alias { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
 .host-message, .host-error { margin: 0; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
@@ -275,8 +275,32 @@ select option { background: #24262b; color: var(--text); }
 
 /* Copying a Pi setup */
 .banner-action + .banner-action { margin-left: 0; }
-.host-copy-actions { padding-top: 6px; border-top: 1px solid #2d3036; }
-.host-panel .host-actions button { max-width: 100%; text-align: left; }
+/* E: a host's page, in place of the chat. */
+.host-page { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--chat); }
+.host-page-header { display: flex; align-items: center; justify-content: space-between; gap: 13px; min-height: 54px; flex: none; padding: 0 19px; border-bottom: 1px solid var(--line); }
+.host-page-heading { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.host-page-heading svg { flex: none; width: 15px; height: 15px; color: var(--quiet); }
+.host-page-heading h1 { min-width: 0; margin: 0; font-size: 13px; font-weight: 645; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.host-page-heading h1:focus { outline: none; }
+.host-page-heading h1:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.host-page-alias { min-width: 0; color: var(--quiet); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.host-page-heading .host-status { margin-left: 2px; }
+.host-page-new { display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; height: 28px; padding: 0 10px; border: 1px solid var(--accent-border); border-radius: 6px; background: var(--accent-surface); font-size: 12px; white-space: nowrap; }
+.host-page-new span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.host-page-new svg { flex: none; width: 13px; height: 13px; }
+.host-page-body { flex: 1; min-height: 0; overflow: auto; display: grid; align-content: start; gap: 16px; padding: 14px 19px 22px; }
+.host-page-section { display: grid; gap: 7px; min-width: 0; max-width: 760px; font-size: 12px; }
+.host-page-section h2 { margin: 0; color: var(--quiet); font-size: 11px; font-weight: 600; letter-spacing: .03em; text-transform: uppercase; }
+.host-page-section .host-actions button { max-width: 100%; text-align: left; }
+.host-page-sessions { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.host-page-sessions button { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 28px; padding: 0 8px; border: 0; border-radius: 5px; background: transparent; font-size: 12px; text-align: left; }
+.host-page-sessions button:hover { background: #26282d; }
+.host-page-sessions svg { flex: none; width: 13px; height: 13px; color: var(--quiet); }
+.host-page-sessions span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-page-sessions small { margin-left: auto; flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--quiet); font-size: 11px; }
+.host-page-terminals { max-width: none; }
+.host-terminal-area { display: flex; flex-direction: column; height: max(240px, calc(100vh - 230px)); min-height: 0; overflow: hidden; border: 1px solid #2d3036; border-radius: 6px; background: #17181b; }
+.host-terminal-bar { min-height: 38px; padding: 0 6px; }
 .pi-setup { grid-template-rows: auto auto minmax(0, 1fr) auto auto; width: min(600px, calc(100vw - 48px)); max-height: calc(100vh - 48px); }
 .pi-setup:focus { outline: none; }
 .pi-setup-subtitle { margin: -4px 0 0; color: var(--muted); font-size: 12px; line-height: 1.4; }

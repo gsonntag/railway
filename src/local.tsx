@@ -1,10 +1,11 @@
 import { Archive, ArchiveRestore, ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, CircleCheck, Clock3, FileDiff, Folder, FolderUp, Laptop, LoaderCircle, MessageSquare, Pencil, Play, Plus, RotateCw, Server, Square, SquareTerminal, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import { SidePanel, emptyPanel, panel, usePanelLayout } from './side-panel';
 import type { PanelState } from './side-panel';
-import { closeTerminal, onTerminalEnded, terminalBusy, terminalShown } from './terminal-view';
+import { closeTerminal, focusTerminal, onTerminalEnded, terminalBusy, terminalShown } from './terminal-view';
+import { HostTerminalTabs } from './host-terminals';
 import { MAX_SESSION_NAME, cleanSessionName } from './session-name';
 import { PRODUCT_NAME } from './product';
 
@@ -130,7 +131,13 @@ export function LocalApp() {
   const [hosts, setHosts] = useState<RailyardHost[]>([]);
   const hostsRef = useRef(hosts);
   const addingAlias = useRef(''); // the alias being added, so its row opens to show its checklist
-  const [hostPanel, setHostPanel] = useState<string | null>(null);
+  // E: the host whose page is shown in place of the chat (LOCAL for This computer), or null.
+  const [hostView, setHostView] = useState<string | null>(null);
+  const hostViewRef = useRef(hostView);
+  hostViewRef.current = hostView;
+  // E: each host page's terminal tabs, per host ID (LOCAL for This computer).
+  const [hostTabs, setHostTabs] = useState<Record<string, PanelState>>({});
+  const hostTabsRef = useRef(hostTabs);
   const [adding, setAdding] = useState<{ alias: string; label: string; busy: boolean; error: string } | null>(null);
   const [copySetup, setCopySetup] = useState<{ hostId: string; direction: PiSetupDirection } | null>(null);
   const [folderChooser, setFolderChooser] = useState<{ sessionId: string; hostId: string; path: string; listing: RemoteFolderListing | null; error: string; loading: boolean } | null>(null);
@@ -190,15 +197,11 @@ export function LocalApp() {
     }
   }
 
-  // Opens a host's view: for now its panel in the Hosts list, focused and scrolled into view.
-  // LOCAL is This computer. (E turns this into the host page.)
+  // E: shows a host's page in place of the chat until a session is chosen. LOCAL is This
+  // computer. Focus goes to the page's heading.
   function openHostView(hostId: string) {
-    setHostPanel(hostId);
-    requestAnimationFrame(() => {
-      const row = document.querySelector<HTMLElement>(`[data-host-row="${hostId}"]`);
-      row?.focus();
-      row?.scrollIntoView({ block: 'nearest' });
-    });
+    setHostView(hostId);
+    requestAnimationFrame(() => document.getElementById('host-page-title')?.focus());
   }
 
   function recheckLocalPi() {
@@ -211,7 +214,7 @@ export function LocalApp() {
   function updateHost(host: RailyardHost) {
     const known = hostsRef.current.some(({ id }) => id === host.id);
     // A host being added shows its checklist while Railyard checks and sets it up.
-    if (!known && host.alias === addingAlias.current) setHostPanel(host.id);
+    if (!known && host.alias === addingAlias.current) setHostView(host.id);
     hostsRef.current = known ? hostsRef.current.map((entry) => entry.id === host.id ? host : entry) : [...hostsRef.current, host];
     setHosts(hostsRef.current);
     if (host.status === 'connected') {
@@ -454,7 +457,7 @@ export function LocalApp() {
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
-      if (event.key === 'Escape' && panelSheet.current && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      if (event.key === 'Escape' && panelSheet.current && !hostViewRef.current && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
         // Esc closes the panel's sheet, unless a dialog is open over it.
         const sessionId = selectedRef.current?.id;
         if (sessionId && panelsRef.current[sessionId]?.open && !document.querySelector('[role="dialog"]')) {
@@ -466,7 +469,7 @@ export function LocalApp() {
       if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && (event.key.toLowerCase() === 'a' || event.code === 'KeyA')) {
         // A1: archive the selected session, or unarchive it when it is archived.
         event.preventDefault();
-        if (!event.repeat) archiveShortcut.current();
+        if (!event.repeat && !hostViewRef.current) archiveShortcut.current();
         return;
       }
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
@@ -474,6 +477,9 @@ export function LocalApp() {
       if (key === 'n') {
         event.preventDefault();
         createSession();
+      } else if (hostViewRef.current) {
+        // E: on a host's page the panel shortcuts do nothing (its session is not shown).
+        if (key === 'j' || key === '\\' || event.code === 'Backslash') event.preventDefault();
       } else if (key === 'j') {
         event.preventDefault();
         changePanel(panel.addTerminal);
@@ -633,7 +639,36 @@ export function LocalApp() {
   function openFix(hostId: string, fix: AssistFix, command?: string) {
     const host = hostsRef.current.find(({ id }) => id === hostId);
     if (!host) return;
-    changePanel((state) => panel.addFixTerminal(state, { hostId, hostLabel: host.label, fix, ...(command ? { command } : {}) }, `${fixTitles[fix]} · ${host.label}`));
+    const add = (state: PanelState) => panel.addFixTerminal(state, { hostId, hostLabel: host.label, fix, ...(command ? { command } : {}) }, `${fixTitles[fix]} · ${host.label}`);
+    // E: from a host's page, the tab opens among that page's terminals.
+    if (hostViewRef.current === hostId) {
+      const next = add(hostTabsRef.current[hostId] ?? emptyPanel);
+      updateHostTabs(hostId, () => next);
+      focusHostTab(next.activeId, true);
+      return;
+    }
+    changePanel(add);
+  }
+
+  /** E: changes a host page's terminal tabs. */
+  function updateHostTabs(hostId: string, update: (state: PanelState) => PanelState) {
+    hostTabsRef.current = { ...hostTabsRef.current, [hostId]: update(hostTabsRef.current[hostId] ?? emptyPanel) };
+    setHostTabs(hostTabsRef.current);
+  }
+
+  /** E: moves focus to a host page's tab, or into its terminal once it shows one. */
+  function focusHostTab(tabId: string | null, terminal = false) {
+    if (!tabId) return;
+    let tries = 0;
+    const attempt = () => {
+      const tab = document.querySelector<HTMLElement>(`.host-page [data-tab-id="${tabId}"]`);
+      // The page scrolls to its terminals, so the new tab is on screen.
+      tab?.closest('.host-terminal-area')?.scrollIntoView({ block: 'nearest' });
+      if (terminal && focusTerminal(tabId)) return;
+      if (terminal && tries++ < 10) { requestAnimationFrame(attempt); return; }
+      tab?.focus();
+    };
+    requestAnimationFrame(attempt);
   }
 
   // C1: a terminal tab whose shell ended (exit, Ctrl-D, the shell died) closes, in whichever
@@ -643,6 +678,14 @@ export function LocalApp() {
     const sessionId = Object.keys(panelsRef.current).find((id) => panelsRef.current[id].tabs.some((tab) => tab.id === tabId));
     const hadFocus = Boolean(document.activeElement?.closest('.side-panel'));
     closeTerminal(tabId);
+    // E: a host page's terminal tab closes the same way; focus goes to the next tab.
+    const pageHost = Object.keys(hostTabsRef.current).find((id) => hostTabsRef.current[id].tabs.some((tab) => tab.id === tabId));
+    if (pageHost) {
+      const hadPageFocus = Boolean(document.activeElement?.closest('.host-terminal-area'));
+      updateHostTabs(pageHost, (state) => panel.close(state, tabId));
+      if (hadPageFocus) focusHostTab(hostTabsRef.current[pageHost].activeId);
+      return;
+    }
     if (!sessionId) return;
     updatePanel(sessionId, (state) => panel.close(state, tabId));
     if (!hadFocus || sessionId !== selectedRef.current?.id) return;
@@ -667,19 +710,29 @@ export function LocalApp() {
     const existing = sessionsRef.current.find(isDraft);
     if (focus) {
       chosen.current = true;
+      setHostView(null);
       requestAnimationFrame(() => composer.current?.focus());
     }
     // The draft is shown as it was left: its host, folder, model and text are kept.
-    if (existing) { selectSession(existing.id); return; }
+    if (existing) { selectSession(existing.id); return existing.id; }
     const session = newSession(selectedRef.current?.hostId ? runtimesRef.current[LOCAL]?.models?.[0]?.id ?? '' : selectedRef.current?.modelId || runtimesRef.current[LOCAL]?.models?.[0]?.id || '');
     sessionsRef.current = [session, ...sessionsRef.current];
     setSessions(sessionsRef.current);
     setSelectedId(session.id);
+    return session.id;
+  }
+
+  /** E: "New session on <host>": the window's draft, with that host chosen. */
+  function createSessionOn(hostId: string) {
+    const draftId = createSession();
+    const target = hostId === LOCAL ? null : hostId;
+    if (sessionsRef.current.find(({ id }) => id === draftId)?.hostId !== target) chooseHost(draftId, target);
   }
 
   /** The user chose a session: a remote one opened by the launch now connects its host. */
   function selectSession(sessionId: string) {
     chosen.current = true;
+    setHostView(null);
     setPassiveId(null);
     setSelectedId(sessionId);
   }
@@ -1023,7 +1076,7 @@ export function LocalApp() {
       const host = await api.hosts.add(alias, adding.label.trim() || undefined);
       updateHost(host);
       setAdding(null);
-      setHostPanel(host.status === 'connected' ? null : host.id);
+      setHostView(host.status === 'connected' ? null : host.id);
     } catch (error) {
       setAdding((current) => current && { ...current, busy: false, error: errorMessage(error) });
     } finally {
@@ -1042,7 +1095,9 @@ export function LocalApp() {
     }
     hostsRef.current = hostsRef.current.filter(({ id }) => id !== host.id);
     setHosts(hostsRef.current);
-    setHostPanel(null);
+    for (const tab of hostTabsRef.current[host.id]?.tabs ?? []) closeTerminal(tab.id);
+    updateHostTabs(host.id, () => emptyPanel);
+    if (hostViewRef.current === host.id) setHostView(null);
   }
 
   if (!selected) return null;
@@ -1064,7 +1119,7 @@ export function LocalApp() {
     const mark = entry.lastState && (entry.lastState !== 'working' || (entry.hostId && !busyPhases.has(entry.phase))) ? stateMarks[entry.lastState] : undefined;
     const label = entry.hostId ? hosts.find(({ id }) => id === entry.hostId)?.label ?? 'Remote host' : null;
     if (renaming?.sessionId === entry.id && renaming.where === 'row') return <div className="session-row tree-row is-renaming"><MessageSquare />{nameField(entry)}</div>;
-    return <button className={`session-row tree-row${isDraft(entry) ? ' is-draft' : ''}`} aria-current={entry.id === selected.id ? 'page' : undefined}
+    return <button className={`session-row tree-row${isDraft(entry) ? ' is-draft' : ''}`} aria-current={entry.id === selected.id && !hostView ? 'page' : undefined}
       data-session-id={entry.id} aria-keyshortcuts={entry.archivedAt ? undefined : 'F2'}
       onClick={() => selectSession(entry.id)} onDoubleClick={() => startRename(entry.id, 'row')}
       onKeyDown={(event) => { if (event.key === 'F2' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); startRename(entry.id, 'row'); } }}
@@ -1094,6 +1149,8 @@ export function LocalApp() {
   const panelState = panels[selected.id] ?? emptyPanel;
   const panelOpen = !archived && panelState.open && panelState.tabs.length > 0;
   const activeTab = panelOpen ? panelState.tabs.find(({ id }) => id === panelState.activeId) : undefined;
+  // E: the host whose page is shown: null for This computer, undefined for none (the chat).
+  const pageHost = hostView === LOCAL ? null : hostView ? hosts.find(({ id }) => id === hostView) : undefined;
 
   return <div className="workspace local-workspace" style={{ gridTemplateColumns: '240px minmax(0, 1fr)' }}>
     <aside className="sidebar">
@@ -1116,52 +1173,18 @@ export function LocalApp() {
         </form>}
         <ul className="host-list">
           <li key={LOCAL}>
-            <button className="tree-row host-row" data-host-row={LOCAL} aria-expanded={hostPanel === LOCAL} onClick={() => setHostPanel(hostPanel === LOCAL ? null : LOCAL)} title="Pi on this computer">
+            <button className="tree-row host-row" data-host-row={LOCAL} aria-current={hostView === LOCAL ? 'page' : undefined} onClick={() => openHostView(LOCAL)} title="Pi on this computer">
               <Laptop /><span>This computer</span>
               {piLabel(localRuntime) && <small className="host-pi">{piLabel(localRuntime)}</small>}
               <span className={`host-status is-${localPiMark.status}`} role="img" aria-label={localPiMark.label} title={localRuntime?.status === 'ready' ? localPiMark.label : localRuntime?.message ?? localPiMark.label} />
             </button>
-            {hostPanel === LOCAL && <div className="host-panel">
-              {localRuntime?.status === 'ready' ? <p className="host-message">Pi {localRuntime.version} is ready.</p>
-                : <p className={localRuntime?.status === 'checking' ? 'host-message' : 'host-error'}>{localRuntime?.message ?? 'Looking for Pi…'}</p>}
-              <div className="host-actions">
-                <button type="button" disabled={!localRuntime || localRuntime.status === 'checking'} onClick={recheckLocalPi}>Check again</button>
-              </div>
-            </div>}
           </li>
           {hosts.map((host) => <li key={host.id}>
-            <button className="tree-row host-row" data-host-row={host.id} aria-expanded={hostPanel === host.id} onClick={() => setHostPanel(hostPanel === host.id ? null : host.id)} title={host.alias}>
+            <button className="tree-row host-row" data-host-row={host.id} aria-current={hostView === host.id ? 'page' : undefined} onClick={() => openHostView(host.id)} title={host.alias}>
               <Server /><span>{host.label}</span>
               {host.status === 'connected' && piLabel(runtimes[host.id]) && <small className="host-pi">{piLabel(runtimes[host.id])}</small>}
               <span className={`host-status is-${host.status}`} role="img" aria-label={hostMarks[host.status]} title={hostMarks[host.status]} />
             </button>
-            {hostPanel === host.id && <div className="host-panel">
-              <p className="host-alias">{host.alias}</p>
-              {host.status === 'connected' && runtimes[host.id]?.status === 'ready' && <p className="host-message">Pi {runtimes[host.id].version} is ready.</p>}
-              {host.steps && <HostChecklist host={host} steps={host.steps}
-                onCopyPiSetup={window.railyard?.hosts.planPiSetupCopy ? () => setCopySetup({ hostId: host.id, direction: 'to_host' }) : undefined}
-                onRetry={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})} onHost={updateHost}
-                onOpenFix={window.railyard?.hosts.openFixTerminal ? (fix, command) => openFix(host.id, fix, command) : undefined} />}
-              {host.message && !blockingStep(host) && <p className={host.status === 'attention' ? 'host-error' : 'host-message'}>{host.message}</p>}
-              {offersCopy(host) && !blockingStep(host) && window.railyard?.hosts.planPiSetupCopy && <div className="host-actions">
-                <button type="button" className="primary" onClick={() => setCopySetup({ hostId: host.id, direction: 'to_host' })}>Copy Pi setup from this computer…</button>
-              </div>}
-              <label className="host-setting"><input type="checkbox" checked={host.autoReconnect}
-                onChange={(event) => void setAutoReconnect(host, event.target.checked)} />
-                <span>Reconnect automatically when sessions were working</span></label>
-              <div className="host-actions">
-                {host.status === 'connected' || host.status === 'connecting'
-                  ? <button type="button" onClick={() => window.railyard?.hosts.disconnect(host.id).then(updateHost).catch(() => {})}>Disconnect</button>
-                  : <button type="button" onClick={() => window.railyard?.hosts.connect(host.id).then(updateHost).catch(() => {})}>Connect</button>}
-                <button type="button" onClick={() => void removeHost(host)}>Remove</button>
-              </div>
-              <HostTools host={host} onHost={updateHost} />
-              {host.status === 'connected' && window.railyard?.hosts.terminals && <HostTerminals host={host} sessionTitle={(id) => sessions.find((entry) => entry.id === id)?.title ?? 'Another session'} />}
-              {window.railyard?.hosts.planPiSetupCopy && host.status !== 'connecting' && <div className="host-actions host-copy-actions">
-                <button type="button" onClick={() => setCopySetup({ hostId: host.id, direction: 'to_host' })}>Copy Pi setup to this host…</button>
-                <button type="button" onClick={() => setCopySetup({ hostId: host.id, direction: 'from_host' })}>Import Pi setup from this host…</button>
-              </div>}
-            </div>}
           </li>)}
         </ul>
       </section>}
@@ -1196,6 +1219,19 @@ export function LocalApp() {
         title={localRuntime.message} onClick={() => openHostView(LOCAL)}><TriangleAlert /><span>Pi isn’t ready on this computer</span></button>}
     </aside>
     <div className="chat-area" ref={chatArea}>
+    {pageHost !== undefined ? <HostPage key={hostView} host={pageHost} runtime={runtimes[hostView as string]}
+      sessions={activeSessions.filter((entry) => !isDraft(entry) && (entry.hostId ?? LOCAL) === hostView)}
+      onOpenSession={(sessionId) => { selectSession(sessionId); requestAnimationFrame(() => composer.current?.focus()); }}
+      onNewSession={() => createSessionOn(hostView as string)}
+      onRecheckLocal={recheckLocalPi} onHost={updateHost}
+      onCopySetup={(direction) => setCopySetup({ hostId: hostView as string, direction })}
+      onOpenFix={(fix, command) => openFix(hostView as string, fix, command)}
+      onAutoReconnect={(host, enabled) => void setAutoReconnect(host, enabled)}
+      onRemove={(host) => void removeHost(host)}
+      sessionTitle={(id) => sessions.find((entry) => entry.id === id)?.title ?? 'Another session'}
+      terminals={<HostTerminalTabs hostId={hostView as string} label={pageHost?.label ?? 'This computer'} state={hostTabs[hostView as string] ?? emptyPanel}
+        onChange={(update) => updateHostTabs(hostView as string, update)} />} />
+    : <>
     <main className="chat local-chat" inert={panelOpen && panelLayout.sheet}>
       <header className="session-header">
         <div className="session-heading"><MessageSquare />
@@ -1326,6 +1362,7 @@ export function LocalApp() {
       ready={selected.saved || selected.runnerStarted} settled={settledTurns[selected.id] ?? 0} layout={panelLayout} focusRequest={panelFocus}
       onChange={(update) => updatePanel(selected.id, update)} onHide={hidePanel}
       onInstallGit={selected.hostId && window.railyard?.hosts.openFixTerminal ? () => openFix(selected.hostId as string, 'install_git') : undefined} />}
+    </>}
     </div>
       {folderChooser && <div className="folder-chooser-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setFolderChooser(null); }}>
         <div className="folder-chooser" role="dialog" aria-modal="true" aria-label={`Choose a folder on ${hostLabel(folderChooser.hostId)}`}>
@@ -1385,6 +1422,104 @@ export function LocalApp() {
           }} /> : null;
       })()}
   </div>;
+}
+
+type HostPageProps = {
+  /** null for This computer. */
+  host: RailyardHost | null;
+  runtime: PiRuntimeInfo | undefined;
+  /** The host's sessions, as listed in the sidebar (no draft, none archived). */
+  sessions: LocalSession[];
+  onOpenSession: (sessionId: string) => void;
+  onNewSession: () => void;
+  onRecheckLocal: () => void;
+  onHost: (host: RailyardHost) => void;
+  onCopySetup: (direction: PiSetupDirection) => void;
+  onOpenFix: OpenFix;
+  onAutoReconnect: (host: RailyardHost, enabled: boolean) => void;
+  onRemove: (host: RailyardHost) => void;
+  sessionTitle: (sessionId: string) => string;
+  /** E2: the page's terminal tabs. */
+  terminals: ReactNode;
+};
+
+/**
+ * E: a host's page, shown in place of the chat. Its status and setup checklist, its Pi, its
+ * sessions, its terminals, and its settings and tools. This computer's page has no Connect,
+ * Disconnect or Remove.
+ */
+function HostPage({ host, runtime, sessions, onOpenSession, onNewSession, onRecheckLocal, onHost, onCopySetup, onOpenFix, onAutoReconnect, onRemove, sessionTitle, terminals }: HostPageProps) {
+  const api = window.railyard?.hosts;
+  const label = host?.label ?? 'This computer';
+  const connected = host?.status === 'connected';
+  const piReady = runtime?.status === 'ready' && (!host || connected);
+  const mark = host ? { status: host.status, label: hostMarks[host.status] }
+    : runtime?.status === 'ready' ? { status: 'connected', label: 'Pi ready' } : !runtime || runtime.status === 'checking' ? { status: 'connecting', label: 'Checking Pi' } : { status: 'attention', label: 'Pi not ready' };
+  return <main className="host-page" aria-labelledby="host-page-title">
+    <header className="host-page-header">
+      <div className="host-page-heading">{host ? <Server /> : <Laptop />}
+        <h1 id="host-page-title" tabIndex={-1}>{label}</h1>
+        {host && <span className="host-page-alias">{host.alias}</span>}
+        <span className={`host-status is-${mark.status}`} role="img" aria-label={mark.label} title={mark.label} />
+      </div>
+      <button type="button" className="host-page-new" onClick={onNewSession}><Plus /><span>New session on {label}</span></button>
+    </header>
+    <div className="host-page-body">
+      <section className="host-page-section" aria-labelledby="host-page-status">
+        <h2 id="host-page-status">Status</h2>
+        {host ? <>
+          <p className="host-message">{hostMarks[host.status]}</p>
+          {piReady && <p className="host-message">Pi {runtime?.version} is ready.</p>}
+          {connected && runtime && runtime.status !== 'ready' && runtime.status !== 'checking' && <p className="host-error">{runtime.message}</p>}
+          {host.steps && <HostChecklist host={host} steps={host.steps}
+            onCopyPiSetup={api?.planPiSetupCopy ? () => onCopySetup('to_host') : undefined}
+            onRetry={() => api?.connect(host.id).then(onHost).catch(() => {})} onHost={onHost}
+            onOpenFix={api?.openFixTerminal ? onOpenFix : undefined} />}
+          {host.message && !blockingStep(host) && <p className={host.status === 'attention' ? 'host-error' : 'host-message'}>{host.message}</p>}
+          {offersCopy(host) && !blockingStep(host) && api?.planPiSetupCopy && <div className="host-actions">
+            <button type="button" className="primary" onClick={() => onCopySetup('to_host')}>Copy Pi setup from this computer…</button>
+          </div>}
+        </> : <>
+          {runtime?.status === 'ready' ? <p className="host-message">Pi {runtime.version} is ready.</p>
+            : <p className={!runtime || runtime.status === 'checking' ? 'host-message' : 'host-error'}>{runtime?.message ?? 'Looking for Pi…'}</p>}
+          <div className="host-actions">
+            <button type="button" disabled={!runtime || runtime.status === 'checking'} onClick={onRecheckLocal}><RotateCw /> Check again</button>
+          </div>
+        </>}
+      </section>
+      <section className="host-page-section" aria-labelledby="host-page-sessions">
+        <h2 id="host-page-sessions">Sessions</h2>
+        {sessions.length ? <ul className="host-page-sessions" aria-label={`Sessions on ${label}`}>
+          {sessions.map((entry) => <li key={entry.id}>
+            <button type="button" onClick={() => onOpenSession(entry.id)} title={entry.cwd ?? undefined}>
+              <MessageSquare /><span>{entry.title}</span>{entry.cwd && <small>{displayPath(entry.cwd)}</small>}</button>
+          </li>)}
+        </ul> : <p className="host-message">No sessions on {label} yet.</p>}
+      </section>
+      <section className="host-page-section host-page-terminals" aria-labelledby="host-page-terminals">
+        <h2 id="host-page-terminals">Terminals</h2>
+        {terminals}
+        {host && connected && api?.terminals && <HostTerminals host={host} sessionTitle={sessionTitle} />}
+      </section>
+      {host && <section className="host-page-section" aria-labelledby="host-page-settings">
+        <h2 id="host-page-settings">Connection and tools</h2>
+        <label className="host-setting"><input type="checkbox" checked={host.autoReconnect}
+          onChange={(event) => onAutoReconnect(host, event.target.checked)} />
+          <span>Reconnect automatically when sessions were working</span></label>
+        <HostTools host={host} onHost={onHost} />
+        {api?.planPiSetupCopy && host.status !== 'connecting' && <div className="host-actions">
+          <button type="button" onClick={() => onCopySetup('to_host')}>Copy Pi setup to this host…</button>
+          <button type="button" onClick={() => onCopySetup('from_host')}>Import Pi setup from this host…</button>
+        </div>}
+        <div className="host-actions">
+          {host.status === 'connected' || host.status === 'connecting'
+            ? <button type="button" onClick={() => api?.disconnect(host.id).then(onHost).catch(() => {})}>Disconnect</button>
+            : <button type="button" onClick={() => api?.connect(host.id).then(onHost).catch(() => {})}>Connect</button>}
+          <button type="button" onClick={() => onRemove(host)}>Remove host</button>
+        </div>
+      </section>}
+    </div>
+  </main>;
 }
 
 // Pi on the host can't be used yet, and a copy of this computer's setup may fix that.

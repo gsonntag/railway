@@ -122,7 +122,9 @@ async function openApp(page: Page, scenario: Scenario) {
 }
 
 const hostsRegion = (page: Page) => page.getByRole('region', { name: 'Hosts' });
-const checklist = (page: Page) => hostsRegion(page).getByRole('list', { name: 'Setup checks' });
+// E: a host's row opens its page, which has its checklist.
+const hostPage = (page: Page) => page.locator('.host-page');
+const checklist = (page: Page) => hostPage(page).getByRole('list', { name: 'Setup checks' });
 const calls = (page: Page) => page.evaluate(() => (window as unknown as { __calls: unknown[][] }).__calls);
 const step = (page: Page, label: string) => checklist(page).getByRole('listitem').filter({ hasText: label });
 const mark = (page: Page, label: string) => step(page, label).getByRole('img').first();
@@ -137,7 +139,7 @@ test('a new host shows its steps ticking in order, ending at Connected, using on
   await page.keyboard.type('Fresh box');
   await page.keyboard.press('Enter');
 
-  // The new host's row opens by itself and its checklist fills in, one step after another.
+  // The new host's page opens by itself and its checklist fills in, one step after another.
   const next = async () => {
     await page.waitForFunction(() => Boolean((window as unknown as { __next: unknown }).__next));
     await page.evaluate(() => (window as unknown as { __next: () => void }).__next());
@@ -151,7 +153,7 @@ test('a new host shows its steps ticking in order, ending at Connected, using on
     await expect.poll(marks).toEqual(expected);
     if (report === 10) {
       await expect(checklist(page).getByRole('listitem').nth(5)).toContainText('Pi · Waiting for the running Pi turn on me@fresh-box to finish before updating Pi.');
-      await expect(hostsRegion(page).getByRole('status')).toHaveText('Pi: Waiting for the running Pi turn on me@fresh-box to finish before updating Pi.');
+      await expect(hostPage(page).getByRole('status')).toHaveText('Pi: Waiting for the running Pi turn on me@fresh-box to finish before updating Pi.');
     }
     seen.push(expected);
     await next();
@@ -164,7 +166,7 @@ test('a new host shows its steps ticking in order, ending at Connected, using on
   // A connected host folds its checklist into one line that opens from the keyboard.
   await fresh.focus();
   await page.keyboard.press('Enter');
-  const summary = hostsRegion(page).getByText('Setup: all 11 checks passed');
+  const summary = hostPage(page).getByText('Setup: all 11 checks passed');
   await expect(summary).toBeVisible();
   await expect(checklist(page)).toBeHidden();
   await summary.focus();
@@ -182,25 +184,27 @@ test('a step with a one-click fix shows ⚠ and its button, reachable by keyboar
   await expect(mark(page, 'Pi sign-in')).toHaveAccessibleName('Needs your action');
   // The ten steps that passed fold into one line, which opens to list them.
   await expect(checklist(page).getByRole('listitem')).toHaveCount(1);
-  const passed = hostsRegion(page).getByText('10 checks passed');
+  const passed = hostPage(page).getByText('10 checks passed');
   await expect(passed).toBeVisible();
   // The message appears once, on its step, with the step's own fix.
-  await expect(hostsRegion(page).getByText(PI_SIGNIN)).toHaveCount(1);
+  await expect(hostPage(page).getByText(PI_SIGNIN)).toHaveCount(1);
   await expect(step(page, 'Pi sign-in').getByText(PI_SIGNIN)).toBeVisible();
-  const offer = hostsRegion(page).getByRole('button', { name: 'Copy Pi setup from this computer…' });
+  const offer = hostPage(page).getByRole('button', { name: 'Copy Pi setup from this computer…' });
   await expect(offer).toHaveCount(1);
 
-  // Tab from the host row reaches the passed checks, then the fix.
+  // Tab from the page's heading reaches New session, the passed checks, then the fix.
+  await expect(hostPage(page).getByRole('heading', { level: 1 })).toBeFocused();
+  await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
   await expect(passed).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(offer).toBeFocused();
 
   // Fits: nothing overflows sideways, and the step and its button are on screen.
-  const region = hostsRegion(page);
+  const region = hostPage(page);
   expect(await region.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   const top = (await region.boundingBox())!.y;
-  for (const target of [row, passed, offer, step(page, 'Pi sign-in').getByText(PI_SIGNIN)]) {
+  for (const target of [passed, offer, step(page, 'Pi sign-in').getByText(PI_SIGNIN)]) {
     const box = await target.boundingBox();
     expect(box).not.toBeNull();
     expect(box!.x).toBeGreaterThanOrEqual(0);
@@ -213,7 +217,7 @@ test('a step with a one-click fix shows ⚠ and its button, reachable by keyboar
   // The passed checks open from the keyboard too.
   await passed.focus();
   await page.keyboard.press('Enter');
-  const passedList = hostsRegion(page).getByRole('list', { name: 'Checks passed' });
+  const passedList = hostPage(page).getByRole('list', { name: 'Checks passed' });
   await expect(passedList.getByRole('img', { name: 'Done' })).toHaveCount(10);
   await expect(passedList.getByRole('listitem').first()).toHaveText('Reach the host');
   await page.keyboard.press('Enter');
@@ -234,9 +238,11 @@ test('a fix a later version adds offers Check again; an explain-only failure sho
   await page.keyboard.press('Enter');
   await expect(mark(page, 'Host key')).toHaveAccessibleName('Needs your action');
   await expect(checklist(page).getByRole('listitem')).toHaveCount(1);
-  await expect(hostsRegion(page).getByText('1 check passed')).toBeVisible();
-  await expect(hostsRegion(page).getByText('Not checked yet: SSH sign-in, Platform, Node.js, Pi,', { exact: false })).toBeVisible();
+  await expect(hostPage(page).getByText('1 check passed')).toBeVisible();
+  await expect(hostPage(page).getByText('Not checked yet: SSH sign-in, Platform, Node.js, Pi,', { exact: false })).toBeVisible();
   await expect(step(page, 'Host key').getByText('host key is not trusted on this computer yet', { exact: false })).toBeVisible();
+  await expect(hostPage(page).getByRole('heading', { level: 1 })).toBeFocused();
+  await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
   const again = step(page, 'Host key').getByRole('button', { name: 'Check again' });
@@ -251,7 +257,7 @@ test('an unreachable host shows ✕ on the reach step with its message', async (
   await hostsRegion(page).getByRole('button', { name: /Dev box/u }).click();
   await expect(mark(page, 'Reach the host')).toHaveAccessibleName('Failed');
   await expect(step(page, 'Reach the host').getByText('Railyard could not reach dev-box.', { exact: false })).toBeVisible();
-  await expect(hostsRegion(page).getByText('Railyard could not reach dev-box.', { exact: false })).toHaveCount(1);
+  await expect(hostPage(page).getByText('Railyard could not reach dev-box.', { exact: false })).toHaveCount(1);
   await expect(step(page, 'Reach the host').getByRole('button', { name: 'Check again' })).toBeVisible();
 });
 
@@ -264,7 +270,7 @@ const openHost = async (page: Page) => {
   return row;
 };
 const fitsOnScreen = async (page: Page, targets: import('@playwright/test').Locator[]) => {
-  const region = hostsRegion(page);
+  const region = hostPage(page);
   expect(await region.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   for (const target of targets) {
     const box = await target.boundingBox();
@@ -282,12 +288,14 @@ test('an unknown host key: the button says what happens, shows the fingerprint t
   await expect(mark(page, 'Host key')).toHaveAccessibleName('Needs your action');
   await expect(step(page, 'Host key').getByText('Nothing is trusted until you compare it', { exact: false })).toBeVisible();
   const check = step(page, 'Host key').getByRole('button', { name: 'Check and trust the host key…' });
+  await expect(hostPage(page).getByRole('heading', { level: 1 })).toBeFocused();
+  await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
   await expect(check).toBeFocused();
   await page.keyboard.press('Enter');
 
-  const group = hostsRegion(page).getByRole('group', { name: 'Host key fingerprint' });
+  const group = hostPage(page).getByRole('group', { name: 'Host key fingerprint' });
   await expect(group.getByText(FINGERPRINT, { exact: true })).toBeVisible();
   await expect(group.getByText('ED25519', { exact: true })).toBeVisible();
   await expect(group.getByText('Compare the fingerprint with the host\'s', { exact: false })).toBeVisible();
@@ -303,7 +311,7 @@ test('an unknown host key: the button says what happens, shows the fingerprint t
 
   // Accepting: the host connects.
   await check.click();
-  await hostsRegion(page).getByRole('group', { name: 'Host key fingerprint' }).getByRole('button', { name: 'Trust and connect' }).click();
+  await hostPage(page).getByRole('group', { name: 'Host key fingerprint' }).getByRole('button', { name: 'Trust and connect' }).click();
   await expect(hostsRegion(page).getByRole('button', { name: /Dev box/u }).getByRole('img', { name: 'Connected' })).toBeVisible();
   expect(await calls(page)).toEqual([['scan', HOST_ID], ['cancel', HOST_ID], ['scan', HOST_ID], ['accept', HOST_ID]]);
 });
@@ -318,8 +326,8 @@ test('a changed host key shows the warning and only the command to remove the ol
   await expect(warning).toBeVisible();
   await expect(warning).toHaveClass(/host-error/u);
   await expect(step(page, 'Host key').getByText('ssh-keygen -R dev-box', { exact: true })).toBeVisible();
-  // Nothing in the host panel trusts, accepts or fetches a key.
-  await expect(hostsRegion(page).getByRole('button', { name: /trust|accept/iu })).toHaveCount(0);
+  // Nothing on the host page trusts, accepts or fetches a key.
+  await expect(hostPage(page).getByRole('button', { name: /trust|accept/iu })).toHaveCount(0);
   const copy = step(page, 'Host key').getByRole('button', { name: 'Copy the command to remove the old host key' });
   await copy.click();
   await expect(copy).toHaveText('Copied');

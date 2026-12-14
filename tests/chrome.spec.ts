@@ -127,11 +127,11 @@ test('F2: with Pi ready here the sidebar has no footer, and each host row shows 
   await expect(dev.getByRole('img', { name: 'Connected' })).toBeVisible();
   // A disconnected host's Pi is unknown until it connects.
   await expect(hostsRegion(page).getByRole('button', { name: /^Old box/u }).locator('.host-pi')).toHaveCount(0);
-  // The host panel says the same.
+  // The host's page says the same.
   await dev.click();
-  await expect(hostsRegion(page).locator('.host-panel').getByText('Pi 1.10.0 is ready.')).toBeVisible();
+  await expect(page.getByRole('main', { name: 'Dev box' }).getByText('Pi 1.10.0 is ready.')).toBeVisible();
   await localRow(page).click();
-  await expect(hostsRegion(page).locator('.host-panel').getByText('Pi 1.9.1 is ready.')).toBeVisible();
+  await expect(page.getByRole('main', { name: 'This computer' }).getByText('Pi 1.9.1 is ready.')).toBeVisible();
 });
 
 test('F2: with Pi missing here the footer warns, and the warning opens This computer', async ({ page }) => {
@@ -140,11 +140,11 @@ test('F2: with Pi missing here the footer warns, and the warning opens This comp
   await expect(piWarning(page)).toBeVisible();
   await expect(localRow(page).locator('.host-pi')).toHaveText('Pi not ready');
   await expect(localRow(page).getByRole('img', { name: 'Pi not ready' })).toBeVisible();
-  await expect(localRow(page)).toHaveAttribute('aria-expanded', 'false');
+  await expect(localRow(page)).not.toHaveAttribute('aria-current', 'page');
   await piWarning(page).click();
-  await expect(localRow(page)).toHaveAttribute('aria-expanded', 'true');
-  await expect(localRow(page)).toBeFocused();
-  const panel = hostsRegion(page).locator('.host-panel');
+  await expect(localRow(page)).toHaveAttribute('aria-current', 'page');
+  const panel = page.getByRole('main', { name: 'This computer' });
+  await expect(panel.getByRole('heading', { level: 1 })).toBeFocused();
   await expect(panel.getByText(message)).toBeVisible();
   // Once Pi is installed, Check again finds it and the warning goes away.
   await page.evaluate((info) => { (window as unknown as { __fake: Fake }).__fake.local = info; }, { status: 'ready', version: '1.10.0', models } as PiRuntimeInfo);
@@ -159,4 +159,5 @@ test('F2: the warning and This computer fit at 850 × 560', async ({ page }) => 
   await expect(piWarning(page)).toBeInViewport({ ratio: 1 });
   await piWarning(page).click();
   await expect(localRow(page)).toBeInViewport();
+  await expect(page.getByRole('main', { name: 'This computer' }).getByText('Pi has no models in its current scope.')).toBeInViewport();
 });

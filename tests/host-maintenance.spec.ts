@@ -82,7 +82,9 @@ async function openApp(page: Page, scenario: Scenario) {
 
 const hostsRegion = (page: Page) => page.getByRole('region', { name: 'Hosts' });
 const calls = (page: Page) => page.evaluate(() => (window as unknown as { __calls: unknown[][] }).__calls);
-const tools = (page: Page) => hostsRegion(page).getByRole('group', { name: 'Railyard on Dev box' });
+// E: a host's row opens its page, which has its tools.
+const hostPage = (page: Page) => page.locator('.host-page');
+const tools = (page: Page) => hostPage(page).getByRole('group', { name: 'Railyard on Dev box' });
 
 test('Pi\'s environment: the fallback is explained, Reload environment fixes it, and Test Pi shows Pi\'s error, then its reply', async ({ page }) => {
   await page.setViewportSize({ width: 850, height: 560 });
@@ -122,18 +124,18 @@ test('Remove Railyard from this host asks first, says ~/.pi is left alone, and d
 
   page.once('dialog', (dialog) => { void dialog.accept(); });
   await tools(page).getByRole('button', { name: 'Remove Railyard from this host…' }).click();
-  await expect(hostsRegion(page).getByText(/Railyard was removed from Dev box.*~\/\.pi \(Pi's settings, sign-ins and sessions\) was left alone/u)).toBeVisible();
+  await expect(hostPage(page).getByText(/Railyard was removed from Dev box.*~\/\.pi \(Pi's settings, sign-ins and sessions\) was left alone/u)).toBeVisible();
   expect(await calls(page)).toEqual([['removeRailyard', HOST_ID, true]]);
   // Removed: no environment, Test Pi or second removal; Connect sets it up again.
   await expect(tools(page).getByRole('button')).toHaveCount(0);
-  await expect(hostsRegion(page).getByRole('button', { name: 'Connect', exact: true })).toBeVisible();
+  await expect(hostPage(page).getByRole('button', { name: 'Connect', exact: true })).toBeVisible();
 });
 
 test('a relay that won\'t start shows ✕ with the last lines of relay.log', async ({ page }) => {
   await page.setViewportSize({ width: 850, height: 560 });
   await openApp(page, 'relay-stuck');
   await hostsRegion(page).getByRole('button', { name: /Dev box/u }).click();
-  const step = hostsRegion(page).getByRole('list', { name: 'Setup checks' }).getByRole('listitem').filter({ hasText: 'Start the relay' });
+  const step = hostPage(page).getByRole('list', { name: 'Setup checks' }).getByRole('listitem').filter({ hasText: 'Start the relay' });
   await expect(step.getByText(STUCK)).toBeVisible();
   const log = step.getByLabel('Last lines of relay.log');
   await expect(log).toContainText('listen EADDRINUSE: address already in use');
