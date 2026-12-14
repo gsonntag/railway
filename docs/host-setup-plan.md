@@ -406,6 +406,16 @@ Reported by the review as plausible and **not fixed**:
 - Processes that startup files start with `setsid` escape the environment probe's process-group kill.
 - `pi update --self` (Pi's own installer) is unpinned and writes under `~/.pi/agent/install`.
 
+### Plausible findings: final decision
+
+| Finding | Decision |
+| --- | --- |
+| The busy check before a Pi update is weak | Fixed (101fe05). The relay answers `pi_busy` (a turn from the moment a prompt is accepted, a commit message, Test Pi, `/compact`) and grants `pi_hold` to one connection; while it is open, `start_session`, `prompt`, `session_command`, `commit_message` and `test_pi` are refused (`pi_updating`, "Pi is being updated on this host. Try again in a minute."). The update scripts take the hold right before changing anything (an older relay: the busy check again) and print `result=pi_busy` if Pi got busy, after which main waits again. Main's wait treats "unknown" as busy, gives up after 15 minutes with a message (`pi_busy`), and ends at once on `cancel()`, also on the Pi setup copy's `prepareRelay` path. Tests: `relay/side-panel.test.cjs` (two), `host-pi.test.cjs` (two). |
+| `PI_CODING_AGENT_DIR` set in the login shell is ignored | Not fixed: the Pi setup copy (`railyard-relay pi-setup`) runs without the login shell and must read and write the folder Pi uses, so the relay's own value stays the one both use. |
+| The shell-environment marker is visible to `.bashrc` | Fixed (4bbf4ae): the dump is bracketed by `<marker>{` and `}<marker>`, which printing the marker (echo, env) never produces. Test: `relay/shell-env.test.cjs`; checked in dash, bash, zsh, fish and csh. |
+| Processes that startup files start with `setsid` escape the probe's kill | Not fixed: they leave the probe's process group and session, so the relay can't find them portably; the same files start them in every login shell of that user. |
+| `pi update --self` is unpinned | Not fixed: Pi's own installer takes no version; Railyard checks the result is 1.9.1 or newer (see Open problems). |
+
 ### Not run
 
 - **A real Pi prompt reply on a host (H6.3).** It needs a real API key; none was available. The end-to-end run stops at Connected with `pi auth check` ready for the marker key, and at Test Pi showing Pi's own errors.

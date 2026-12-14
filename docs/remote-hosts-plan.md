@@ -355,3 +355,13 @@ Open (plausible, not fixed):
 - **Pi's own subprocesses survive a crash.** `killAll()` kills Pi on a daemon crash, but not the tool subprocesses Pi started.
 - **A cancelled connect can leave an ssh child running.** `SshHost.cancel()` does not kill a check or upload ssh child that is already running. It ends at its own timeout.
 - **A gap during a relay-log reset sends `synced` twice.** If a live event arrives between the first subscribe response and the replay from 0, a second subscribe starts.
+
+### Plausible findings: final decision
+
+| Finding | Decision |
+| --- | --- |
+| The daemon's environment allowlist drops the host's shell settings | Fixed earlier by host setup H6 (857dd8f): the relay reads the login shell's environment (`relay/shell-env.cjs`), so keys, `HTTPS_PROXY`, `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE` from startup files reach Pi. |
+| `followLog` can lose output | Not fixed: Node.js has no `dup2`, so the swap can't be made atomic without a native module; it only affects stray stdout/stderr lines (a crash trace), not `relay.log` entries, and needs a threadpool open in the microseconds of a rotation. |
+| Pi's own subprocesses survive a crash | Not fixed: only on a daemon crash, and Pi may start tool processes in their own process groups, which killing Pi's group would not reach either. |
+| A cancelled connect can leave an ssh child running | Fixed earlier by the host-setup review fix d323e48: `run()` children are tracked, and `cancel()` stops them. |
+| A gap during a relay-log reset sends `synced` twice | Fixed (26a3c47): a gap seen while a catch-up is on its way is left to it. Test: `hosts.test.cjs`, a live event between the reset reply and the replay. |
