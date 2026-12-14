@@ -260,7 +260,7 @@ Implemented on branch `side-panel-impl`, based on `remote-hosts-integration`, De
 | T5.1 the message fills the box; the edited text is committed | Passed | Unit tests, browser tests and packaged smoke, with the fake Pi |
 | T5.2 no Pi session file; nothing added to the chat | Passed | Unit tests (the fake Pi saves a session unless given `--no-session`; transcript and cache unchanged); packaged smoke (no `sessions` folder). Flags checked against real Pi 1.10.0 (run) and 1.9.1 (searched) |
 | T5.3 cancel stops the Pi process | Passed | Unit tests (`runner/commit-message.test.cjs`, `electron/git-handlers.test.cjs`); browser tests |
-| T5.4 a remote session's message comes from Pi on the host | Passed in T6 | Relay unit tests, browser tests and the real-SSH check, through the relay with the fake Pi. Real Pi on a host not run |
+| T5.4 a remote session's message comes from Pi on the host | Passed | Relay unit tests, browser tests and the real-SSH check, through the relay with the fake Pi. Real Pi on a host (2026-12-14, `tests/real-ssh/real-pi-e2e.cjs`): one `commit_message` call through the relay, `azure/gpt-6.2-sol`, first line "docs: shorten the README greeting" |
 | T6.1 terminal in the session folder on the host; T2.1, T2.2 and T2.5 there | Passed | Fake ssh unit tests, packaged smoke and real SSH on `railyard-host3` (including `top`). See [T6 verification](#t6-verification) |
 | T6.2 quit with a counter, reopen, tab back with recent output | Passed | Fake ssh, packaged smoke, and real SSH: 65 s closed, the tab came back with recent output and was still counting |
 | T6.3 idle shutdown held while open; released after; host panel list | Passed | Fake ssh, packaged smoke and real SSH |
@@ -425,15 +425,19 @@ Two more found during this work:
 
 ### End-to-end check with real Pi
 
-**Not run.** It needs a throwaway or low-limit API key to copy to the host with the Pi setup copy, and none was available. The pieces it would chain were each checked on the real-SSH container (Pi setup copy in `pi-setup-sync-plan.md`; terminals, Diff, commit and push in T6), with a fake Pi standing in for the model.
+**Passed** (2026-12-14), `node tests/real-ssh/real-pi-e2e.cjs railyard-realpi1 172.29.0.31`, on a fresh container set up end to end and given this computer's real Azure Pi setup by the Pi setup copy (`host-setup-plan.md`, *Real Pi end-to-end check*). Through Railyard's own `HostRegistry`, `RemoteTerminals`, `terminals:*`, `git:*` and `git:commit-message` handlers, session model `azure/gpt-6.2-sol`, thinking low:
+
+- **A Pi edit.** In the session's folder, a git repository (host git 2.43.0, installed by root with `apt-get`) with `README.md` "hello from the host" and a bare origin `~/realpi-origin-<tag>.git` on the host. One prompt, "In README.md, change the word hello to hi. Change nothing else, then reply with the word ok.": the file became "hi from the host", Pi replied "ok".
+- **Diff tab data** via the relay: `git:status` repo, branch `main`, upstream `origin/main`, 1 change; `git:diff uncommitted` listed `README.md` with both lines.
+- **Let AI write it:** one `git:commit-message` call, written by Pi on the host: "docs: shorten the README greeting" (one line). **Commit** with it (`committed`, `git log -1` matches), `git:diff unpushed` 1 commit, **Push** `pushed`, origin's `main` equals `HEAD`.
+- **Terminal across a restart.** A remote terminal in the session ran a 1 s counter; at tick 3 the window stopped and the registry closed (quit). 10 s later a new registry on the same data folder connected, `terminals:list` listed it, `terminals:attach` replayed up to tick 13, and live output reached tick 15: still counting. The terminal was closed afterwards.
+- **Nothing leaked:** the key and base URL were not in `relay.log`, `hosts.json`, the console or the results. The key was deleted with `~/.pi` on the host, and the container removed.
 
 ### Not run
 
 - **A macOS host**, and with it the BSD form of `script`. No macOS host was reachable.
 - **`top` in a local terminal.** `vi` was checked instead. `top` was run in a remote terminal on `railyard-host3`.
 - **T2 on macOS.** Local terminals were checked on Linux only (unit tests and packaged smoke).
-- **Real Pi on a host** for the commit message. The host's Pi is not signed in, so the fake Pi was used.
-- **The final end-to-end check with real Pi** is pending and done separately.
 
 ### Open problems
 

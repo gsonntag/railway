@@ -229,7 +229,7 @@ Paths are in the `@earendil-works/pi-coding-agent` 1.9.1 package, except `pi-ai/
 | S2.5 malformed, oversized and `!command` imports refused; `baseUrl` change held | Passed | Unit tests |
 | S2.6 `pi auth check` reports `ready` after an apply | Passed | Fake Pi in unit tests; real Pi 1.9.1 on the container: `pi auth check --json --provider openai` reported `ready`, `api_key` after a copy (`not_ready` before) |
 | S3.1 summarize and apply at `pi_signin` without the daemon | Passed | Fake ssh tests |
-| S3.2 host reaches `connected` and a prompt runs | Passed in part | Fake ssh tests. On the container the host went from needs attention (`pi_signin`) to `connected` after the copy. **A real prompt was not run:** no real API key was available, so a marker key was copied |
+| S3.2 host reaches `connected` and a prompt runs | Passed | Fake ssh tests. On the container the host went from needs attention (`pi_signin`) to `connected` after the copy (marker key). Real (2026-12-14, `tests/real-ssh/real-pi-e2e.cjs`): this computer's real Azure setup copied to a fresh host per part (`azure/key` and `azure/baseUrl` will_add, `openai-codex` account without a checkbox), `pi_no_models` → `connected`; the host's key and base URL equal this computer's (compared, not shown); the selection kept `azure/gpt-6.2-sol` and `azure/gpt-6-luna` and dropped `azure/grok-4.7` and the `openai/gpt-5.5` default, so the picker lists 2 known models; a prompt to `azure/gpt-6.2-sol` replied "ok". See `host-setup-plan.md`, *Real Pi end-to-end check* |
 | S3.3 a running turn finishes during an apply | Passed | Fake ssh tests |
 | S3.4 imported models appear in the local picker without a restart | Passed | Fake ssh tests |
 | S3.5 marker key absent from ssh arguments, `relay.log`, console and IPC | Passed, except `ps` | Fake ssh argument log and IPC payloads in tests. On the container: `relay.log`, the plan and result payloads, and the console were clean. **A `ps` capture during a copy was not run**; the payload goes over stdin by design |
@@ -317,7 +317,6 @@ Plausible findings that were not fixed: none besides the base URL one above.
 
 ### Not run
 
-- A real prompt on a host after copying a real API key. No real key was available, so the container check used a marker key and stopped at `pi auth check` and `connected`.
 - A macOS host. No macOS machine was reachable.
 - A `ps` capture during a copy. The payload travels on the ssh command's stdin by design, and the fake ssh's argument log showed no secret.
 
