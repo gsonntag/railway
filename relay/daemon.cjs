@@ -277,6 +277,8 @@ class RelayDaemon {
 
   async handle(client, { id: requestId, type, params }) {
     if (this.piHolder && STARTS_PI_WORK.has(type)) throw new RequestError('Pi is being updated on this host. Try again in a minute.', 'pi_updating');
+    // Registered before anything is awaited (the environment too), so its cancel always finds it.
+    if (type === 'commit_message') return this.commitMessage(client, params);
     if (USES_ENV.has(type)) await this.envReady;
     switch (type) {
       case 'pi_busy': return { busy: this.piWorking() };
@@ -334,7 +336,6 @@ class RelayDaemon {
         const cwd = await this.sessionFolder(params.sessionId);
         return this.exclusive(cwd, () => git.push(cwd, { env: this.runner.env }));
       });
-      case 'commit_message': return this.commitMessage(client, params);
       case 'commit_message_cancel': {
         const entry = this.commitMessages.get(params.requestId);
         if (!entry || entry.client !== client) return { cancelled: false };
@@ -389,6 +390,7 @@ class RelayDaemon {
     this.commitMessages.set(requestId, { client, sessionId, controller });
     this.scheduleIdleExit();
     try {
+      await this.envReady;
       const cwd = await this.sessionFolder(sessionId);
       await this.ensureCatalog();
       const modelId = this.sessionLog.meta(sessionId)?.modelId;
