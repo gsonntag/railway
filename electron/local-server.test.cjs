@@ -673,6 +673,13 @@ test('K2: /compact, /model, /thinking, /stats, /export and /copy run through Pi\
   assert.equal(sent.some(({ type }) => type === 'prompt'), false, 'no command reached the model as text');
 });
 
+test('K2: a failed /compact carries Pi\'s own reason', async (t) => {
+  const fixture = await commandFixture(t);
+  await fixture.handlers['local:start-session']({ sessionId: 'slash-empty', projectId: fixture.projectId, modelId, thinkingLevel: 'low' });
+  // Real Pi 1.9.1 answers "Nothing to compact (session too small)" for a short conversation.
+  await assert.rejects(fixture.handlers['local:run-command']('slash-empty', 'compact', {}), { message: 'Pi could not compact this conversation: Nothing to compact' });
+});
+
 test('K2: run-command checks the command name and each command\'s arguments before Pi sees them', async (t) => {
   const fixture = await commandFixture(t);
   const { handlers } = fixture;

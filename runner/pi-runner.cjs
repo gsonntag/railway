@@ -81,7 +81,12 @@ class PiRpc {
         clearTimeout(pending.timer);
         this.pending.delete(record.id);
         if (record.success) pending.resolve(record.data);
-        else pending.reject(new Error('Pi could not complete that request.'));
+        else {
+          // Pi's own reason, cleaned, for callers that show it (such as /compact); never logged.
+          const error = new Error('Pi could not complete that request.');
+          error.piError = cleanErrorMessage(record.error);
+          pending.reject(error);
+        }
       } else if (record.type === 'extension_ui_request' && typeof record.id === 'string' && EXTENSION_DIALOGS.has(record.method)) {
         if (this.process.stdin.writable) this.process.stdin.write(`${JSON.stringify({ type: 'extension_ui_response', id: record.id, cancelled: true })}\n`, () => {});
       } else if (typeof record.type === 'string') {
@@ -446,7 +451,7 @@ class PiRunner {
       session.compacting = true;
       try {
         const result = await session.worker.request('compact', checked.instructions ? { customInstructions: checked.instructions } : {}, COMPACT_TIMEOUT_MS)
-          .catch(() => { throw new Error('Pi could not compact this conversation.'); });
+          .catch((error) => { throw new Error(error?.piError ? `Pi could not compact this conversation: ${error.piError}` : 'Pi could not compact this conversation.'); });
         return cleanCommandResult('compact', result);
       } finally { session.compacting = false; }
     }
